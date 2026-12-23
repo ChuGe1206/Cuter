@@ -548,6 +548,21 @@
   窗口级↔控件级周期性交替”这个确定性来源。真实自动吸附闪烁需用户用 0.1.82 复验。
 - **状态**：已修复（0.1.82；待实机复验）。
 
+### CUTER-045 · 托盘菜单过大且 deferred 生命周期有延迟/焦点问题（0.1.84 重做）· P1
+
+- **来源**：用户反馈“托盘重做吧，现在这个也确实太大了，而且也有问题。”
+- **实现**：托盘菜单不再创建 deferred 子视口，不再使用 `tray_menu_viewport_builder`/旧闭包；宿主把已有根窗口
+  在 DWM cloak 下借成菜单（Preparing→show→Cloaked→首帧 ui→Painted→uncloak+焦点→Revealed），10 个动作和快捷键保留。
+  面板去掉品牌 header 与 3 个分组标题：300×436 → **248×306** 点；ROW_H 28→26、PAD 6→5、SEP_H 8→6、HINT_H 22→18。
+  收尾恢复设置标题/几何/层级/原始 WndProc；设置原可见则恢复，否则隐藏；Capture/CaptureMonitor/Quit 保持隐藏。
+  根窗口 builder min 240×300，设置页在 logic 动态守 560×416。删除旧字段/helper/闭包与 2 条死翻译。
+- **实测（debug，125%）**：托盘窗口物理矩形 310×383（248×306 点）；日志 `托盘菜单首帧完成：reveal，焦点确认=true`；
+  `--tray-menu`→Esc 后 tray=0 settings=0；真实点击“设置…”→OpenSettings 后设置根窗口恢复可见；
+  先 `--about` 显示设置再第二实例 `--tray-menu`，Esc 后设置窗恢复（同 HWND 标题 Cuter）。
+- **边界**：真实托盘图标右键打开时机未单独自动化（由 `--tray-menu`/第二实例路径覆盖）；仅验证 Esc/点击动作，
+  失焦自动关闭未用真实外部点击自动化。
+- **状态**：已修复（0.1.84）。
+
 ## 3. 全量问题台账（按模块）
 
 > 本表包含 P1-P3 的已确认问题；未列入的纯风格、不可达的极端位数溢出不作为本轮产品缺陷。
@@ -679,11 +694,11 @@
 | GATE-115 | P3 | `tools/probe/run_all.ps1`；`docs/MAINTAINER.md` 12、15、83、160-161 | 维护手册门禁步骤漏 docs references；-WithProbes 只跑 Quick 26/32，不是全部；Drag 实为等250ms→按下→200ms→重锚→120ms→12步，不是“MoveTo后150ms”；leak_probe 默认60轮不是120；Quick 实际包含 idle_trim_probe；全 SKIP 退出0标 RESULT PASS 但表格单列 SKIP | 更新操作文档数字，run_all 结论明确 SKIP 不算通过（探针脚本按用户规则不改行为但要清晰）；不要引用不存在临时探针数字当可复现 | 已修复 |
 | GATE-116 | P3 | `docs/config-audit.md` 112、`docs/MAINTAINER.md` 137 等 | 多处数字/证据过期：config-audit 说 Quick 20个实际26；文档引用的 target/tmp 一次性测量脚本已不存在；README 写8.6MB而当前zip/exe字节数略有变化；全量文档多处“已全绿”与实际门禁 fail-open 冲突 | 统一数字来源/日期/版本；本轮验证结果以新门禁日志和 docs/BUG-AUDIT.md 为准 | 已修复 |
 
-## 4. 修复验收记录（截至 0.1.82）
+## 4. 修复验收记录（截至 0.1.84）
 
 ### 4.1 台账结果
 
-截至 0.1.82 共 **141 项**：**已修复 131 项**、**待后续 10 项**，无部分修复项。
+截至 0.1.84 共 **142 项**：**已修复 132 项**、**待后续 10 项**，无部分修复项。
 0.1.71 第一轮已修复 73 项；0.1.72 第二轮累计到 99 项；0.1.73 第三轮再修复 8 项（含补齐两项部分修复）；
 0.1.74 根据用户 0.1.73 实机截图新增并修复 CUTER-021～025 五项界面/焦点回归；
 0.1.75 针对用户反馈“托盘 hover 仍延迟 2–3 秒”新增并修复 CUTER-026（首帧 velocity=0 + 子视口未点名重绘）；
@@ -701,6 +716,8 @@ CUTER-039 宿主 15ms 帧泵加固。**0.1.79 实机反馈暴露 CUTER-039 是�
 0.1.81 阶段 2 默认把全屏遮罩迁到“借用的预建根窗口”呈现层（cloak→首帧→reveal→焦点，CUTER-042），
 保留 `CUTER_OVERLAY_DEFERRED=1` 回退；托盘菜单仍未迁移，CUTER-039 仍待后续。
 0.1.82 修 root-host 首次截图的字体未装载乱码（CUTER-043）与异步 UIA 刷新导致的吸附高亮闪烁（CUTER-044）。
+0.1.84 重做紧凑 root-host 托盘菜单（CUTER-045），修 CI 门禁（MSRV 1.95/cargo-deny/i18n UTF-8），并完成第一大批
+规范存量拆分（core 超长清零，UI 全模块、app.rs 主要声明函数拆分；剩余 app 存量继续）。
 
 ### 4.2 补齐的本地验证环境（均在仓库外）
 
@@ -1038,3 +1055,24 @@ doctest1）；clippy `-D warnings`、fmt `--check` 通过；release `--capture` 
 | 安装包 | `dist/cuter-0.1.83-x64-setup.exe` 5,390,831 字节（SHA-256 `B510B47F2494C46CF8FA6D71F72BB2731643719DDB39622E2EE542D0B662ABD8`），FileVersion 0.1.83 |
 
 `cargo-audit`/`cargo-deny`/CI 远程 job 未本机运行；存量大函数/多参数函数尚未全部治理；日志仍 `log`（RE-001）。
+
+### 4.17 0.1.84：紧凑 root-host 托盘菜单、CI 门禁全绿与规范存量第一批
+
+- 见 `CHANGELOG.md` 0.1.84、`HANDOFF.md` §108、`CODE-STANDARDS-COMPLIANCE.md` §6。
+- CI run **51353070914**（41e5cd7，托盘+CI修复后）fmt/msrv(1.95)/audit/deny/windows **全部 success**。
+- 托盘 debug 实测：125% 下物理310×383（248×306 点）；真实点击设置成功；Esc 托盘模式隐藏；设置可见+第二实例
+  `--tray-menu` 后 Esc 恢复设置窗口（同 HWND）；旧 deferred tray 闭包/字段/翻译已删。
+- 存量：core 超长清零、bool/let_清零（5 个 WinHTTP FFI 参数例外）；UI 全模块大函数拆分、toolbar draw_icon 27图标 token 对比一致；
+  app.rs declare_viewports 471→24、logic/paint_control/section_* 等仍余约35个 >50行 + 若干参数/let_；desktop/main/
+  save_dialog 等仍余候选；数值字面量部分常量化。未声称规范存量全部清零。
+- 测试：**488 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt --check 通过；i18n keys 483 / entries 499 / MISSING 0；
+  日志仍 `log`（RE-001）；RE-005 更新为本地离线 deny 通过、advisory 由 CI 跑。
+
+| 项目 | 结果 |
+|---|---|
+| 文档引用 | 24 个 Markdown 文件、HANDOFF 108 个唯一小节；配置审计 exit 0 |
+| release | `target/release/cuter.exe` 9,234,944 字节，FileVersion 0.1.84 |
+| 便携包 | `dist/cuter-0.1.84-portable-x64.zip` 4,433,790 字节（SHA-256 `BC82B3DE57E5EEFB824AD6DA64778D88B9F6D457068845D1B0EEBEA2DFABFBD4`），自检 PASS，per-user log untouched=True |
+| 安装包 | `dist/cuter-0.1.84-x64-setup.exe` 5,391,264 字节（SHA-256 `5218D2A89371D6B3EB4470E465224DDEE4F7372BFAC6D8647FD78598DE354CEF`），FileVersion 0.1.84 |
+
+桌面探针未批量运行；0.1.84 的规范存量仍有剩余，目标继续 active。

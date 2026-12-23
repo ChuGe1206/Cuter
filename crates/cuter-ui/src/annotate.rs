@@ -109,100 +109,147 @@ pub enum Annotation {
 impl Annotation {
     /// 用 egui 画笔绘制到屏幕上（`offset` 为局部 → 全局的平移量）。
     pub fn paint(&self, painter: &Painter, offset: Vec2) {
-        let o = |p: Pos2| p + offset;
         match self {
-            Self::Rect {
-                rect,
-                stroke,
-                fill,
-                rounding,
-            } => {
-                let rect = rect.translate(offset);
-                let corner = CornerRadius::same(rounding.round().clamp(0.0, 255.0) as u8);
-                if let Some(fill) = fill {
-                    painter.rect_filled(rect, corner, *fill);
-                }
-                painter.rect_stroke(rect, corner, *stroke, StrokeKind::Middle);
-            }
-            Self::Ellipse { rect, stroke, fill } => {
-                let rect = rect.translate(offset);
-                let center = rect.center();
-                let radius = rect.size() * 0.5;
-                if let Some(fill) = fill {
-                    painter.add(egui::Shape::ellipse_filled(center, radius, *fill));
-                }
-                painter.add(egui::Shape::ellipse_stroke(center, radius, *stroke));
-            }
-            Self::Arrow {
-                from,
-                to,
-                stroke,
-                head_len,
-            } => {
-                let (from, to) = (o(*from), o(*to));
-                painter.line_segment([from, to], *stroke);
-                let dir = to - from;
-                let len = dir.length();
-                if len > 1.0 {
-                    let unit = dir / len;
-                    let head_len = head_len.min(len * 0.6);
-                    let normal = Vec2::new(-unit.y, unit.x);
-                    // 两条后掠的箭头边
-                    for side in [1.0_f32, -1.0] {
-                        let tip_side = to - unit * head_len + normal * (head_len * 0.45 * side);
-                        painter.line_segment([to, tip_side], *stroke);
-                    }
-                }
-            }
-            Self::Freehand { points, stroke } => {
-                if points.len() == 1 {
-                    painter.circle_filled(o(points[0]), stroke.width * 0.5, stroke.color);
-                } else if points.len() > 1 {
-                    let pts: Vec<Pos2> = points.iter().map(|p| o(*p)).collect();
-                    painter.add(egui::Shape::line(pts, *stroke));
-                }
-            }
-            Self::Highlighter {
-                points,
-                color,
-                width,
-            } => {
-                if points.len() > 1 {
-                    let pts: Vec<Pos2> = points.iter().map(|p| o(*p)).collect();
-                    painter.add(egui::Shape::line(pts, Stroke::new(*width, *color)));
-                }
-            }
-            Self::Text {
-                pos,
-                text,
-                color,
-                size,
-            } => {
-                painter.text(
-                    o(*pos),
-                    Align2::LEFT_TOP,
-                    text,
-                    FontId::proportional(*size),
-                    *color,
-                );
-            }
-            Self::Counter {
-                center,
-                index,
-                color,
-                radius,
-            } => {
-                let c = o(*center);
-                painter.circle_filled(c, *radius, *color);
-                painter.text(
-                    c,
-                    Align2::CENTER_CENTER,
-                    index.to_string(),
-                    FontId::proportional(*radius * 1.25),
-                    Color32::WHITE,
-                );
-            }
+            Self::Rect { .. } => self.paint_rect(painter, offset),
+            Self::Ellipse { .. } => self.paint_ellipse(painter, offset),
+            Self::Arrow { .. } => self.paint_arrow(painter, offset),
+            Self::Freehand { .. } => self.paint_freehand(painter, offset),
+            Self::Highlighter { .. } => self.paint_highlighter(painter, offset),
+            Self::Text { .. } => self.paint_text(painter, offset),
+            Self::Counter { .. } => self.paint_counter(painter, offset),
         }
+    }
+
+    /// 矩形：可选填充 + 居中的描边，圆角按 egui 的 `u8` 粒度取整。
+    fn paint_rect(&self, painter: &Painter, offset: Vec2) {
+        let Self::Rect {
+            rect,
+            stroke,
+            fill,
+            rounding,
+        } = self
+        else {
+            return;
+        };
+        let rect = rect.translate(offset);
+        let corner = CornerRadius::same(rounding.round().clamp(0.0, 255.0) as u8);
+        if let Some(fill) = fill {
+            painter.rect_filled(rect, corner, *fill);
+        }
+        painter.rect_stroke(rect, corner, *stroke, StrokeKind::Middle);
+    }
+
+    /// 椭圆：可选填充 + 描边。
+    fn paint_ellipse(&self, painter: &Painter, offset: Vec2) {
+        let Self::Ellipse { rect, stroke, fill } = self else {
+            return;
+        };
+        let rect = rect.translate(offset);
+        let center = rect.center();
+        let radius = rect.size() * 0.5;
+        if let Some(fill) = fill {
+            painter.add(egui::Shape::ellipse_filled(center, radius, *fill));
+        }
+        painter.add(egui::Shape::ellipse_stroke(center, radius, *stroke));
+    }
+
+    /// 箭头：箭杆 + 两条按箭头长度比例后掠的边。
+    fn paint_arrow(&self, painter: &Painter, offset: Vec2) {
+        let Self::Arrow {
+            from,
+            to,
+            stroke,
+            head_len,
+        } = self
+        else {
+            return;
+        };
+        let (from, to) = (*from + offset, *to + offset);
+        painter.line_segment([from, to], *stroke);
+        let dir = to - from;
+        let len = dir.length();
+        if len <= 1.0 {
+            return;
+        }
+        let unit = dir / len;
+        let head_len = head_len.min(len * 0.6);
+        let normal = Vec2::new(-unit.y, unit.x);
+        // 两条后掠的箭头边
+        for side in [1.0_f32, -1.0] {
+            let tip_side = to - unit * head_len + normal * (head_len * 0.45 * side);
+            painter.line_segment([to, tip_side], *stroke);
+        }
+    }
+
+    /// 自由画笔：单点画圆点，多点画折线。
+    fn paint_freehand(&self, painter: &Painter, offset: Vec2) {
+        let Self::Freehand { points, stroke } = self else {
+            return;
+        };
+        if points.len() == 1 {
+            painter.circle_filled(points[0] + offset, stroke.width * 0.5, stroke.color);
+        } else if points.len() > 1 {
+            let pts: Vec<Pos2> = points.iter().map(|p| *p + offset).collect();
+            painter.add(egui::Shape::line(pts, *stroke));
+        }
+    }
+
+    /// 荧光笔：至少两点才成笔，颜色自带 alpha。
+    fn paint_highlighter(&self, painter: &Painter, offset: Vec2) {
+        let Self::Highlighter {
+            points,
+            color,
+            width,
+        } = self
+        else {
+            return;
+        };
+        if points.len() > 1 {
+            let pts: Vec<Pos2> = points.iter().map(|p| *p + offset).collect();
+            painter.add(egui::Shape::line(pts, Stroke::new(*width, *color)));
+        }
+    }
+
+    /// 文字：左上角对齐。
+    fn paint_text(&self, painter: &Painter, offset: Vec2) {
+        let Self::Text {
+            pos,
+            text,
+            color,
+            size,
+        } = self
+        else {
+            return;
+        };
+        painter.text(
+            *pos + offset,
+            Align2::LEFT_TOP,
+            text,
+            FontId::proportional(*size),
+            *color,
+        );
+    }
+
+    /// 序号标记：实心圆 + 居中的白色序号。
+    fn paint_counter(&self, painter: &Painter, offset: Vec2) {
+        let Self::Counter {
+            center,
+            index,
+            color,
+            radius,
+        } = self
+        else {
+            return;
+        };
+        let c = *center + offset;
+        painter.circle_filled(c, *radius, *color);
+        painter.text(
+            c,
+            Align2::CENTER_CENTER,
+            index.to_string(),
+            FontId::proportional(*radius * 1.25),
+            Color32::WHITE,
+        );
     }
 
     /// 该标注影响的区域（局部坐标），用于局部重绘优化。
@@ -328,6 +375,19 @@ pub const FROST_DIM: f32 = 115.0 / 255.0;
 /// 可达数 GB。预算超出后从最旧的 undo 条目开始淘汰，最近一步始终保留；条目数量上限
 /// `undo_limit` 仍然独立生效。
 pub const PIXEL_UNDO_BYTES_BUDGET: usize = 256 * 1024 * 1024;
+
+/// 追加一条文字标注所需的输入（打包参数，避免 push_text 超过 4 个参数）。
+#[derive(Clone, Debug)]
+pub struct TextMark {
+    /// 文字在文档局部坐标系中的位置。
+    pub pos: Pos2,
+    /// 文字内容（可多行）。
+    pub text: String,
+    /// 文字颜色。
+    pub color: Color32,
+    /// 字号（逻辑像素）。
+    pub size: f32,
+}
 
 /// 一次编辑会话：冻结底图、矢量标注与撤销/重做栈。
 pub struct Document {
@@ -539,15 +599,15 @@ impl Document {
     }
 
     /// 追加文字标注。
-    pub fn push_text(&mut self, pos: Pos2, text: String, color: Color32, size: f32) {
-        if text.is_empty() {
+    pub fn push_text(&mut self, mark: TextMark) {
+        if mark.text.is_empty() {
             return;
         }
         self.push_annotation(Annotation::Text {
-            pos,
-            text,
-            color,
-            size,
+            pos: mark.pos,
+            text: mark.text,
+            color: mark.color,
+            size: mark.size,
         });
     }
 

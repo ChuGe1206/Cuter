@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::core::Interface;
 
@@ -104,104 +104,13 @@ impl DxgiCapture {
         // COM 包装管理；没有裸指针越界或生命周期问题。
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-            let mut outputs = Vec::new();
             // 每个没能建起来的输出都记一条原因：`DuplicateOutput` 失败的原因有好几种
             // （RDP 会话不支持 / 已被别的程序独占 / 权限不足），报错时必须能区分，
             // 否则只能看到一句"没有显示器能建立桌面复制"。
             let mut reasons: Vec<String> = Vec::new();
-
-            let mut adapter_index = 0u32;
-            while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
-                adapter_index += 1;
-                // **先看这个适配器上有没有输出，再建设备**：建 D3D11 设备在这台机器上
-                // 实测要几百毫秒（合计 1.76 s），给每个空适配器都建一遍纯属浪费
-                // （本机 3 个适配器里只有 1 个接了显示器）。
-                if !adapter_has_output(&adapter) {
-                    continue;
-                }
-                // 设备必须建在**与输出同一个适配器**上，否则 `DuplicateOutput` 会失败。
-                let (device, context) = match create_device(&adapter) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        reasons.push(format!("适配器 {adapter_index} 建 D3D11 设备失败：{err}"));
-                        continue;
-                    }
-                };
-
-                let mut output_index = 0u32;
-                while let Ok(output) = adapter.EnumOutputs(output_index) {
-                    output_index += 1;
-                    let desc = match output.GetDesc() {
-                        Ok(desc) => desc,
-                        Err(err) => {
-                            reasons.push(format!("取输出描述失败：{err}"));
-                            continue;
-                        }
-                    };
-                    if !desc.AttachedToDesktop.as_bool() {
-                        continue;
-                    }
-                    let device_name = utf16_to_string(&desc.DeviceName);
-                    let r: RECT = desc.DesktopCoordinates;
-                    let bounds = Rect::new(
-                        r.left,
-                        r.top,
-                        (r.right - r.left) as u32,
-                        (r.bottom - r.top) as u32,
-                    );
-                    if bounds.is_empty() {
-                        continue;
-                    }
-
-                    let output1: IDXGIOutput1 = match output.cast() {
-                        Ok(output1) => output1,
-                        Err(err) => {
-                            reasons.push(format!("{device_name}: IDXGIOutput1 转换失败（{err}）"));
-                            continue;
-                        }
-                    };
-                    let duplication = match output1.DuplicateOutput(&device) {
-                        Ok(duplication) => duplication,
-                        Err(err) => {
-                            reasons.push(format!(
-                                "{device_name}: DuplicateOutput 失败（{} / {:#x}）",
-                                err.message(),
-                                err.code().0
-                            ));
-                            continue;
-                        }
-                    };
-                    let staging = create_staging_texture(&device, bounds.size())?;
-                    log::info!(
-                        "DXGI 桌面复制就绪：{device_name} {}×{} @({},{})",
-                        bounds.w,
-                        bounds.h,
-                        bounds.x,
-                        bounds.y
-                    );
-                    outputs.push(Output {
-                        device_name,
-                        bounds,
-                        duplication,
-                        staging,
-                        // 同一适配器上的多个输出共用这个 context（COM 指针 clone 只是加引用计数）
-                        context: context.clone(),
-                        has_content: false,
-                        stale: false,
-                        primed: false,
-                    });
-                }
-            }
-
+            let outputs = collect_outputs(&factory, &mut reasons)?;
             if outputs.is_empty() {
-                return Err(Error::Unavailable(format!(
-                    "没有任何显示器能建立 DXGI 桌面复制（{}）",
-                    if reasons.is_empty() {
-                        "没有找到已连接到桌面的输出".to_owned()
-                    } else {
-                        reasons.join("；")
-                    }
-                )));
+                return Err(Error::Unavailable(no_output_reason(&reasons)));
             }
             Ok(Self {
                 outputs: Outputs(Mutex::new(outputs)),
@@ -241,7 +150,14 @@ impl DxgiCapture {
             // 先把矩形拷出来：闭包里要用它，而 `with_surface` 需要 `&mut output`
             let src_bounds = output.bounds;
             output.with_surface(COLD_START_TRIES, |pixels, pitch| {
-                copy_subrect(pixels, pitch, src_bounds, &mut target, region, inter);
+                copy_subrect(SubrectCopy {
+                    src: pixels,
+                    pitch,
+                    src_bounds,
+                    target: &mut target,
+                    target_origin: region,
+                    inter,
+                });
             })?;
         }
         drop(outputs);
@@ -277,70 +193,167 @@ impl DxgiCapture {
     }
 }
 
+/// 枚举所有适配器与输出，建立可用复制通道；失败原因追加到 `reasons`。
+unsafe fn collect_outputs(
+    factory: &IDXGIFactory1,
+    reasons: &mut Vec<String>,
+) -> Result<Vec<Output>> {
+    let mut outputs = Vec::new();
+    let mut adapter_index = 0u32;
+    // SAFETY: factory 有效；索引从 0 递增，枚举失败即结束。
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_index) } {
+        adapter_index += 1;
+        // **先看这个适配器上有没有输出，再建设备**：建 D3D11 设备在这台机器上
+        // 实测要几百毫秒（合计 1.76 s），给每个空适配器都建一遍纯属浪费
+        // （本机 3 个适配器里只有 1 个接了显示器）。
+        // SAFETY: adapter 有效；只读枚举输出。
+        if !unsafe { adapter_has_output(&adapter) } {
+            continue;
+        }
+        // 设备必须建在**与输出同一个适配器**上，否则 `DuplicateOutput` 会失败。
+        // SAFETY: adapter 有效；create_device 只在该适配器上建设备。
+        let (device, context) = match unsafe { create_device(&adapter) } {
+            Ok(pair) => pair,
+            Err(err) => {
+                reasons.push(format!("适配器 {adapter_index} 建 D3D11 设备失败：{err}"));
+                continue;
+            }
+        };
+        // SAFETY: adapter/device/context 均有效，且设备与输出在同一适配器上。
+        outputs.extend(unsafe { collect_adapter_outputs(&adapter, &device, &context, reasons)? });
+    }
+    Ok(outputs)
+}
+
+/// 枚举一个适配器上的输出，为每个可用输出建立复制通道。
+unsafe fn collect_adapter_outputs(
+    adapter: &IDXGIAdapter1,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    reasons: &mut Vec<String>,
+) -> Result<Vec<Output>> {
+    let mut outputs = Vec::new();
+    let mut output_index = 0u32;
+    // SAFETY: adapter 有效；索引从 0 递增，枚举失败即结束。
+    while let Ok(output) = unsafe { adapter.EnumOutputs(output_index) } {
+        output_index += 1;
+        // SAFETY: output/device/context 均有效；不参加吸附的输出返回 None。
+        if let Some(output) = unsafe { build_output(&output, device, context, reasons) }? {
+            outputs.push(output);
+        }
+    }
+    Ok(outputs)
+}
+
+/// 取输出描述、建复制通道与暂存纹理；不参与吸附的输出返回 `Ok(None)`。
+unsafe fn build_output(
+    output: &IDXGIOutput,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    reasons: &mut Vec<String>,
+) -> Result<Option<Output>> {
+    // SAFETY: output 有效；GetDesc 只读，失败只跳过该输出。
+    let desc = match unsafe { output.GetDesc() } {
+        Ok(desc) => desc,
+        Err(err) => {
+            reasons.push(format!("取输出描述失败：{err}"));
+            return Ok(None);
+        }
+    };
+    if !desc.AttachedToDesktop.as_bool() {
+        return Ok(None);
+    }
+    let device_name = utf16_to_string(&desc.DeviceName);
+    let r: RECT = desc.DesktopCoordinates;
+    let bounds = rect_from_win32(&r);
+    if bounds.is_empty() {
+        return Ok(None);
+    }
+    // SAFETY: output 与 device 属于同一适配器；转换/建通道失败只记录原因。
+    let Some(duplication) = (unsafe { duplicate_output(output, device, &device_name, reasons) })
+    else {
+        return Ok(None);
+    };
+    // SAFETY: device 有效；暂存纹理创建失败会向上传播（由上层回退 GDI）。
+    let staging = unsafe { create_staging_texture(device, bounds.size()) }?;
+    log::info!(
+        "DXGI 桌面复制就绪：{device_name} {}×{} @({},{})",
+        bounds.w,
+        bounds.h,
+        bounds.x,
+        bounds.y
+    );
+    Ok(Some(Output {
+        device_name,
+        bounds,
+        duplication,
+        staging,
+        // 同一适配器上的多个输出共用这个 context（COM 指针 clone 只是加引用计数）
+        context: context.clone(),
+        has_content: false,
+        stale: false,
+        primed: false,
+    }))
+}
+
+/// 由 Win32 的 `RECT` 构造虚拟桌面矩形（物理像素）。
+fn rect_from_win32(rect: &RECT) -> Rect {
+    Rect::new(
+        rect.left,
+        rect.top,
+        (rect.right - rect.left) as u32,
+        (rect.bottom - rect.top) as u32,
+    )
+}
+
+/// 在输出上建 `DuplicateOutput`；失败记录原因并返回 `None`。
+unsafe fn duplicate_output(
+    output: &IDXGIOutput,
+    device: &ID3D11Device,
+    device_name: &str,
+    reasons: &mut Vec<String>,
+) -> Option<IDXGIOutputDuplication> {
+    // SAFETY: output 有效；接口转换失败只记录原因。
+    let output1: IDXGIOutput1 = match output.cast() {
+        Ok(output1) => output1,
+        Err(err) => {
+            reasons.push(format!("{device_name}: IDXGIOutput1 转换失败（{err}）"));
+            return None;
+        }
+    };
+    // SAFETY: output1 与 device 属于同一适配器；DuplicateOutput 失败只返回错误。
+    match unsafe { output1.DuplicateOutput(device) } {
+        Ok(duplication) => Some(duplication),
+        Err(err) => {
+            reasons.push(format!(
+                "{device_name}: DuplicateOutput 失败（{} / {:#x}）",
+                err.message(),
+                err.code().0
+            ));
+            None
+        }
+    }
+}
+
+/// 没有任何输出可用时的错误说明：有逐条原因就合并，否则给出通用说明。
+fn no_output_reason(reasons: &[String]) -> String {
+    format!(
+        "没有任何显示器能建立 DXGI 桌面复制（{}）",
+        if reasons.is_empty() {
+            "没有找到已连接到桌面的输出".to_owned()
+        } else {
+            reasons.join("；")
+        }
+    )
+}
+
 impl Output {
     /// 确保暂存纹理里有一帧，然后把映射出来的像素交给 `f`（BGRA，行距 `pitch`）。
     fn with_surface<R>(&mut self, cold_tries: u32, f: impl FnOnce(&[u8], u32) -> R) -> Result<R> {
         // SAFETY: 所有调用都在同一个线程上顺序执行；`Map`/`Unmap` 严格配对；
         // `mapped.pData` 在 `Unmap` 之前一直有效，闭包不会把它带出去。
         unsafe {
-            let mut tries = 0u32;
-            loop {
-                tries += 1;
-                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-                let mut resource: Option<IDXGIResource> = None;
-                match self.duplication.AcquireNextFrame(
-                    ACQUIRE_TIMEOUT_MS,
-                    &mut info,
-                    &mut resource,
-                ) {
-                    Ok(()) => {
-                        let texture: ID3D11Texture2D = match resource
-                            .ok_or_else(|| Error::Unavailable("桌面复制没有返回资源".to_owned()))?
-                            .cast()
-                        {
-                            Ok(texture) => texture,
-                            Err(err) => {
-                                let _ = self.duplication.ReleaseFrame();
-                                return Err(Error::WinRt(err));
-                            }
-                        };
-                        // 第一帧是空的，丢掉它再要一帧（见 `primed` 的说明）
-                        if !self.primed {
-                            self.primed = true;
-                            let _ = self.duplication.ReleaseFrame();
-                            continue;
-                        }
-                        self.context.CopyResource(&self.staging, &texture);
-                        let _ = self.duplication.ReleaseFrame();
-                        self.has_content = true;
-                        self.stale = false;
-                        break;
-                    }
-                    Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        // 桌面没变：暂存纹理里还是上一次的内容，直接复用
-                        if self.has_content {
-                            self.stale = true;
-                            break;
-                        }
-                        if tries >= cold_tries {
-                            return Err(Error::Unsupported(
-                                "桌面复制一直超时（拿不到第一帧），这次改用 GDI",
-                            ));
-                        }
-                    }
-                    Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
-                        // 分辨率变了 / 进了全屏独占 / 切了用户：这条通道作废
-                        self.has_content = false;
-                        return Err(Error::Unsupported(
-                            "桌面复制失效（ACCESS_LOST），下次会重建",
-                        ));
-                    }
-                    Err(err) => {
-                        return Err(Error::WinRt(err));
-                    }
-                }
-            }
-
+            self.ensure_frame(cold_tries)?;
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -353,17 +366,136 @@ impl Output {
             Ok(result)
         }
     }
+
+    /// 等到一帧可用并把内容拷进暂存纹理；冷启动连续超时则报错回退 GDI。
+    fn ensure_frame(&mut self, cold_tries: u32) -> Result<()> {
+        let mut tries = 0u32;
+        loop {
+            tries += 1;
+            match self.try_acquire() {
+                FrameAttempt::Captured => return Ok(()),
+                FrameAttempt::Primed => continue,
+                FrameAttempt::Stale => return Ok(()),
+                FrameAttempt::TimedOut => {
+                    if tries >= cold_tries {
+                        return Err(Error::Unsupported(
+                            "桌面复制一直超时（拿不到第一帧），这次改用 GDI",
+                        ));
+                    }
+                }
+                FrameAttempt::AccessLost => {
+                    // 分辨率变了 / 进了全屏独占 / 切了用户：这条通道作废
+                    self.has_content = false;
+                    return Err(Error::Unsupported(
+                        "桌面复制失效（ACCESS_LOST），下次会重建",
+                    ));
+                }
+                FrameAttempt::Failed(err) => return Err(err),
+            }
+        }
+    }
+
+    /// 尝试取一次帧：成功拷贝、丢弃冷启动第一帧、复用旧帧或返回失败分类。
+    fn try_acquire(&mut self) -> FrameAttempt {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        // SAFETY: 只在本线程顺序调用 `AcquireNextFrame`；`info`/`resource` 在调用期间有效。
+        match unsafe {
+            self.duplication
+                .AcquireNextFrame(ACQUIRE_TIMEOUT_MS, &mut info, &mut resource)
+        } {
+            Ok(()) => self.capture_acquired(resource),
+            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                // 桌面没变：暂存纹理里还是上一次的内容，直接复用
+                if self.has_content {
+                    self.stale = true;
+                    FrameAttempt::Stale
+                } else {
+                    FrameAttempt::TimedOut
+                }
+            }
+            Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => FrameAttempt::AccessLost,
+            Err(err) => FrameAttempt::Failed(Error::WinRt(err)),
+        }
+    }
+
+    /// 已成功 `AcquireNextFrame`：校验资源、丢弃首帧、拷贝像素并释放帧。
+    fn capture_acquired(&mut self, resource: Option<IDXGIResource>) -> FrameAttempt {
+        let Some(resource) = resource else {
+            return FrameAttempt::Failed(Error::Unavailable("桌面复制没有返回资源".to_owned()));
+        };
+        let texture: ID3D11Texture2D = match resource.cast() {
+            Ok(texture) => texture,
+            Err(err) => {
+                release_frame(&self.duplication);
+                return FrameAttempt::Failed(Error::WinRt(err));
+            }
+        };
+        // 第一帧是空的，丢掉它再要一帧（见 `primed` 的说明）
+        if !self.primed {
+            self.primed = true;
+            release_frame(&self.duplication);
+            return FrameAttempt::Primed;
+        }
+        // SAFETY: staging 与 texture 都由同一个 device 创建，尺寸一致；只做 GPU 拷贝。
+        unsafe { self.context.CopyResource(&self.staging, &texture) };
+        release_frame(&self.duplication);
+        self.has_content = true;
+        self.stale = false;
+        FrameAttempt::Captured
+    }
+}
+
+/// 一次取帧尝试的结果分类。
+enum FrameAttempt {
+    /// 已把一帧拷贝进暂存纹理。
+    Captured,
+    /// 丢弃了建立复制通道后的第一帧，还需继续。
+    Primed,
+    /// 桌面未变化，复用了已有内容。
+    Stale,
+    /// 本次等待超时且尚无可用内容。
+    TimedOut,
+    /// 通道失效，下次调用时重建。
+    AccessLost,
+    /// 其它错误，直接向上返回。
+    Failed(Error),
+}
+
+/// 释放当前帧；失败仅说明帧已失效，不影响后续读取或重建，记录调试日志后继续。
+fn release_frame(duplication: &IDXGIOutputDuplication) {
+    // SAFETY: duplication 有效；ReleaseFrame 对未持有帧的调用只返回错误，不破坏内存。
+    if let Err(err) = unsafe { duplication.ReleaseFrame() } {
+        log::debug!("释放桌面复制帧失败（忽略）：{err}");
+    }
+}
+
+/// `copy_subrect` 的源/目标位置参数：避免一组同类型矩形与步长互换位置。
+struct SubrectCopy<'a> {
+    /// 源像素（整块显示器，BGRA）。
+    src: &'a [u8],
+    /// 源行距（字节）。
+    pitch: u32,
+    /// 源在虚拟桌面里的矩形。
+    src_bounds: Rect,
+    /// 目标帧。
+    target: &'a mut Frame,
+    /// 目标原点在虚拟桌面里的矩形。
+    target_origin: Rect,
+    /// 源与目标的交集。
+    inter: Rect,
 }
 
 /// 把 `src`（整块显示器，行距 `pitch`）里 `inter` 那块拷进 `target`（以 `target_origin` 为原点的 BGRA 缓冲）。
-fn copy_subrect(
-    src: &[u8],
-    pitch: u32,
-    src_bounds: Rect,
-    target: &mut Frame,
-    target_origin: Rect,
-    inter: Rect,
-) {
+fn copy_subrect(copy: SubrectCopy<'_>) {
+    let SubrectCopy {
+        src,
+        pitch,
+        src_bounds,
+        target,
+        target_origin,
+        inter,
+    } = copy;
     let row_bytes = (inter.w as usize) * 4;
     let src_x = (inter.x - src_bounds.x).max(0) as usize;
     let src_y = (inter.y - src_bounds.y).max(0) as usize;
@@ -659,14 +791,14 @@ mod tests {
         let mut target = Frame::new(Size::new(4, 1));
         // 目标区域是「y=1 那一行」，源里取 (1,1) 起的 3 个像素：
         // 于是 dst_y 必须是 0（相对目标），src_y 是 1 —— 正是容易写错的地方
-        copy_subrect(
-            &src,
-            pitch as u32,
-            Rect::new(0, 0, 4, 2),
-            &mut target,
-            Rect::new(0, 1, 4, 1),
-            Rect::new(1, 1, 3, 1),
-        );
+        copy_subrect(SubrectCopy {
+            src: &src,
+            pitch: pitch as u32,
+            src_bounds: Rect::new(0, 0, 4, 2),
+            target: &mut target,
+            target_origin: Rect::new(0, 1, 4, 1),
+            inter: Rect::new(1, 1, 3, 1),
+        });
         // 目标第 0 列留空（源从 x=1 开始），源 (1,1)/(2,1)/(3,1) 落在目标第 1/2/3 列。
         // 源里的值是 `x + y*10`，所以这一行读到 11 / 12 / 13。
         let pixel = |index: usize| target.data()[index * 4..index * 4 + 4].to_vec();

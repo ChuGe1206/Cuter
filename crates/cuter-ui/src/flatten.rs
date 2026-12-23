@@ -92,6 +92,30 @@ pub fn flatten(base: &Frame, annotations: &[Annotation], font: Option<FontRef<'_
 // 栅格化上下文
 // ============================================================================
 
+/// 折线类标注的两种来源：自由画笔（单点画圆点）与荧光笔（单点不成笔）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolylineKind {
+    Freehand,
+    Highlighter,
+}
+
+/// 一段文字标注的绘制参数。
+struct TextRun<'a> {
+    pos: Pos2,
+    text: &'a str,
+    color: Color32,
+    size: f32,
+}
+
+/// 一个序号标记的绘制参数。
+#[derive(Clone, Copy)]
+struct CounterMark {
+    center: Pos2,
+    index: u32,
+    color: Color32,
+    radius: f32,
+}
+
 /// 一次 `flatten` 调用的绘制上下文：目标帧 + 已解析的字体。
 struct Baker<'f, 'a> {
     frame: &'f mut Frame,
@@ -111,112 +135,186 @@ impl Baker<'_, '_> {
     /// 按 [`Annotation`] 变体分派，几何逐条对齐 `annotate.rs` 的 egui 预览。
     fn draw(&mut self, annotation: &Annotation) {
         match annotation {
-            Annotation::Rect {
-                rect,
-                stroke,
-                fill,
-                rounding,
-            } => {
-                // egui 预览用 `CornerRadius::same(rounding.round() as u8)` 吸收圆角，
-                // 这里取整到同样的粒度，保证预览与导出不会差出半个像素。
-                let rounding = rounding.round().clamp(0.0, 255.0);
-                if let Some(fill) = fill {
-                    if rounding > 0.0 {
-                        fill_rounded_rect(self.frame, *rect, rounding, *fill);
-                    } else {
-                        fill_rect(self.frame, *rect, *fill);
-                    }
-                }
-                stroke_rect(self.frame, *rect, stroke.width, stroke.color, rounding);
+            Annotation::Rect { .. } => self.draw_rect(annotation),
+            Annotation::Ellipse { .. } => self.draw_ellipse(annotation),
+            Annotation::Arrow { .. } => self.draw_arrow(annotation),
+            Annotation::Freehand { .. } => self.draw_polyline(annotation, PolylineKind::Freehand),
+            Annotation::Highlighter { .. } => {
+                self.draw_polyline(annotation, PolylineKind::Highlighter)
             }
-            Annotation::Ellipse { rect, stroke, fill } => {
-                if let Some(fill) = fill {
-                    fill_ellipse(self.frame, *rect, *fill);
-                }
-                stroke_ellipse(self.frame, *rect, stroke.width, stroke.color);
-            }
-            Annotation::Arrow {
-                from,
-                to,
-                stroke,
-                head_len,
-            } => {
-                stroke_line(self.frame, *from, *to, stroke.width, stroke.color, true);
-                let dir = *to - *from;
-                let len = dir.length();
-                if len > 1.0 {
-                    // 与 egui 预览完全相同的头部公式：
-                    // unit = dir / len，normal = (-unit.y, unit.x)，
-                    // 两条后掠边连到 to - unit·head + normal·(head·0.45·side)。
-                    let unit = dir / len;
-                    let head_len = head_len.min(len * 0.6);
-                    let normal = Vec2::new(-unit.y, unit.x);
-                    for side in [1.0_f32, -1.0] {
-                        let tip = *to - unit * head_len + normal * (head_len * 0.45 * side);
-                        stroke_line(self.frame, *to, tip, stroke.width, stroke.color, true);
-                    }
-                }
-            }
-            Annotation::Freehand { points, stroke } => {
-                if points.len() == 1 {
-                    fill_circle(self.frame, points[0], stroke.width * 0.5, stroke.color);
-                } else if points.len() > 1 {
-                    stroke_polyline(self.frame, points, stroke.width, stroke.color);
-                }
-            }
-            Annotation::Highlighter {
-                points,
-                color,
-                width,
-            } => {
-                // 与预览一致：单点不成笔（颜色自带 alpha，交给混合函数处理）。
-                if points.len() > 1 {
-                    stroke_polyline(self.frame, points, *width, *color);
-                }
-            }
-            Annotation::Text {
-                pos,
-                text,
-                color,
-                size,
-            } => self.text(*pos, text, *color, *size),
-            Annotation::Counter {
-                center,
-                index,
-                color,
-                radius,
-            } => self.counter(*center, *index, *color, *radius),
+            Annotation::Text { .. } => self.draw_text(annotation),
+            Annotation::Counter { .. } => self.draw_counter(annotation),
         }
     }
 
+    /// 矩形：可选填充（圆角取整后选圆角/直角路径）+ 描边。
+    fn draw_rect(&mut self, annotation: &Annotation) {
+        let Annotation::Rect {
+            rect,
+            stroke,
+            fill,
+            rounding,
+        } = annotation
+        else {
+            return;
+        };
+        // egui 预览用 `CornerRadius::same(rounding.round() as u8)` 吸收圆角，
+        // 这里取整到同样的粒度，保证预览与导出不会差出半个像素。
+        let rounding = rounding.round().clamp(0.0, 255.0);
+        if let Some(fill) = fill {
+            if rounding > 0.0 {
+                fill_rounded_rect(self.frame, *rect, rounding, *fill);
+            } else {
+                fill_rect(self.frame, *rect, *fill);
+            }
+        }
+        stroke_rect(
+            self.frame,
+            *rect,
+            StrokeStyle::new(stroke.width, stroke.color),
+            rounding,
+        );
+    }
+
+    /// 椭圆：可选填充 + 描边。
+    fn draw_ellipse(&mut self, annotation: &Annotation) {
+        let Annotation::Ellipse { rect, stroke, fill } = annotation else {
+            return;
+        };
+        if let Some(fill) = fill {
+            fill_ellipse(self.frame, *rect, *fill);
+        }
+        stroke_ellipse(self.frame, *rect, stroke.width, stroke.color);
+    }
+
+    /// 箭头：圆帽箭杆 + 两条按箭头长度比例后掠的边。
+    fn draw_arrow(&mut self, annotation: &Annotation) {
+        let Annotation::Arrow {
+            from,
+            to,
+            stroke,
+            head_len,
+        } = annotation
+        else {
+            return;
+        };
+        let style = StrokeStyle::new(stroke.width, stroke.color);
+        stroke_line(self.frame, Segment::new(*from, *to), style);
+        let dir = *to - *from;
+        let len = dir.length();
+        if len <= 1.0 {
+            return;
+        }
+        // 与 egui 预览完全相同的头部公式：
+        // unit = dir / len，normal = (-unit.y, unit.x)，
+        // 两条后掠边连到 to - unit·head + normal·(head·0.45·side)。
+        let unit = dir / len;
+        let head_len = head_len.min(len * 0.6);
+        let normal = Vec2::new(-unit.y, unit.x);
+        for side in [1.0_f32, -1.0] {
+            let tip = *to - unit * head_len + normal * (head_len * 0.45 * side);
+            stroke_line(self.frame, Segment::new(*to, tip), style);
+        }
+    }
+
+    /// 自由画笔 / 荧光笔：单点画圆（仅自由画笔），多点走折线光栅化。
+    fn draw_polyline(&mut self, annotation: &Annotation, kind: PolylineKind) {
+        let (points, width, color) = match (kind, annotation) {
+            (PolylineKind::Freehand, Annotation::Freehand { points, stroke }) => {
+                (points, stroke.width, stroke.color)
+            }
+            (
+                PolylineKind::Highlighter,
+                Annotation::Highlighter {
+                    points,
+                    color,
+                    width,
+                },
+            ) => (points, *width, *color),
+            _ => return,
+        };
+        if points.len() == 1 {
+            if kind == PolylineKind::Freehand {
+                fill_circle(self.frame, points[0], width * 0.5, color);
+            }
+            return;
+        }
+        if points.len() > 1 {
+            stroke_polyline(self.frame, points, width, color);
+        }
+    }
+
+    /// 文字标注：生成字形位图并直接绘制。
+    fn draw_text(&mut self, annotation: &Annotation) {
+        let Annotation::Text {
+            pos,
+            text,
+            color,
+            size,
+        } = annotation
+        else {
+            return;
+        };
+        self.text(TextRun {
+            pos: *pos,
+            text,
+            color: *color,
+            size: *size,
+        });
+    }
+
+    /// 序号标记：圆 + 居中的序号数字。
+    fn draw_counter(&mut self, annotation: &Annotation) {
+        let Annotation::Counter {
+            center,
+            index,
+            color,
+            radius,
+        } = annotation
+        else {
+            return;
+        };
+        self.counter(CounterMark {
+            center: *center,
+            index: *index,
+            color: *color,
+            radius: *radius,
+        });
+    }
+
     /// 文字标注：`pos` 为文字**左上角**（对应 `Align2::LEFT_TOP`）。
-    fn text(&mut self, pos: Pos2, text: &str, color: Color32, size: f32) {
-        if text.is_empty() || !is_positive(size) {
+    fn text(&mut self, run: TextRun<'_>) {
+        if run.text.is_empty() || !is_positive(run.size) {
             return;
         }
         let has_font = self.font.is_some();
         let mut drawn = false;
         if let Some(font) = self.font.as_ref() {
-            let glyphs = layout_glyphs(font, text, size, pos);
+            let glyphs = layout_glyphs(font, run.text, run.size, run.pos);
             if !glyphs.is_empty() {
-                draw_glyphs(self.frame, &glyphs, color);
+                draw_glyphs(self.frame, &glyphs, run.color);
                 drawn = true;
             }
         }
         if !drawn && !has_font {
             // 降级：画一个与 `Annotation::bounds()` 同尺寸的空心占位框。
             self.warn_missing_font();
-            let placeholder = estimated_text_bounds(pos, text, size);
-            stroke_rect(self.frame, placeholder, 1.0, color, 0.0);
+            let placeholder = estimated_text_bounds(run.pos, run.text, run.size);
+            stroke_rect(
+                self.frame,
+                placeholder,
+                StrokeStyle::new(1.0, run.color),
+                0.0,
+            );
         }
     }
 
     /// 序号标记：实心圆 + 水平垂直都居中的白色数字。
-    fn counter(&mut self, center: Pos2, index: u32, color: Color32, radius: f32) {
-        if !is_positive(radius) {
+    fn counter(&mut self, mark: CounterMark) {
+        if !is_positive(mark.radius) {
             return;
         }
-        fill_circle(self.frame, center, radius, color);
+        fill_circle(self.frame, mark.center, mark.radius, mark.color);
         if self.font.is_none() {
             // 降级：只画圆（圆形标注本身已经表达了序号位置）。
             self.warn_missing_font();
@@ -225,15 +323,15 @@ impl Baker<'_, '_> {
         let Some(font) = self.font.as_ref() else {
             return;
         };
-        let text = index.to_string();
-        let size = radius * 1.25;
+        let text = mark.index.to_string();
+        let size = mark.radius * 1.25;
         // 先按原点排版量出**字形的实际像素包围盒**，再把它的中心挪到圆心：
         // 不假设数字等宽，所以 "1" 和 "8" 都能真正居中。
         let glyphs = layout_glyphs(font, &text, size, Pos2::ZERO);
         let Some(bounds) = glyph_union(&glyphs) else {
             return;
         };
-        let shift = center - bounds.center();
+        let shift = mark.center - bounds.center();
         // 用带小数的原点重新排版，等价于带子像素精度的平移。
         let glyphs = layout_glyphs(font, &text, size, Pos2::new(shift.x, shift.y));
         draw_glyphs(self.frame, &glyphs, Color32::WHITE);
@@ -300,6 +398,45 @@ fn to_u8(v: f32) -> u8 {
     (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
+/// 一个像素的墨色与覆盖率。
+#[derive(Clone, Copy)]
+struct PixelInk {
+    color: Color32,
+    coverage: f32,
+}
+
+impl PixelInk {
+    fn new(color: Color32, coverage: f32) -> Self {
+        Self { color, coverage }
+    }
+}
+
+/// 线段的两端。
+#[derive(Clone, Copy)]
+struct Segment {
+    a: Pos2,
+    b: Pos2,
+}
+
+impl Segment {
+    fn new(a: Pos2, b: Pos2) -> Self {
+        Self { a, b }
+    }
+}
+
+/// 描边的宽度与颜色。
+#[derive(Clone, Copy)]
+struct StrokeStyle {
+    width: f32,
+    color: Color32,
+}
+
+impl StrokeStyle {
+    fn new(width: f32, color: Color32) -> Self {
+        Self { width, color }
+    }
+}
+
 /// 以 `coverage` 的覆盖率把 `color` 混合到像素 `(x, y)` 上（直通 alpha 的 source-over，
 /// 与 `Frame::blend` 同义）。
 ///
@@ -310,7 +447,8 @@ fn to_u8(v: f32) -> u8 {
 ///   目标不透明时与旧公式逐像素一致；半透明底图（贴图、透明 PNG）不再偏亮。
 ///
 /// 越界坐标、零覆盖率、`NaN` 一律静默忽略——越界写入必须绝对避免。
-fn blend_pixel(frame: &mut Frame, x: i32, y: i32, color: Color32, coverage: f32) {
+fn blend_pixel(frame: &mut Frame, x: i32, y: i32, ink: PixelInk) {
+    let PixelInk { color, coverage } = ink;
     if !is_positive(coverage) {
         return;
     }
@@ -358,20 +496,6 @@ fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     }
     let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
     (p - (a + ab * t)).length()
-}
-
-/// 「平头」线段的最短距离：投影落在两端之外时返回 `None`（该点完全不被覆盖）。
-fn distance_to_flat_segment(p: Pos2, a: Pos2, b: Pos2) -> Option<f32> {
-    let ab = b - a;
-    let len2 = ab.length_sq();
-    if len2 <= 1e-12 {
-        return None;
-    }
-    let t = (p - a).dot(ab) / len2;
-    if !(0.0..=1.0).contains(&t) {
-        return None;
-    }
-    Some((p - (a + ab * t)).length())
 }
 
 /// 单个像素与轴对齐矩形的**精确**重叠面积（`0..=1`）。
@@ -453,7 +577,7 @@ fn fill_circle(frame: &mut Frame, center: Pos2, radius: f32, color: Color32) {
         for x in clip.x0..clip.x1 {
             let p = Pos2::new(x as f32 + 0.5, py);
             let distance = (p - center).length() - radius;
-            blend_pixel(frame, x, y, color, 0.5 - distance);
+            blend_pixel(frame, x, y, PixelInk::new(color, 0.5 - distance));
         }
     }
 }
@@ -468,7 +592,7 @@ fn fill_rect(frame: &mut Frame, rect: ERect, color: Color32) {
         let py = y as f32 + 0.5;
         for x in clip.x0..clip.x1 {
             let coverage = box_coverage(rect, x as f32 + 0.5, py);
-            blend_pixel(frame, x, y, color, coverage);
+            blend_pixel(frame, x, y, PixelInk::new(color, coverage));
         }
     }
 }
@@ -483,20 +607,21 @@ fn fill_rounded_rect(frame: &mut Frame, rect: ERect, rounding: f32, color: Color
         let py = y as f32 + 0.5;
         for x in clip.x0..clip.x1 {
             let d = rounded_rect_sdf(Pos2::new(x as f32 + 0.5, py), rect, rounding);
-            blend_pixel(frame, x, y, color, 0.5 - d);
+            blend_pixel(frame, x, y, PixelInk::new(color, 0.5 - d));
         }
     }
 }
 
-/// 线段描边。`round_cap` 为真时按「胶囊」处理（两端为半圆帽）。
+/// 线段描边：按「胶囊」处理（两端为半圆帽）。
 ///
 /// `coverage = clamp(w/2 + 0.5 - dist, 0, 1)`：到线段的距离不小于 `w/2`
 /// 的像素被覆盖，落在边界 ±0.5 像素内的像素拿到 0..1 的中间覆盖率。
-fn stroke_line(frame: &mut Frame, a: Pos2, b: Pos2, width: f32, color: Color32, round_cap: bool) {
-    if !is_positive(width) {
+fn stroke_line(frame: &mut Frame, seg: Segment, style: StrokeStyle) {
+    if !is_positive(style.width) {
         return;
     }
-    let half = width * 0.5;
+    let (a, b) = (seg.a, seg.b);
+    let half = style.width * 0.5;
     let reach = half + 1.0;
     let Some(clip) = clip_bounds(
         frame,
@@ -509,15 +634,13 @@ fn stroke_line(frame: &mut Frame, a: Pos2, b: Pos2, width: f32, color: Color32, 
         let py = y as f32 + 0.5;
         for x in clip.x0..clip.x1 {
             let p = Pos2::new(x as f32 + 0.5, py);
-            let distance = if round_cap {
-                distance_to_segment(p, a, b)
-            } else {
-                match distance_to_flat_segment(p, a, b) {
-                    Some(d) => d,
-                    None => continue,
-                }
-            };
-            blend_pixel(frame, x, y, color, half + 0.5 - distance);
+            let distance = distance_to_segment(p, a, b);
+            blend_pixel(
+                frame,
+                x,
+                y,
+                PixelInk::new(style.color, half + 0.5 - distance),
+            );
         }
     }
 }
@@ -539,7 +662,35 @@ fn stroke_polyline(frame: &mut Frame, points: &[Pos2], width: f32, color: Color3
     let half = width * 0.5;
     let reach = half + 1.0;
 
-    // 所有有限点的总包围盒，再外扩线宽与抗锯齿余量。
+    let Some((min, max)) = finite_bounds(points) else {
+        return;
+    };
+    let pad = Vec2::splat(reach);
+    let Some(clip) = clip_bounds(frame, min - pad, max + pad) else {
+        return;
+    };
+    let bw = (clip.x1 - clip.x0) as usize;
+    let bh = (clip.y1 - clip.y0) as usize;
+    let mut coverage = vec![0.0f32; bw * bh];
+
+    let mut buffer = CoverageBuffer {
+        coverage: &mut coverage,
+        clip,
+        width: bw,
+    };
+    for pair in points.windows(2) {
+        buffer.accumulate_capsule(frame, Segment::new(pair[0], pair[1]), half);
+    }
+    // 拐点圆帽：与相邻线段的圆帽落在同一缓冲区里取 max，不再额外叠加一层。
+    for joint in &points[1..points.len() - 1] {
+        buffer.accumulate_joint(frame, *joint, half);
+    }
+    // 每个像素只做一次 source-over。
+    buffer.blend(frame, color);
+}
+
+/// 所有有限点的包围盒；没有任何有限点时返回 `None`。
+fn finite_bounds(points: &[Pos2]) -> Option<(Pos2, Pos2)> {
     let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
     let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
     for p in points {
@@ -551,85 +702,99 @@ fn stroke_polyline(frame: &mut Frame, points: &[Pos2], width: f32, color: Color3
         }
     }
     if !min.x.is_finite() || !min.y.is_finite() || !max.x.is_finite() || !max.y.is_finite() {
-        return;
+        return None;
     }
-    let pad = Vec2::splat(reach);
-    let Some(clip) = clip_bounds(frame, min - pad, max + pad) else {
-        return;
-    };
-    let bw = (clip.x1 - clip.x0) as usize;
-    let bh = (clip.y1 - clip.y0) as usize;
-    let mut coverage = vec![0.0f32; bw * bh];
+    Some((min, max))
+}
 
-    for pair in points.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
+/// 折线描边的覆盖率缓冲：像素取逐段/逐拐点的最大覆盖率，最后统一混合一次。
+struct CoverageBuffer<'a> {
+    coverage: &'a mut [f32],
+    clip: Clip,
+    width: usize,
+}
+
+impl CoverageBuffer<'_> {
+    /// 某段胶囊对 `x, y` 的覆盖率，与总包围盒求交后写入缓冲（取最大值）。
+    fn accumulate_capsule(&mut self, frame: &Frame, seg: Segment, half: f32) {
+        let (a, b) = (seg.a, seg.b);
+        let reach = half + 1.0;
         let Some(seg) = clip_bounds(
             frame,
             a.min(b) - Vec2::splat(reach),
             a.max(b) + Vec2::splat(reach),
         ) else {
-            continue;
+            return;
         };
-        // 与整条折线的总包围盒求交，保证索引落在缓冲里。
-        let (x0, y0) = (seg.x0.max(clip.x0), seg.y0.max(clip.y0));
-        let (x1, y1) = (seg.x1.min(clip.x1), seg.y1.min(clip.y1));
-        if x1 <= x0 || y1 <= y0 {
-            continue;
-        }
+        let Some((x0, y0, x1, y1)) = self.intersect(seg) else {
+            return;
+        };
         for y in y0..y1 {
             let py = y as f32 + 0.5;
             for x in x0..x1 {
                 let p = Pos2::new(x as f32 + 0.5, py);
                 let cov = half + 0.5 - distance_to_segment(p, a, b);
                 if cov > 0.0 {
-                    let index = (y - clip.y0) as usize * bw + (x - clip.x0) as usize;
-                    let cov = cov.min(1.0);
-                    if cov > coverage[index] {
-                        coverage[index] = cov;
-                    }
+                    self.raise(x, y, cov.min(1.0));
                 }
             }
         }
     }
-    // 拐点圆帽：与相邻线段的圆帽落在同一缓冲区里取 max，不再额外叠加一层。
-    for joint in &points[1..points.len() - 1] {
+
+    /// 拐点圆帽的覆盖率，同样写入缓冲取最大值。
+    fn accumulate_joint(&mut self, frame: &Frame, joint: Pos2, half: f32) {
         if !joint.x.is_finite() || !joint.y.is_finite() {
-            continue;
+            return;
         }
+        let reach = half + 1.0;
         let Some(round) = clip_bounds(
             frame,
-            *joint - Vec2::splat(reach),
-            *joint + Vec2::splat(reach),
+            joint - Vec2::splat(reach),
+            joint + Vec2::splat(reach),
         ) else {
-            continue;
+            return;
         };
-        let (x0, y0) = (round.x0.max(clip.x0), round.y0.max(clip.y0));
-        let (x1, y1) = (round.x1.min(clip.x1), round.y1.min(clip.y1));
-        if x1 <= x0 || y1 <= y0 {
-            continue;
-        }
+        let Some((x0, y0, x1, y1)) = self.intersect(round) else {
+            return;
+        };
         for y in y0..y1 {
             let py = y as f32 + 0.5;
             for x in x0..x1 {
                 let p = Pos2::new(x as f32 + 0.5, py);
-                let distance = (p - *joint).length();
-                let cov = half + 0.5 - distance;
+                let cov = half + 0.5 - (p - joint).length();
                 if cov > 0.0 {
-                    let index = (y - clip.y0) as usize * bw + (x - clip.x0) as usize;
-                    let cov = cov.min(1.0);
-                    if cov > coverage[index] {
-                        coverage[index] = cov;
-                    }
+                    self.raise(x, y, cov.min(1.0));
                 }
             }
         }
     }
-    // 每个像素只做一次 source-over。
-    for (offset, &cov) in coverage.iter().enumerate() {
-        if cov > 0.0 {
-            let x = clip.x0 + (offset % bw) as i32;
-            let y = clip.y0 + (offset / bw) as i32;
-            blend_pixel(frame, x, y, color, cov);
+
+    /// 与整条折线的总包围盒求交，保证索引落在缓冲里。
+    fn intersect(&self, seg: Clip) -> Option<(i32, i32, i32, i32)> {
+        let x0 = seg.x0.max(self.clip.x0);
+        let y0 = seg.y0.max(self.clip.y0);
+        let x1 = seg.x1.min(self.clip.x1);
+        let y1 = seg.y1.min(self.clip.y1);
+        (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+    }
+
+    /// 只在更大的覆盖率时写入，避免重叠处叠加变深。
+    fn raise(&mut self, x: i32, y: i32, coverage: f32) {
+        let index = (y - self.clip.y0) as usize * self.width + (x - self.clip.x0) as usize;
+        if coverage > self.coverage[index] {
+            self.coverage[index] = coverage;
+        }
+    }
+
+    /// 每个像素只做一次 source-over。
+    fn blend(self, frame: &mut Frame, color: Color32) {
+        for (offset, &cov) in self.coverage.iter().enumerate() {
+            if cov <= 0.0 {
+                continue;
+            }
+            let x = self.clip.x0 + (offset % self.width) as i32;
+            let y = self.clip.y0 + (offset / self.width) as i32;
+            blend_pixel(frame, x, y, PixelInk::new(color, cov));
         }
     }
 }
@@ -651,7 +816,7 @@ fn stroke_ellipse(frame: &mut Frame, rect: ERect, width: f32, color: Color32) {
         let py = y as f32 + 0.5;
         for x in clip.x0..clip.x1 {
             let d = ellipse_sdf(Pos2::new(x as f32 + 0.5, py), center, rx, ry);
-            blend_pixel(frame, x, y, color, half + 0.5 - d.abs());
+            blend_pixel(frame, x, y, PixelInk::new(color, half + 0.5 - d.abs()));
         }
     }
 }
@@ -669,7 +834,7 @@ fn fill_ellipse(frame: &mut Frame, rect: ERect, color: Color32) {
         let py = y as f32 + 0.5;
         for x in clip.x0..clip.x1 {
             let d = ellipse_sdf(Pos2::new(x as f32 + 0.5, py), center, rx, ry);
-            blend_pixel(frame, x, y, color, 0.5 - d);
+            blend_pixel(frame, x, y, PixelInk::new(color, 0.5 - d));
         }
     }
 }
@@ -678,12 +843,12 @@ fn fill_ellipse(frame: &mut Frame, rect: ERect, color: Color32) {
 ///
 /// 直角情况用「外框覆盖率 - 内框覆盖率」的精确解，比距离场更干净；
 /// 圆角情况退回到圆角矩形距离场。
-fn stroke_rect(frame: &mut Frame, rect: ERect, width: f32, color: Color32, rounding: f32) {
-    if !is_positive(width) {
+fn stroke_rect(frame: &mut Frame, rect: ERect, style: StrokeStyle, rounding: f32) {
+    if !is_positive(style.width) {
         return;
     }
     let rect = normalized(rect);
-    let half = width * 0.5;
+    let half = style.width * 0.5;
     let Some(clip) = clip_rect(frame, rect.expand(half + 1.0)) else {
         return;
     };
@@ -700,7 +865,7 @@ fn stroke_rect(frame: &mut Frame, rect: ERect, width: f32, color: Color32, round
             } else {
                 box_coverage(outer, px, py) - inner.map_or(0.0, |i| box_coverage(i, px, py))
             };
-            blend_pixel(frame, x, y, color, coverage);
+            blend_pixel(frame, x, y, PixelInk::new(style.color, coverage));
         }
     }
 }
@@ -775,7 +940,12 @@ fn draw_glyphs(frame: &mut Frame, glyphs: &[OutlinedGlyph], color: Color32) {
         let ox = bounds.min.x as i32;
         let oy = bounds.min.y as i32;
         glyph.draw(|gx, gy, coverage| {
-            blend_pixel(frame, ox + gx as i32, oy + gy as i32, color, coverage);
+            blend_pixel(
+                frame,
+                ox + gx as i32,
+                oy + gy as i32,
+                PixelInk::new(color, coverage),
+            );
         });
     }
 }
@@ -1089,7 +1259,7 @@ mod tests {
 
         // 不透明底图上的半覆盖：alpha 保持 255，颜色取中间值
         let mut opaque = Frame::filled(Size::new(2, 2), [0, 0, 0, 255]);
-        blend_pixel(&mut opaque, 0, 0, Color32::WHITE, 0.5);
+        blend_pixel(&mut opaque, 0, 0, PixelInk::new(Color32::WHITE, 0.5));
         let q = opaque.pixel(0, 0);
         assert_eq!(q[3], 255, "不透明底图的 alpha 不应被降低");
         assert!(
@@ -1098,9 +1268,9 @@ mod tests {
         );
 
         // 越界写入必须被静默忽略（不 panic、不越界）
-        blend_pixel(&mut opaque, -1, -1, Color32::WHITE, 1.0);
-        blend_pixel(&mut opaque, 2, 2, Color32::WHITE, 1.0);
-        blend_pixel(&mut opaque, 0, 0, Color32::WHITE, f32::NAN);
+        blend_pixel(&mut opaque, -1, -1, PixelInk::new(Color32::WHITE, 1.0));
+        blend_pixel(&mut opaque, 2, 2, PixelInk::new(Color32::WHITE, 1.0));
+        blend_pixel(&mut opaque, 0, 0, PixelInk::new(Color32::WHITE, f32::NAN));
     }
 
     #[test]
@@ -1118,8 +1288,7 @@ mod tests {
             &mut got,
             0,
             0,
-            Color32::from_rgba_unmultiplied(255, 0, 0, 128),
-            1.0,
+            PixelInk::new(Color32::from_rgba_unmultiplied(255, 0, 0, 128), 1.0),
         );
         let e = expected.pixel(0, 0);
         let g = got.pixel(0, 0);

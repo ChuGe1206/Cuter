@@ -98,13 +98,13 @@ GetAsyncKeyState 驱动遮罩框选，修正工具条灰边/选区光标/开场�
 线程、修正遮罩首帧 ppp 尺寸、加透明遮罩；0.1.79 回退帧泵修复卡死；0.1.80 加遮罩焦点确认重试；
 0.1.81 遮罩默认借用预建根窗口呈现（可 `CUTER_OVERLAY_DEFERRED=1` 回退）；0.1.82 root-host
 首帧前装载字体、并让异步吸附原地沿用上次控件矩形。0.1.83 按 code-standards 完成 fmt 基线、
-公共 API 文档与 CI 门禁配置。
+公共 API 文档与 CI 门禁配置。0.1.84 重做紧凑托盘 root-host 菜单、修 CI 门禁并拆分规范存量。
 均不新增/删除配置字段，也不改变持久化格式。
 
-**验证口径（0.1.83，2026-12-23）**：`cargo test --workspace` 为 **488 passed / 0 failed /
+**验证口径（0.1.84，2026-12-23）**：`cargo test --workspace` 为 **488 passed / 0 failed /
 11 ignored**（ignored 是需要交互桌面/外网/模态框的既有测试，不是通过）；本轮没有批量运行
 32 条桌面探针，不能据上表探针名声称它们已全绿。验收细节以 `docs/BUG-AUDIT.md` 的验收记录与
-`docs/HANDOFF.md` 第95–107节为准。
+`docs/HANDOFF.md` 第95–108节为准。
 
 ---
 

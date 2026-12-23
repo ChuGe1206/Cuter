@@ -309,28 +309,7 @@ impl Frame {
             return;
         }
         let radius = radius.min(full.w.max(full.h)) as usize;
-        // 每一遍都会把有效支撑再向外扩 radius，所以 passes 遍需要
-        // radius * passes 的原始像素。只需保留到能覆盖整张图为止；
-        // 用 i64 计算扩张后的边界，避免大 radius/passes 或手工构造的
-        // 极端坐标在 `Rect::inflate` 的 i32 加减中溢出。
-        let full_span = u64::from(full.w.max(full.h));
-        let padding = (radius as u64)
-            .saturating_mul(u64::from(passes))
-            .min(full_span) as i64;
-        let full_left = i64::from(full.x);
-        let full_top = i64::from(full.y);
-        let full_right = full_left + i64::from(full.w);
-        let full_bottom = full_top + i64::from(full.h);
-        let left = (i64::from(region.x) - padding).max(full_left);
-        let top = (i64::from(region.y) - padding).max(full_top);
-        let right = (i64::from(region.x) + i64::from(region.w) + padding).min(full_right);
-        let bottom = (i64::from(region.y) + i64::from(region.h) + padding).min(full_bottom);
-        let work = Rect::new(
-            left as i32,
-            top as i32,
-            (right - left) as u32,
-            (bottom - top) as u32,
-        );
+        let work = blur_work_rect(full, region, radius, passes);
         let (w, h) = (work.w as usize, work.h as usize);
 
         let mut buf = vec![0u8; w * h * 4];
@@ -343,8 +322,20 @@ impl Frame {
 
         let mut tmp = vec![0u8; buf.len()];
         for _ in 0..passes {
-            box_blur_h(&buf, &mut tmp, w, h, radius);
-            box_blur_v(&tmp, &mut buf, w, h, radius);
+            box_blur_h(BoxBlur {
+                src: &buf,
+                dst: &mut tmp,
+                w,
+                h,
+                radius,
+            });
+            box_blur_v(BoxBlur {
+                src: &tmp,
+                dst: &mut buf,
+                w,
+                h,
+                radius,
+            });
         }
 
         // 只把 region 部分写回
@@ -502,6 +493,33 @@ impl Frame {
     }
 }
 
+/// `blur` 的工作区：把 `region` 向外扩 `radius * passes` 行并夹在整张图内。
+///
+/// 每一遍都会把有效支撑再向外扩 `radius`，所以 `passes` 遍需要
+/// `radius * passes` 的原始像素。只需保留到能覆盖整张图为止；
+/// 用 i64 计算扩张后的边界，避免大 radius/passes 或手工构造的
+/// 极端坐标在 `Rect::inflate` 的 i32 加减中溢出。
+fn blur_work_rect(full: Rect, region: Rect, radius: usize, passes: u32) -> Rect {
+    let full_span = u64::from(full.w.max(full.h));
+    let padding = (radius as u64)
+        .saturating_mul(u64::from(passes))
+        .min(full_span) as i64;
+    let full_left = i64::from(full.x);
+    let full_top = i64::from(full.y);
+    let full_right = full_left + i64::from(full.w);
+    let full_bottom = full_top + i64::from(full.h);
+    let left = (i64::from(region.x) - padding).max(full_left);
+    let top = (i64::from(region.y) - padding).max(full_top);
+    let right = (i64::from(region.x) + i64::from(region.w) + padding).min(full_right);
+    let bottom = (i64::from(region.y) + i64::from(region.h) + padding).min(full_bottom);
+    Rect::new(
+        left as i32,
+        top as i32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+    )
+}
+
 /// 支持导出的图片格式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageFormat {
@@ -588,8 +606,29 @@ impl std::str::FromStr for ImageFormat {
     }
 }
 
+/// 盒式模糊一遍所需的缓冲区与尺寸。
+struct BoxBlur<'a> {
+    /// 输入 RGBA8。
+    src: &'a [u8],
+    /// 输出 RGBA8（与 `src` 等长）。
+    dst: &'a mut [u8],
+    /// 图像宽度（像素）。
+    w: usize,
+    /// 图像高度（像素）。
+    h: usize,
+    /// 采样半径（像素）。
+    radius: usize,
+}
+
 /// 水平方向滑动窗口盒式模糊（边缘复制）。
-fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+fn box_blur_h(pass: BoxBlur<'_>) {
+    let BoxBlur {
+        src,
+        dst,
+        w,
+        h,
+        radius: r,
+    } = pass;
     let window = (2 * r + 1) as u32;
     let last = w as isize - 1;
     for y in 0..h {
@@ -610,7 +649,14 @@ fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
 }
 
 /// 垂直方向滑动窗口盒式模糊（边缘复制）。
-fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+fn box_blur_v(pass: BoxBlur<'_>) {
+    let BoxBlur {
+        src,
+        dst,
+        w,
+        h,
+        radius: r,
+    } = pass;
     let window = (2 * r + 1) as u32;
     let stride = w * 4;
     let last = h as isize - 1;

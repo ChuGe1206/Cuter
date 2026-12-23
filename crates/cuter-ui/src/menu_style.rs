@@ -11,9 +11,23 @@ pub(crate) const ROW_HEIGHT: f32 = 30.0;
 /// 菜单文字左边（图标中心 + 图标宽/间距）。
 pub(crate) const TEXT_LEFT: f32 = 34.0;
 
+/// 菜单行的语义色调（替代 `hover_fill(..., danger: bool)` 的位置参数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuIntent {
+    Normal,
+    Danger,
+}
+
+/// 复选框状态（替代 `checkbox(..., checked: bool)` 的位置参数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckState {
+    Unchecked,
+    Checked,
+}
+
 /// 一行菜单的悬停底色。危险项不用强调绿，避免把「退出」画得像主操作。
-pub(crate) fn hover_fill(theme: &Theme, danger: bool) -> Color32 {
-    if danger {
+pub(crate) fn hover_fill(theme: &Theme, intent: MenuIntent) -> Color32 {
+    if intent == MenuIntent::Danger {
         Color32::from_rgba_unmultiplied(theme.danger.r(), theme.danger.g(), theme.danger.b(), 28)
     } else {
         theme.accent_subtle
@@ -64,7 +78,8 @@ pub(crate) fn keycap(
 }
 
 /// 菜单里的小方形勾选标记（不是文字旁边凭空一个对勾，避免压到长文案）。
-pub(crate) fn checkbox(painter: &Painter, theme: &Theme, rect: Rect, checked: bool) {
+pub(crate) fn checkbox(painter: &Painter, theme: &Theme, rect: Rect, checked: CheckState) {
+    let checked = checked == CheckState::Checked;
     let bg = if checked {
         theme.accent
     } else {

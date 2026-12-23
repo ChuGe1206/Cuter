@@ -40,6 +40,31 @@ const ROW_PADDING_X: i8 = 12;
 const ROW_PADDING_Y: i8 = 10;
 /// 卡片本体高度：上下内边距 + 固定缩略图高度。
 const ROW_HEIGHT: f32 = ROW_THUMBNAIL_HEIGHT + ROW_PADDING_Y as f32 * 2.0;
+/// 卡片与按钮圆角。
+const CARD_RADIUS: u8 = 10;
+const BUTTON_RADIUS: u8 = 8;
+/// 缩略图最大显示宽度、圆角，以及缩略图列的固定占位宽度（无图时）。
+const THUMB_MAX_WIDTH: f32 = 160.0;
+const THUMB_RADIUS: u8 = 6;
+const THUMB_FALLBACK_WIDTH: f32 = 64.0;
+const THUMB_TEXT_GAP: f32 = 10.0;
+/// 顶栏标题字号与元素间距。
+const TITLE_SIZE: f32 = 20.0;
+const HEADER_GAP: f32 = 6.0;
+const HEADER_BOTTOM_GAP: f32 = 4.0;
+const HINT_BOTTOM_GAP: f32 = 8.0;
+/// 按钮高度、文字字号、按字符估算宽度的步长与左右内边距、最小宽度。
+const BUTTON_HEIGHT: f32 = 28.0;
+const BUTTON_FONT_SIZE: f32 = 12.0;
+const BUTTON_CHAR_WIDTH: f32 = 13.0;
+const OUTLINE_BUTTON_PAD: f32 = 22.0;
+const OUTLINE_BUTTON_MIN_WIDTH: f32 = 56.0;
+const PRIMARY_BUTTON_PAD: f32 = 22.0;
+const PRIMARY_BUTTON_MIN_WIDTH: f32 = 56.0;
+const DANGER_BUTTON_PAD: f32 = 18.0;
+const DANGER_BUTTON_MIN_WIDTH: f32 = 48.0;
+/// 破坏性按钮 hover 底色的透明度系数。
+const DANGER_HOVER_ALPHA: f32 = 0.18;
 
 /// 窗口标题（宿主建视口时用它）。
 /// 窗口标题。跟着界面语言走，所以是个函数而不是常量。
@@ -98,11 +123,7 @@ impl HistoryPanel {
 
     /// 画一帧，返回用户想做的一件事。
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<HistoryAction> {
-        let mut action = None;
-        let (count, total, entries) = {
-            let store = lock(&self.store);
-            (store.len(), store.total_bytes(), store.entries().to_vec())
-        };
+        let (count, total, entries) = self.snapshot();
         // 历史可能被删除、清空、限额淘汰，或从别处改变；先回收已经没有记录的纹理。
         // 仅靠 id 命中不够（HistoryStore 会用“当前最大 id + 1”，删除最新一条后会复用 id），
         // 所以下面用户点删除/清空时还会立即失效对应缓存。
@@ -110,9 +131,35 @@ impl HistoryPanel {
         let theme = self.theme;
 
         // ---- 顶栏：标题 + 张数/占用胶囊 + 右侧动作 ----
+        let mut action = self.header(ui, count, total);
+        ui.add_space(HEADER_BOTTOM_GAP);
+        if action == Some(HistoryAction::Clear) {
+            invalidate_textures_for_action(&mut self.textures, &HistoryAction::Clear);
+            return action;
+        }
+        self.hint_text(ui, &theme);
+        if entries.is_empty() {
+            self.empty_state(ui, &theme);
+            return action;
+        }
+
+        action = self.rows(ui, &entries, action);
+        action
+    }
+
+    /// 历史快照：张数、占用字节与元数据列表。
+    fn snapshot(&self) -> (usize, u64, Vec<cuter_core::history::HistoryEntry>) {
+        let store = lock(&self.store);
+        (store.len(), store.total_bytes(), store.entries().to_vec())
+    }
+
+    /// 顶栏：标题 + 张数/占用胶囊 + 右侧状态与动作按钮（清空需二次确认）。
+    fn header(&mut self, ui: &mut egui::Ui, count: usize, total: u64) -> Option<HistoryAction> {
+        let theme = self.theme;
+        let mut action = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr!("截图历史")).size(20.0).strong());
-            ui.add_space(6.0);
+            ui.label(RichText::new(tr!("截图历史")).size(TITLE_SIZE).strong());
+            ui.add_space(HEADER_GAP);
             chip(ui, &theme, &fill!(tr!("{} 张"), count));
             chip(ui, &theme, &cuter_core::history::human_bytes(total));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -140,33 +187,42 @@ impl HistoryPanel {
                 }
             });
         });
-        ui.add_space(4.0);
-        if action == Some(HistoryAction::Clear) {
-            invalidate_textures_for_action(&mut self.textures, &HistoryAction::Clear);
-            return action;
-        }
+        action
+    }
+
+    /// 顶栏下的说明：这里只有你自己的截图。
+    fn hint_text(&self, ui: &mut egui::Ui, theme: &Theme) {
         ui.label(
             RichText::new(tr!("这里只有你自己的截图（剪贴板里贴进来的图不会进来）。上下限与缩略图大小在「历史」设置里。"))
                 .size(11.0)
                 .color(theme.on_surface_dim),
         );
-        ui.add_space(8.0);
+        ui.add_space(HINT_BOTTOM_GAP);
+    }
 
-        if entries.is_empty() {
-            egui::Frame::new()
-                .fill(theme.surface_raised)
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(tr!("还没有历史。按 Alt+C 截一张就会出现在这里。"))
-                            .size(13.0)
-                            .color(theme.on_surface_dim),
-                    );
-                });
-            return action;
-        }
+    /// 空历史：一块提示卡片。
+    fn empty_state(&self, ui: &mut egui::Ui, theme: &Theme) {
+        egui::Frame::new()
+            .fill(theme.surface_raised)
+            .corner_radius(CornerRadius::same(CARD_RADIUS))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(tr!("还没有历史。按 Alt+C 截一张就会出现在这里。"))
+                        .size(13.0)
+                        .color(theme.on_surface_dim),
+                );
+            });
+    }
 
+    /// 虚拟滚动列表：只布局可见行、按需解码缩略图。
+    fn rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        entries: &[cuter_core::history::HistoryEntry],
+        mut action: Option<HistoryAction>,
+    ) -> Option<HistoryAction> {
+        let theme = self.theme;
         // `show_rows` 自己会在相邻行之间加入 `ui.spacing().item_spacing.y`，所以闭包内
         // 不再手动 `add_space(8)`；每个卡片必须恰好占 `ROW_HEIGHT`，否则滚动总高度会漂移。
         let mut visible_ids = HashSet::new();
@@ -174,82 +230,11 @@ impl HistoryPanel {
             for index in row_range {
                 let entry = &entries[index];
                 visible_ids.insert(entry.id);
-                let hovered = row_card(ui, &theme, entry.id, |ui| {
-                    ui.horizontal(|ui| {
-                        // 缩略图：按需解码 + 缓存。解码失败就画个占位方块，
-                        // 不让一张坏图把整个面板拖垮。
-                        let key = entry.id;
-                        let texture = self
-                            .textures
-                            .entry(key)
-                            .or_insert_with(|| {
-                                let store = lock(&self.store);
-                                store.load_thumb_rgba(key).map(|(w, h, rgba)| {
-                                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                                        [w as usize, h as usize],
-                                        &rgba,
-                                    );
-                                    ui.ctx().load_texture(
-                                        format!("history-thumb-{key}"),
-                                        image,
-                                        egui::TextureOptions::LINEAR,
-                                    )
-                                })
-                            })
-                            .clone();
-                        match texture {
-                            Some(texture) => {
-                                let size = texture.size_vec2();
-                                // 缩略图固定高度（宽度按比例），行高才不会参差不齐
-                                let scale = (ROW_THUMBNAIL_HEIGHT / size.y).min(160.0 / size.x);
-                                ui.add(
-                                    egui::Image::new(&texture)
-                                        .fit_to_exact_size(size * scale)
-                                        .corner_radius(CornerRadius::same(6)),
-                                );
-                            }
-                            None => {
-                                ui.allocate_space(egui::Vec2::new(64.0, ROW_THUMBNAIL_HEIGHT));
-                                ui.label(
-                                    RichText::new(tr!("缩略图不可用"))
-                                        .size(11.0)
-                                        .color(theme.danger),
-                                );
-                            }
-                        }
-
-                        ui.add_space(10.0);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&entry.created_text).size(13.0));
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {}",
-                                    entry.size_text(),
-                                    entry.bytes_text()
-                                ))
-                                .size(11.0)
-                                .color(theme.on_surface_dim),
-                            );
-                        });
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if danger_button(ui, &theme, tr!("删除")) {
-                                action = Some(HistoryAction::Delete(entry.id));
-                            }
-                            if outline_button(ui, &theme, tr!("另存为…")) {
-                                action = Some(HistoryAction::SaveAs(entry.id));
-                            }
-                            if outline_button(ui, &theme, tr!("贴图")) {
-                                action = Some(HistoryAction::Pin(entry.id));
-                            }
-                            if primary_button(ui, &theme, tr!("复制")) {
-                                action = Some(HistoryAction::Copy(entry.id));
-                            }
-                        });
-                    });
+                row_card(ui, &theme, entry.id, |ui| {
+                    if let Some(clicked) = self.row_body(ui, &theme, entry) {
+                        action = Some(clicked);
+                    }
                 });
-                let _ = hovered;
                 if let Some(action) = &action {
                     invalidate_textures_for_action(&mut self.textures, action);
                 }
@@ -260,6 +245,83 @@ impl HistoryPanel {
         retain_visible_textures(&mut self.textures, &visible_ids);
 
         action
+    }
+
+    /// 一行卡片的内容：缩略图、时间/尺寸/占用与四个行内动作。
+    fn row_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        entry: &cuter_core::history::HistoryEntry,
+    ) -> Option<HistoryAction> {
+        let mut action = None;
+        ui.horizontal(|ui| {
+            // 缩略图：按需解码 + 缓存。解码失败就画个占位方块，
+            // 不让一张坏图把整个面板拖垮。
+            self.draw_thumbnail(ui, theme, entry.id);
+            ui.add_space(THUMB_TEXT_GAP);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(&entry.created_text).size(13.0));
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("{} · {}", entry.size_text(), entry.bytes_text()))
+                        .size(11.0)
+                        .color(theme.on_surface_dim),
+                );
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if danger_button(ui, theme, tr!("删除")) {
+                    action = Some(HistoryAction::Delete(entry.id));
+                }
+                if outline_button(ui, theme, tr!("另存为…")) {
+                    action = Some(HistoryAction::SaveAs(entry.id));
+                }
+                if outline_button(ui, theme, tr!("贴图")) {
+                    action = Some(HistoryAction::Pin(entry.id));
+                }
+                if primary_button(ui, theme, tr!("复制")) {
+                    action = Some(HistoryAction::Copy(entry.id));
+                }
+            });
+        });
+        action
+    }
+
+    /// 按 id 取缓存纹理；首次需要时解码并上传，失败结果留在缓存里作负缓存。
+    fn draw_thumbnail(&mut self, ui: &mut egui::Ui, theme: &Theme, key: u64) {
+        let texture = self.textures.entry(key).or_insert_with(|| {
+            let store = lock(&self.store);
+            store.load_thumb_rgba(key).map(|(w, h, rgba)| {
+                let image =
+                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                ui.ctx().load_texture(
+                    format!("history-thumb-{key}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+        });
+        match texture {
+            Some(texture) => {
+                let size = texture.size_vec2();
+                // 缩略图固定高度（宽度按比例），行高才不会参差不齐
+                let scale = (ROW_THUMBNAIL_HEIGHT / size.y).min(THUMB_MAX_WIDTH / size.x);
+                ui.add(
+                    egui::Image::new(&*texture)
+                        .fit_to_exact_size(size * scale)
+                        .corner_radius(CornerRadius::same(THUMB_RADIUS)),
+                );
+            }
+            None => {
+                ui.allocate_space(egui::Vec2::new(THUMB_FALLBACK_WIDTH, ROW_THUMBNAIL_HEIGHT));
+                ui.label(
+                    RichText::new(tr!("缩略图不可用"))
+                        .size(11.0)
+                        .color(theme.danger),
+                );
+            }
+        }
     }
 }
 
@@ -306,7 +368,7 @@ fn row_card<R>(
 ) -> bool {
     let frame = egui::Frame::new()
         .fill(theme.surface_raised)
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(Margin::symmetric(ROW_PADDING_X, ROW_PADDING_Y));
     let response = frame
         .show(ui, |ui| {
@@ -335,7 +397,7 @@ fn row_card<R>(
     if hovered {
         ui.painter().rect_stroke(
             response.rect,
-            CornerRadius::same(10),
+            CornerRadius::same(CARD_RADIUS),
             egui::Stroke::new(1.0, theme.accent_subtle),
             egui::StrokeKind::Inside,
         );
@@ -345,10 +407,10 @@ fn row_card<R>(
 
 /// 描边按钮（次要动作）。
 fn outline_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
-    let height = 28.0;
-    let width = (text.chars().count() as f32 * 13.0 + 22.0).max(56.0);
+    let width = (text.chars().count() as f32 * BUTTON_CHAR_WIDTH + OUTLINE_BUTTON_PAD)
+        .max(OUTLINE_BUTTON_MIN_WIDTH);
     let (rect, response) =
-        ui.allocate_exact_size(egui::Vec2::new(width, height), egui::Sense::click());
+        ui.allocate_exact_size(egui::Vec2::new(width, BUTTON_HEIGHT), egui::Sense::click());
     let fill = if response.hovered() {
         theme.surface_hover
     } else {
@@ -356,7 +418,7 @@ fn outline_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
     };
     ui.painter().rect(
         rect,
-        CornerRadius::same(8),
+        CornerRadius::same(BUTTON_RADIUS),
         fill,
         egui::Stroke::new(1.0, theme.outline),
         egui::StrokeKind::Inside,
@@ -365,7 +427,7 @@ fn outline_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         text,
-        egui::FontId::proportional(12.0),
+        egui::FontId::proportional(BUTTON_FONT_SIZE),
         theme.on_surface,
     );
     response.clicked()
@@ -373,10 +435,10 @@ fn outline_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
 
 /// 实心强调按钮（这一屏里只应该有「复制」一个）。
 fn primary_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
-    let height = 28.0;
-    let width = (text.chars().count() as f32 * 13.0 + 22.0).max(56.0);
+    let width = (text.chars().count() as f32 * BUTTON_CHAR_WIDTH + PRIMARY_BUTTON_PAD)
+        .max(PRIMARY_BUTTON_MIN_WIDTH);
     let (rect, response) =
-        ui.allocate_exact_size(egui::Vec2::new(width, height), egui::Sense::click());
+        ui.allocate_exact_size(egui::Vec2::new(width, BUTTON_HEIGHT), egui::Sense::click());
     let fill = if response.hovered() {
         theme.accent_hover
     } else {
@@ -384,7 +446,7 @@ fn primary_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
     };
     ui.painter().rect(
         rect,
-        CornerRadius::same(8),
+        CornerRadius::same(BUTTON_RADIUS),
         fill,
         egui::Stroke::NONE,
         egui::StrokeKind::Inside,
@@ -393,7 +455,7 @@ fn primary_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         text,
-        egui::FontId::proportional(12.0),
+        egui::FontId::proportional(BUTTON_FONT_SIZE),
         Color32::WHITE,
     );
     response.clicked()
@@ -401,15 +463,15 @@ fn primary_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
 
 /// 只留文字的破坏性按钮（删除 / 清空）。
 fn danger_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
-    let height = 28.0;
-    let width = (text.chars().count() as f32 * 13.0 + 18.0).max(48.0);
+    let width = (text.chars().count() as f32 * BUTTON_CHAR_WIDTH + DANGER_BUTTON_PAD)
+        .max(DANGER_BUTTON_MIN_WIDTH);
     let (rect, response) =
-        ui.allocate_exact_size(egui::Vec2::new(width, height), egui::Sense::click());
+        ui.allocate_exact_size(egui::Vec2::new(width, BUTTON_HEIGHT), egui::Sense::click());
     if response.hovered() {
         ui.painter().rect(
             rect,
-            CornerRadius::same(8),
-            theme.danger.gamma_multiply(0.18),
+            CornerRadius::same(BUTTON_RADIUS),
+            theme.danger.gamma_multiply(DANGER_HOVER_ALPHA),
             egui::Stroke::NONE,
             egui::StrokeKind::Inside,
         );
@@ -418,7 +480,7 @@ fn danger_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         text,
-        egui::FontId::proportional(12.0),
+        egui::FontId::proportional(BUTTON_FONT_SIZE),
         theme.danger,
     );
     response.clicked()
@@ -519,13 +581,13 @@ mod tests {
         let frame = Frame::filled(Size::new(32, 20), [40, 120, 200, 255]);
         for index in 0..24_u64 {
             store
-                .add(
-                    &frame,
-                    24,
-                    32,
-                    index,
-                    format!("2026-12-19 00:00:{index:02}"),
-                )
+                .add(cuter_core::history::HistoryInsert {
+                    frame: &frame,
+                    limit: 24,
+                    thumb_width: 32,
+                    created: index,
+                    created_text: format!("2026-12-19 00:00:{index:02}"),
+                })
                 .expect("测试历史记录应可写入临时目录");
         }
         let store = Arc::new(Mutex::new(store));

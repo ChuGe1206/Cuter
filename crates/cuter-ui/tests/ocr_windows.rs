@@ -12,7 +12,7 @@
 
 use cuter_core::frame::Frame;
 use cuter_core::geom::{Point, Size};
-use cuter_core::ocr::{OcrEngine, WindowsOcr};
+use cuter_core::ocr::{OcrEngine, PlainTextMode, WindowsOcr};
 use cuter_ui::annotate::Annotation;
 use cuter_ui::{flatten, fonts};
 use egui::{Color32, Pos2};
@@ -100,7 +100,7 @@ fn rendered_latin_text_survives_a_roundtrip() {
     };
 
     let result = engine.recognize(&image).expect("识别调用本身不应失败");
-    let text = result.plain_text(false);
+    let text = result.plain_text(PlainTextMode::Lines);
     eprintln!(
         "原图 {}x{}，识别到 {} 个文本块：{text}",
         image.size().w,
@@ -150,7 +150,7 @@ fn rendered_chinese_text_survives_a_roundtrip() {
 
     let result = engine.recognize(&image).expect("识别调用本身不应失败");
     let text: String = result
-        .plain_text(false)
+        .plain_text(PlainTextMode::Lines)
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
@@ -179,9 +179,12 @@ fn blank_image_yields_no_text_blocks() {
     let blank = Frame::filled(Size::new(400, 200), [255, 255, 255, 255]);
     let result = engine.recognize(&blank).expect("空白图识别不应失败");
     assert!(
-        result.plain_text(true).trim().is_empty(),
+        result
+            .plain_text(PlainTextMode::Paragraph)
+            .trim()
+            .is_empty(),
         "空白图不该识别出文字，实际是：{:?}",
-        result.plain_text(true)
+        result.plain_text(PlainTextMode::Paragraph)
     );
     // 顺带确认坐标系原点没被平移过：空白图不该有越界的方块
     for block in &result.blocks {

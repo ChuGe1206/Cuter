@@ -261,7 +261,10 @@ pub fn desktop_capture_with(backend: CaptureBackend) -> Result<Box<dyn ScreenCap
     }
     #[cfg(not(windows))]
     {
-        let _ = backend;
+        // 非 Windows 平台没有后端实现，参数只为保持跨平台签名一致。
+        match backend {
+            CaptureBackend::Gdi | CaptureBackend::Dxgi => {}
+        }
         Err(crate::error::Error::Unsupported(
             "当前平台尚无捕获后端（macOS / Linux 后端规划中）",
         ))

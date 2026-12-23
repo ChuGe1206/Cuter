@@ -107,8 +107,33 @@ fn signatures(frame: &Frame, samples: usize) -> Vec<u8> {
     out
 }
 
+/// 行签名比较时的抽样间隔除数（宽幅画面逐像素比较太慢）。
+const ROW_MATCH_SAMPLE_DIVISOR: usize = 64;
+/// 搜索位移最多占用可用行数的 1/4，保证仍留有足够重叠行。
+const MIN_OVERLAP_DIVISOR: u32 = 4;
+/// 可用重叠行少于该值时，任何匹配结论都不可信。
+const MIN_USABLE_ROWS: u32 = 8;
+/// 误差比当前最佳值小超过该余量才替换（近似并列时保留较小位移）。
+const ERROR_TIE_EPSILON: f32 = 0.05;
+
+/// 两行比较的输入：两帧各自的纵坐标与允许的通道差。
+struct RowPair<'a> {
+    frame_a: &'a Frame,
+    y_a: u32,
+    frame_b: &'a Frame,
+    y_b: u32,
+    tolerance: u8,
+}
+
 /// 两行是否「足够相同」（逐字节差异都不超过 `tolerance`）。
-fn rows_match(frame_a: &Frame, y_a: u32, frame_b: &Frame, y_b: u32, tolerance: u8) -> bool {
+fn rows_match(pair: RowPair<'_>) -> bool {
+    let RowPair {
+        frame_a,
+        y_a,
+        frame_b,
+        y_b,
+        tolerance,
+    } = pair;
     let width = frame_a.width().min(frame_b.width());
     if width == 0 {
         return true;
@@ -116,7 +141,7 @@ fn rows_match(frame_a: &Frame, y_a: u32, frame_b: &Frame, y_b: u32, tolerance: u
     let row_a = frame_a.row(y_a);
     let row_b = frame_b.row(y_b);
     // 抽样比较即可：整行逐字节在 4K 宽度下太慢，而抽样已经足够判定"同一行"
-    let step = (width as usize / 64).max(1) * 4;
+    let step = (width as usize / ROW_MATCH_SAMPLE_DIVISOR).max(1) * 4;
     let mut index = 0;
     while index + 3 < width as usize * 4 {
         for channel in 0..4 {
@@ -141,7 +166,15 @@ pub fn sticky_prefix_rows(prev: &Frame, next: &Frame, tolerance: u8) -> u32 {
     }
     let height = prev.height();
     let mut count = 0;
-    while count < height && rows_match(prev, count, next, count, tolerance) {
+    while count < height
+        && rows_match(RowPair {
+            frame_a: prev,
+            y_a: count,
+            frame_b: next,
+            y_b: count,
+            tolerance,
+        })
+    {
         count += 1;
     }
     count
@@ -161,7 +194,41 @@ pub fn find_vertical_offset(
     let samples = options.sample_columns;
     let previous = signatures(prev, samples);
     let current = signatures(next, samples);
-    find_vertical_offset_with_signatures(prev, next, &previous, &current, options)
+    find_vertical_offset_with_signatures(OffsetSearch {
+        prev,
+        next,
+        previous: &previous,
+        current: &current,
+        options,
+    })
+}
+
+/// 一次位移估计的输入：两帧、预计算的行签名与匹配选项。
+struct OffsetSearch<'a> {
+    prev: &'a Frame,
+    next: &'a Frame,
+    previous: &'a [u8],
+    current: &'a [u8],
+    options: &'a MatchOptions,
+}
+
+/// 校验两帧尺寸一致且签名长度与帧高、采样列数匹配（调试断言）。
+fn signatures_valid(search: &OffsetSearch<'_>) -> bool {
+    if search.prev.size() != search.next.size() || search.prev.is_empty() {
+        return false;
+    }
+    let samples = search.options.sample_columns;
+    debug_assert_eq!(
+        search.previous.len(),
+        search.prev.height() as usize * samples,
+        "previous 签名长度必须匹配 prev 尺寸与采样列数"
+    );
+    debug_assert_eq!(
+        search.current.len(),
+        search.next.height() as usize * samples,
+        "current 签名长度必须匹配 next 尺寸与采样列数"
+    );
+    true
 }
 
 /// [`find_vertical_offset`] 的内部变体：直接使用调用方预计算好的行签名。
@@ -169,91 +236,89 @@ pub fn find_vertical_offset(
 /// `previous` / `current` 均为扁平行主序（每行 `options.sample_columns` 字节，行数与帧高一致），
 /// 格式由 [`signatures`] 产生。`ScrollStitcher` 用它在多次 `push` 之间复用上一帧的签名缓存，
 /// 避免每帧重复计算 `last` 的签名；结果与公开入口逐字节/逐 offset 等价。
-fn find_vertical_offset_with_signatures(
-    prev: &Frame,
-    next: &Frame,
-    previous: &[u8],
-    current: &[u8],
-    options: &MatchOptions,
-) -> Option<MatchResult> {
-    if prev.size() != next.size() || prev.is_empty() {
+fn find_vertical_offset_with_signatures(search: OffsetSearch<'_>) -> Option<MatchResult> {
+    if !signatures_valid(&search) {
         return None;
     }
-    let samples = options.sample_columns;
-    debug_assert_eq!(
-        previous.len(),
-        prev.height() as usize * samples,
-        "previous 签名长度必须匹配 prev 尺寸与采样列数"
-    );
-    debug_assert_eq!(
-        current.len(),
-        next.height() as usize * samples,
-        "current 签名长度必须匹配 next 尺寸与采样列数"
-    );
-    let height = prev.height();
-    let sticky = sticky_prefix_rows(prev, next, options.sticky_tolerance);
-
+    let height = search.prev.height();
+    let sticky = sticky_prefix_rows(search.prev, search.next, search.options.sticky_tolerance);
     // 匹配只在粘性带以下进行
     let usable = height.saturating_sub(sticky);
-    if usable < 8 {
+    if usable < MIN_USABLE_ROWS {
         return None;
     }
 
     // 至少要保留这么多重叠行，否则比较样本太少、结论不可信
-    let min_overlap = (usable / 4).max(8);
+    let min_overlap = (usable / MIN_OVERLAP_DIVISOR).max(MIN_USABLE_ROWS);
     // 先取「配置上限」与「留足重叠后的上限」的交集；不能再用 `.max(min_offset)`
     // 把越界的候选硬抬回来——那会让 max_offset 配置失效、也会绕过 min_overlap。
-    let max_offset = options.max_offset.min(usable.saturating_sub(min_overlap));
-    if max_offset < options.min_offset {
+    let max_offset = search
+        .options
+        .max_offset
+        .min(usable.saturating_sub(min_overlap));
+    if max_offset < search.options.min_offset {
         return None;
     }
+    let (offset, mean_error) = best_offset(&search, sticky, max_offset)?;
+    Some(MatchResult {
+        offset,
+        mean_error,
+        sticky_rows: sticky,
+    })
+}
 
-    let step = options.row_step.max(1);
+/// 对一个候选位移求平均误差；样本不足或任何阶段超过阈值时返回 `None`。
+fn candidate_mean_error(search: &OffsetSearch<'_>, sticky: u32, offset: u32) -> Option<f32> {
+    let height = search.prev.height();
+    let samples = search.options.sample_columns;
+    let step = search.options.row_step.max(1);
+    // 比较 prev 的 [sticky+offset, height) 与 next 的 [sticky, height-offset)。
+    // 抽稀只发生在比较循环内部，候选位移本身保持全分辨率。
+    //
+    // 最终参与比较的样本总数可以先算出来（与旧实现累计的 count 完全相等），
+    // 这样早停用的是**最终分母**：只要部分累计误差已经使「最终平均误差」必然
+    // 超过阈值，后面的行即使全是 0 误差也救不回来，提前放弃该候选不会改变结果。
+    let span = (height - sticky) - offset;
+    let rows_compared = if span == 0 {
+        0
+    } else {
+        ((span - 1) / step + 1) as u64
+    };
+    let total_count = rows_compared.saturating_mul(samples as u64);
+    if total_count == 0 {
+        return None;
+    }
+    let mut sum: u64 = 0;
+    let mut row = sticky;
+    while row + offset < height {
+        let a_start = (row + offset) as usize * samples;
+        let b_start = row as usize * samples;
+        let a = &search.previous[a_start..a_start + samples];
+        let b = &search.current[b_start..b_start + samples];
+        for (x, y) in a.iter().zip(b.iter()) {
+            sum += x.abs_diff(*y) as u64;
+        }
+        // 安全早停：分母是最终总样本数，不是当前已累计行数。若只用当前行数，
+        // 前几行误差大、后面完全匹配的候选会被误杀。
+        if sum as f32 / total_count as f32 > search.options.max_mean_error {
+            return None;
+        }
+        row += step;
+    }
+    let mean = sum as f32 / total_count as f32;
+    if mean > search.options.max_mean_error {
+        return None;
+    }
+    Some(mean)
+}
 
+/// 在 `[min_offset, max_offset]` 中找平均误差最小的位移；并列时保留较小位移。
+fn best_offset(search: &OffsetSearch<'_>, sticky: u32, max_offset: u32) -> Option<(u32, f32)> {
     let mut best: Option<(u32, f32)> = None;
-    for offset in options.min_offset..=max_offset {
-        // 比较 prev 的 [sticky+offset, height) 与 next 的 [sticky, height-offset)。
-        // 抽稀只发生在比较循环内部，候选位移本身保持全分辨率。
-        //
-        // 最终参与比较的样本总数可以先算出来（与旧实现累计的 count 完全相等），
-        // 这样早停用的是**最终分母**：只要部分累计误差已经使「最终平均误差」必然
-        // 超过阈值，后面的行即使全是 0 误差也救不回来，提前放弃该候选不会改变结果。
-        let span = (height - sticky) - offset;
-        let rows_compared = if span == 0 {
-            0
-        } else {
-            ((span - 1) / step + 1) as u64
+    for offset in search.options.min_offset..=max_offset {
+        let Some(mean) = candidate_mean_error(search, sticky, offset) else {
+            continue;
         };
-        let total_count = rows_compared.saturating_mul(samples as u64);
-        if total_count == 0 {
-            continue;
-        }
-        let mut sum: u64 = 0;
-        let mut row = sticky;
-        let mut diverged = false;
-        while row + offset < height {
-            let a_start = (row + offset) as usize * samples;
-            let b_start = row as usize * samples;
-            let a = &previous[a_start..a_start + samples];
-            let b = &current[b_start..b_start + samples];
-            for (x, y) in a.iter().zip(b.iter()) {
-                sum += x.abs_diff(*y) as u64;
-            }
-            // 安全早停：分母是最终总样本数，不是当前已累计行数。若只用当前行数，
-            // 前几行误差大、后面完全匹配的候选会被误杀。
-            if sum as f32 / total_count as f32 > options.max_mean_error {
-                diverged = true;
-                break;
-            }
-            row += step;
-        }
-        if diverged {
-            continue;
-        }
-        let mean = sum as f32 / total_count as f32;
-        if mean > options.max_mean_error {
-            continue;
-        }
         match best {
             None => best = Some((offset, mean)),
             Some((_, best_error)) => {
@@ -267,19 +332,13 @@ fn find_vertical_offset_with_signatures(
                 //
                 // 只有误差**确实更小**（超出浮点噪声/近似并列的余量）才替换；不能要求
                 // 「小于一半」——否则一个误差 11 的伪小位移会压过一个误差 7 的真位移。
-                const ERROR_TIE_EPSILON: f32 = 0.05;
                 if mean < best_error - ERROR_TIE_EPSILON {
                     best = Some((offset, mean));
                 }
             }
         }
     }
-
-    best.map(|(offset, mean_error)| MatchResult {
-        offset,
-        mean_error,
-        sticky_rows: sticky,
-    })
+    best
 }
 
 /// 一次 `push` 的结果。
@@ -343,6 +402,13 @@ impl std::fmt::Debug for ScrollStitcher {
             .field("max_height", &self.max_height)
             .finish()
     }
+}
+
+/// 已经算好签名的一帧，连同生成签名时的采样列数。
+struct PreparedFrame {
+    frame: Frame,
+    signature: Vec<u8>,
+    samples: usize,
 }
 
 impl ScrollStitcher {
@@ -469,6 +535,40 @@ impl ScrollStitcher {
         self.cached_samples = samples;
     }
 
+    /// 正向匹配：以 `self.last` 为基准、`next` 为当前帧。
+    fn match_forward(
+        &self,
+        next: &Frame,
+        next_signature: &[u8],
+        options: &MatchOptions,
+    ) -> Option<MatchResult> {
+        let previous = self.last_signature.as_deref().unwrap_or(&[]);
+        find_vertical_offset_with_signatures(OffsetSearch {
+            prev: &self.last,
+            next,
+            previous,
+            current: next_signature,
+            options,
+        })
+    }
+
+    /// 反向匹配：把 `next` 当基准，`self.last` 相对它下移（用户往回滚了）。
+    fn match_reverse(
+        &self,
+        next: &Frame,
+        next_signature: &[u8],
+        options: &MatchOptions,
+    ) -> Option<MatchResult> {
+        let previous = self.last_signature.as_deref().unwrap_or(&[]);
+        find_vertical_offset_with_signatures(OffsetSearch {
+            prev: next,
+            next: &self.last,
+            previous: next_signature,
+            current: previous,
+            options,
+        })
+    }
+
     /// 喂入下一帧。
     pub fn push(&mut self, next: Frame, options: &MatchOptions) -> PushOutcome {
         if next.size() != self.last.size() {
@@ -483,41 +583,19 @@ impl ScrollStitcher {
         // 新帧的签名只算一次：正向匹配用它作 current，反向匹配用它作 previous。
         let next_signature = signatures(&next, samples);
         self.ensure_last_signature(samples);
-        let forward = {
-            let previous = self.last_signature.as_deref().unwrap_or(&[]);
-            find_vertical_offset_with_signatures(
-                &self.last,
-                &next,
-                previous,
-                &next_signature,
-                options,
-            )
-        };
-        let Some(result) = forward else {
+        let Some(result) = self.match_forward(&next, &next_signature, options) else {
             // 正向没匹配上时，试一下反向——用户可能往回滚了。
             //
             // 反向匹配的含义：把 `next` 当作基准，`self.last` 的内容相对它下移了 offset 行，
             // 也就是**用户往上滚了**，新的内容出现在当前帧的**顶部**。
-            let reverse = {
-                let previous = self.last_signature.as_deref().unwrap_or(&[]);
-                find_vertical_offset_with_signatures(
-                    &next,
-                    &self.last,
-                    &next_signature,
-                    previous,
-                    options,
-                )
-            };
-            match reverse {
-                Some(reverse) if reverse.offset >= options.min_offset => {
-                    return self.prepend(next, reverse.offset, reverse, next_signature, samples);
-                }
-                Some(_) => return PushOutcome::Unchanged,
-                None => {
-                    self.last_match = None;
-                    return PushOutcome::NoMatch;
-                }
-            }
+            return self.push_reverse(
+                PreparedFrame {
+                    frame: next,
+                    signature: next_signature,
+                    samples,
+                },
+                options,
+            );
         };
 
         if result.offset < options.min_offset {
@@ -526,7 +604,46 @@ impl ScrollStitcher {
             self.last_match = Some(result);
             return PushOutcome::Unchanged;
         }
+        self.push_forward(
+            PreparedFrame {
+                frame: next,
+                signature: next_signature,
+                samples,
+            },
+            result,
+        )
+    }
 
+    /// 正向没匹配上时的反向尝试；位移达到阈值才走前插。
+    fn push_reverse(&mut self, prepared: PreparedFrame, options: &MatchOptions) -> PushOutcome {
+        let Some(reverse) = self.match_reverse(&prepared.frame, &prepared.signature, options)
+        else {
+            self.last_match = None;
+            return PushOutcome::NoMatch;
+        };
+        if reverse.offset >= options.min_offset {
+            self.prepend(prepared, reverse)
+        } else {
+            PushOutcome::Unchanged
+        }
+    }
+
+    /// 追加 `next` 从 `start_row` 起的 `rows` 行到画布末尾。
+    fn append_rows(&mut self, next: &Frame, start_row: u32, rows: u32) {
+        let row_bytes = self.width as usize * 4;
+        let start = start_row as usize * row_bytes;
+        let end = start + rows as usize * row_bytes;
+        self.data.extend_from_slice(&next.data()[start..end]);
+        self.height += rows;
+    }
+
+    /// 正向匹配成功后的提交：必要时追加新行、更新余量与缓存。
+    fn push_forward(&mut self, prepared: PreparedFrame, result: MatchResult) -> PushOutcome {
+        let PreparedFrame {
+            frame: next,
+            signature: next_signature,
+            samples,
+        } = prepared;
         // 窗口往下移了 offset 行：两侧余量跟着变。
         // 真正要追加的是"offset 减去画布下方已经有的余量"——用户往下滚回已经拍过的内容时，
         // 这个差是 0，画布一点都不该长（否则长图里会出现重复段落）。
@@ -557,15 +674,10 @@ impl ScrollStitcher {
             self.last_match = Some(result);
             return PushOutcome::Unchanged;
         }
-
         // 注意：追加的是紧邻旧画布底边的那 append 行，即 next 的
         // `[height-added, height-added+append)`；上限截断时不能取帧的最底部，
         // 否则跳过 added-append 行，长图里会留下永久缺口。
-        let next_start = fresh_start_row as usize * self.width as usize * 4;
-        let next_end = next_start + append as usize * self.width as usize * 4;
-        self.data
-            .extend_from_slice(&next.data()[next_start..next_end]);
-        self.height += append;
+        self.append_rows(&next, fresh_start_row, append);
         // 被长度上限截掉的部分仍然算"画布下方还没收进来的余量"
         self.tail_room = added - append;
 
@@ -577,20 +689,31 @@ impl ScrollStitcher {
         }
     }
 
+    /// 把 `next` 从 `start_row` 起的 `rows` 行插到画布开头（一次重排，`extend + extend`）。
+    fn prepend_rows(&mut self, next: &Frame, start_row: u32, rows: u32) {
+        let row_bytes = self.width as usize * 4;
+        let start = start_row as usize * row_bytes;
+        let end = start + rows as usize * row_bytes;
+        let mut merged = Vec::with_capacity(self.data.len() + (end - start));
+        merged.extend_from_slice(&next.data()[start..end]);
+        merged.extend_from_slice(&self.data);
+        self.data = merged;
+        self.height += rows;
+    }
+
     /// 把当前帧**顶部**新露出的 `offset` 行插到画布开头（用户往回滚时走这里）。
     ///
     /// 代价说明：这是**前插**，必须把已有数据整体后移一次（`Vec` 没有前插的摊销优化）。
     /// 一帧最多移动一次整张画布，实测量级是几十 MB 内存拷贝，对这个交互（用户手动滚）
     /// 完全可以接受；真正要避免的是"每帧都复制整张画布"（那才是平方级开销），
     /// 所以这里只做**一次** `extend + extend`。
-    fn prepend(
-        &mut self,
-        next: Frame,
-        offset: u32,
-        result: MatchResult,
-        next_signature: Vec<u8>,
-        samples: usize,
-    ) -> PushOutcome {
+    fn prepend(&mut self, prepared: PreparedFrame, result: MatchResult) -> PushOutcome {
+        let PreparedFrame {
+            frame: next,
+            signature: next_signature,
+            samples,
+        } = prepared;
+        let offset = result.offset;
         // 真正要前插的是"offset 减去画布上方已经有的余量"：用户往回滚到已经拍过的内容时，
         // 这个差是 0，画布一点都不该长（否则长图里会出现重复段落）。
         let added = offset.saturating_sub(self.head_room);
@@ -619,15 +742,7 @@ impl ScrollStitcher {
             };
         }
         // 当前帧 sticky 带之后那 prepend 行是"更早"的内容
-        let row_bytes = self.width as usize * 4;
-        let head = prepend as usize * row_bytes;
-        let src_start = fresh_start_row as usize * row_bytes;
-        let src_end = src_start + head;
-        let mut merged = Vec::with_capacity(self.data.len() + head);
-        merged.extend_from_slice(&next.data()[src_start..src_end]);
-        merged.extend_from_slice(&self.data);
-        self.data = merged;
-        self.height += prepend;
+        self.prepend_rows(&next, fresh_start_row, prepend);
         // 被长度上限截掉的部分仍然算"画布上方还没收进来的余量"
         self.head_room = added - prepend;
         self.replace_last(next, next_signature, samples);
@@ -715,6 +830,165 @@ impl Axis {
     }
 }
 
+/// 带高不超过该值时按全分辨率采样（像素）。
+const BAND_FULL_RES_MAX_HEIGHT: u32 = 160;
+/// 带宽不超过该值时按全分辨率采样（像素）。
+const BAND_FULL_RES_MAX_WIDTH: u32 = 320;
+/// 超过全分辨率阈值时的抽稀步长（像素）。
+const BAND_REDUCED_STEP: u32 = 2;
+/// RGB 各 5 bit 的直方图桶数（32×32×32）。
+const BAND_BUCKETS: usize = 32 * 32 * 32;
+/// 与主色任一分量的差超过该值即视为前景（颜色容差）。
+const BAND_COLOR_TOLERANCE: i32 = 12;
+/// 每通道量化后的桶宽。
+const BAND_COLOR_BIN_WIDTH: i32 = 8;
+/// 每通道量化后的桶中心偏移。
+const BAND_COLOR_BIN_CENTER: i32 = 4;
+/// 至少要有这么多采样行，才过滤贯穿整带的窄前景列。
+const MIN_ROWS_FOR_FULL_COLUMN_FILTER: u32 = 3;
+/// 被当作边框/滚动条线而忽略的「全前景列」最大宽度（像素）。
+const MAX_FULL_FOREGROUND_COLUMN_WIDTH: usize = 2;
+/// 判定有纹理所需的最小前景像素数。
+const MIN_TEXTURE_PIXELS: u64 = 8;
+/// 判定有纹理所需的最小前景列数。
+const MIN_TEXTURE_COLUMNS: u32 = 2;
+
+/// RGB 各 5 bit 量化后的主色（桶中心，i32 便于与像素做差）。
+#[derive(Clone, Copy)]
+struct BandColor {
+    r: i32,
+    g: i32,
+    b: i32,
+}
+
+impl BandColor {
+    /// 与主色任一分量差异超过容差即属于前景。
+    fn differs(self, pixel: [u8; 4]) -> bool {
+        (i32::from(pixel[0]) - self.r).abs() > BAND_COLOR_TOLERANCE
+            || (i32::from(pixel[1]) - self.g).abs() > BAND_COLOR_TOLERANCE
+            || (i32::from(pixel[2]) - self.b).abs() > BAND_COLOR_TOLERANCE
+    }
+}
+
+/// 一条待判定纹理的横向区域；`y1` 已截到帧高以内，并带抽稀步长。
+struct Band<'a> {
+    frame: &'a Frame,
+    y0: u32,
+    y1: u32,
+    step_x: u32,
+    step_y: u32,
+}
+
+impl<'a> Band<'a> {
+    /// 截取 `[y0, y1)`；宽度为 0 或区间为空时返回 `None`。
+    fn new(frame: &'a Frame, y0: u32, y1: u32) -> Option<Self> {
+        let width = frame.width();
+        let y_end = y1.min(frame.height());
+        if width == 0 || y0 >= y_end {
+            return None;
+        }
+        // 小带全分辨率扫描；大带适度抽稀（2px 网格），10×10 的图标仍至少命中 25 个点。
+        let step_y = if y_end - y0 <= BAND_FULL_RES_MAX_HEIGHT {
+            1
+        } else {
+            BAND_REDUCED_STEP
+        };
+        let step_x = if width <= BAND_FULL_RES_MAX_WIDTH {
+            1
+        } else {
+            BAND_REDUCED_STEP
+        };
+        Some(Self {
+            frame,
+            y0,
+            y1: y_end,
+            step_x,
+            step_y,
+        })
+    }
+
+    /// RGB 各 5 bit 的直方图找主色；返回主色与采样行数。
+    fn dominant_color(&self) -> Option<(BandColor, u32)> {
+        let mut counts = vec![0u32; BAND_BUCKETS];
+        let mut sampled_rows = 0u32;
+        let mut y = self.y0;
+        while y < self.y1 {
+            sampled_rows += 1;
+            let mut x = 0u32;
+            while x < self.frame.width() {
+                let p = self.frame.pixel(x as i32, y as i32);
+                let bucket = (((p[0] >> 3) as usize) << 10)
+                    | (((p[1] >> 3) as usize) << 5)
+                    | ((p[2] >> 3) as usize);
+                counts[bucket] += 1;
+                x += self.step_x;
+            }
+            y += self.step_y;
+        }
+        if sampled_rows == 0 {
+            return None;
+        }
+        let (dominant, _) = counts.iter().enumerate().max_by_key(|&(_, count)| *count)?;
+        // 用桶中心作为主色代表（量化误差最多 ±4/通道，容差 12 足够覆盖背景的轻微渐变）。
+        let color = BandColor {
+            r: (((dominant >> 10) & 31) as i32) * BAND_COLOR_BIN_WIDTH + BAND_COLOR_BIN_CENTER,
+            g: (((dominant >> 5) & 31) as i32) * BAND_COLOR_BIN_WIDTH + BAND_COLOR_BIN_CENTER,
+            b: ((dominant & 31) as i32) * BAND_COLOR_BIN_WIDTH + BAND_COLOR_BIN_CENTER,
+        };
+        Some((color, sampled_rows))
+    }
+
+    /// 再扫一遍，把与主色显著不同的像素按采样列累计。
+    fn foreground_columns(&self, color: BandColor) -> Vec<u32> {
+        let mut col_foreground = vec![0u32; self.frame.width() as usize];
+        let mut y = self.y0;
+        while y < self.y1 {
+            let mut x = 0u32;
+            while x < self.frame.width() {
+                if color.differs(self.frame.pixel(x as i32, y as i32)) {
+                    col_foreground[x as usize] += 1;
+                }
+                x += self.step_x;
+            }
+            y += self.step_y;
+        }
+        col_foreground
+    }
+}
+
+/// 去掉贯穿整带且很窄的「全前景列」（窗口第一列的边框/1–2px 滚动条）。
+fn drop_full_foreground_columns(counts: &mut [u32], sampled_rows: u32) {
+    let mut x = 0usize;
+    while x < counts.len() {
+        if counts[x] == sampled_rows {
+            let start = x;
+            while x < counts.len() && counts[x] == sampled_rows {
+                x += 1;
+            }
+            if x - start <= MAX_FULL_FOREGROUND_COLUMN_WIDTH {
+                for slot in &mut counts[start..x] {
+                    *slot = 0;
+                }
+            }
+        } else {
+            x += 1;
+        }
+    }
+}
+
+/// 汇总剩余前景像素数与占据的列数。
+fn foreground_totals(counts: &[u32]) -> (u64, u32) {
+    let mut remaining = 0u64;
+    let mut distinct_columns = 0u32;
+    for &count in counts {
+        if count > 0 {
+            remaining += count as u64;
+            distinct_columns += 1;
+        }
+    }
+    (remaining, distinct_columns)
+}
+
 /// 这块区域是不是"有内容"（不是整块同色）。
 ///
 /// 空白区域（记事本里没字的行、纯色背景）在**任何**位移下都能匹配上，于是"换个方向试试"
@@ -729,97 +1003,19 @@ impl Axis {
 /// 这样稀疏的小图标（10×10 量级）不会因采样漏掉而误判空白；而「首列边框 + 纯色内部」
 /// 只是把一条边不变的竖线算作前景，去掉后仍是空白。
 fn band_has_texture(frame: &Frame, y0: u32, y1: u32) -> bool {
-    let (width, height) = (frame.width(), frame.height());
-    let y_end = y1.min(height);
-    if width == 0 || y0 >= y_end {
-        return false;
-    }
-    let band_height = y_end - y0;
-    // 小带全分辨率扫描；大带适度抽稀（2px 网格），10×10 的图标仍至少命中 25 个点。
-    let step_y = if band_height <= 160 { 1 } else { 2 };
-    let step_x = if width <= 320 { 1 } else { 2 };
-
-    // 1) RGB 各 5 bit 的直方图（32768 桶）找主色。
-    const BUCKETS: usize = 32 * 32 * 32;
-    let mut counts = vec![0u32; BUCKETS];
-    let mut sampled_rows = 0u32;
-    let mut y = y0;
-    while y < y_end {
-        sampled_rows += 1;
-        let mut x = 0u32;
-        while x < width {
-            let p = frame.pixel(x as i32, y as i32);
-            let bucket = (((p[0] >> 3) as usize) << 10)
-                | (((p[1] >> 3) as usize) << 5)
-                | ((p[2] >> 3) as usize);
-            counts[bucket] += 1;
-            x += step_x;
-        }
-        y += step_y;
-    }
-    if sampled_rows == 0 {
-        return false;
-    }
-    let Some((dominant, _)) = counts.iter().enumerate().max_by_key(|&(_, count)| *count) else {
+    let Some(band) = Band::new(frame, y0, y1) else {
         return false;
     };
-    // 用桶中心作为主色代表（量化误差最多 ±4/通道，容差 12 足够覆盖背景的轻微渐变）。
-    let dominant_r = (((dominant >> 10) & 31) as i32) * 8 + 4;
-    let dominant_g = (((dominant >> 5) & 31) as i32) * 8 + 4;
-    let dominant_b = ((dominant & 31) as i32) * 8 + 4;
-    const COLOR_TOLERANCE: i32 = 12;
-    let differs = |p: [u8; 4]| -> bool {
-        (p[0] as i32 - dominant_r).abs() > COLOR_TOLERANCE
-            || (p[1] as i32 - dominant_g).abs() > COLOR_TOLERANCE
-            || (p[2] as i32 - dominant_b).abs() > COLOR_TOLERANCE
+    let Some((dominant, sampled_rows)) = band.dominant_color() else {
+        return false;
     };
-
-    // 2) 再扫一遍，把与主色显著不同的像素按采样列累计。
-    let mut col_foreground = vec![0u32; width as usize];
-    let mut y = y0;
-    while y < y_end {
-        let mut x = 0u32;
-        while x < width {
-            if differs(frame.pixel(x as i32, y as i32)) {
-                col_foreground[x as usize] += 1;
-            }
-            x += step_x;
-        }
-        y += step_y;
+    let mut counts = band.foreground_columns(dominant);
+    // 真实图标/文字不会占满整带高度（单行小带不做这一步，避免误伤单行内容）。
+    if sampled_rows >= MIN_ROWS_FOR_FULL_COLUMN_FILTER {
+        drop_full_foreground_columns(&mut counts, sampled_rows);
     }
-
-    // 3) 去掉贯穿整带且很窄的「全前景列」。窗口第一列的边框/1–2px 滚动条会满足
-    //    `col_foreground == sampled_rows`，但它们只是恒定竖线，不能证明带内有内容；
-    //    真实图标/文字不会占满整带高度（单行小带不做这一步，避免误伤单行内容）。
-    if sampled_rows >= 3 {
-        let mut x = 0usize;
-        while x < width as usize {
-            if col_foreground[x] == sampled_rows {
-                let start = x;
-                while x < width as usize && col_foreground[x] == sampled_rows {
-                    x += 1;
-                }
-                if x - start <= 2 {
-                    for slot in &mut col_foreground[start..x] {
-                        *slot = 0;
-                    }
-                }
-            } else {
-                x += 1;
-            }
-        }
-    }
-
-    // 4) 剩余前景必须达到最小像素量并占据至少两列，排除孤立噪点/单像素竖线。
-    let mut remaining = 0u64;
-    let mut distinct_columns = 0u32;
-    for &count in &col_foreground {
-        if count > 0 {
-            remaining += count as u64;
-            distinct_columns += 1;
-        }
-    }
-    remaining >= 8 && distinct_columns >= 2
+    let (remaining, distinct_columns) = foreground_totals(&counts);
+    remaining >= MIN_TEXTURE_PIXELS && distinct_columns >= MIN_TEXTURE_COLUMNS
 }
 
 /// 两次换向投票的位移是否像「同一个滚动动作」的延续。
@@ -983,77 +1179,60 @@ impl DirectedStitcher {
             }
             return outcome;
         }
-        // 只在"还没成功拼进任何内容"之前允许换方向。
-        //
-        // 一旦当前方向已经拼进去过，说明方向判断是对的；此时某两帧接不上往往只是
-        // "这一帧滚得太远"（滚轮一次跳好几屏就会这样）。此刻去试另一个方向很危险：
-        // 空白区域在任何位移下都"匹配"，于是会把纵向滚动判成横向。
-        if self.inner.frames() > 1 {
-            return PushOutcome::NoMatch;
-        }
+        self.try_flip_direction(next)
+    }
 
-        // 横向时把两边都转置，纵向时原样——两种情况的判断逻辑因此是同一条
-        let (last, next_flipped) = match self.axis {
+    /// 把“当前轴下的上一帧”和传入帧转成**另一方向**的坐标系，用来试换向。
+    fn flipped_pair(&self, next: &Frame) -> (Frame, Frame) {
+        match self.axis {
             Axis::Vertical => (self.inner.last.clone().transposed(), next.transposed()),
             Axis::Horizontal => (self.inner.last.clone(), next.clone()),
-        };
-        // 第二次投票要拿"第一次投票那一帧"当参照，不能再拿上一次成功拼接的帧：
-        // 后者会让位移一帧一帧攒大，很快超过帧高，于是永远匹配不上（第一版就是这样，
-        // 单测里横向四帧的内容只在第一帧之后就再也接不上了）。
-        let reference = self.flip_reference.clone().unwrap_or(last);
-        // 正向、反向都算"这个方向接得上"：反向（用户往回滚）同样说明该换成这个方向。
-        // 投票时必须在**真正参与匹配的重叠区**里确认有内容，而不是看新露出来的那一条：
-        //   * 正向命中 find(reference, next_flipped)：重叠在 next_flipped 的 [s, h-d)；
-        //   * 反向命中 find(next_flipped, reference)：重叠在 next_flipped 的 [s+d, h)。
-        // 新露带可能是页面空白边距（合法横向滚动的常见情形），旧的检查会把它当纯色误匹配
-        // 永久否决；反过来重叠区纯色、只有新带花哨时也不该投票。
-        let (offset, overlap_start, overlap_end) = match (
-            find_vertical_offset(&reference, &next_flipped, &self.options),
-            find_vertical_offset(&next_flipped, &reference, &self.options),
-        ) {
+        }
+    }
+
+    /// 在另一方向的坐标系里试正/反向匹配；返回（位移、重叠区起点、终点）。
+    fn flipped_match(&self, reference: &Frame, next_flipped: &Frame) -> Option<(u32, u32, u32)> {
+        let forward = find_vertical_offset(reference, next_flipped, &self.options);
+        let reverse = find_vertical_offset(next_flipped, reference, &self.options);
+        match (forward, reverse) {
             (Some(forward), _) if forward.offset >= self.options.min_offset => {
                 let h = next_flipped.height();
-                (
+                Some((
                     forward.offset,
                     forward.sticky_rows.min(h),
                     h.saturating_sub(forward.offset),
-                )
+                ))
             }
             (_, Some(reverse)) if reverse.offset >= self.options.min_offset => {
                 let h = next_flipped.height();
-                (
+                Some((
                     reverse.offset,
                     reverse.sticky_rows.min(h).saturating_add(reverse.offset),
                     h,
-                )
+                ))
             }
             // 位移小于阈值等于"没滚动"（两帧一模一样时也会给出 0），绝不能算一次投票——
             // 否则静止画面连来两帧就把方向翻了。
-            _ => {
-                self.flip_votes = 0;
-                self.flip_reference = None;
-                return PushOutcome::NoMatch;
-            }
-        };
-        // **还要求重叠区里有真内容**：纯色区域任何位移都能"匹配"，那种匹配毫无意义
-        if overlap_end <= overlap_start
-            || !band_has_texture(&next_flipped, overlap_start, overlap_end)
-        {
-            log::debug!("另一个方向虽然能匹配上，但重叠区是纯色，判定为误匹配，保持当前方向");
-            self.flip_votes = 0;
-            self.flip_reference = None;
-            return PushOutcome::NoMatch;
+            _ => None,
         }
+    }
 
+    /// 清掉“想翻方向”的投票状态。
+    fn reset_flip_vote(&mut self) {
+        self.flip_votes = 0;
+        self.flip_reference = None;
+    }
+
+    /// 记下一票；两次投票步长一致才算确认（返回 `true`）。
+    fn note_flip_vote(&mut self, next_flipped: Frame, offset: u32, tolerance: u32) -> bool {
         // 一次不算数：等下一帧也接得上、而且**步长一致**再翻（见 `flip_votes` 的说明）
         if self.flip_reference.is_none() {
             self.flip_votes = 1;
             self.flip_offset = offset;
             self.flip_reference = Some(next_flipped);
             log::debug!("另一个方向接上了（第 1 次，位移 {offset}），再确认一次再翻方向");
-            return PushOutcome::NoMatch;
+            return false;
         }
-        let tolerance = (self.flip_offset / 4).max(4);
         // 步长一致才确认：抓帧比滚轮慢/快时，第二票可能是 1.5×、2×、2.5× 的位移，
         // 都按最近 0.5 倍步长的比例误差判断（见 `steps_are_consistent`）。
         let same_step = steps_are_consistent(offset, self.flip_offset, tolerance);
@@ -1062,12 +1241,15 @@ impl DirectedStitcher {
                 "另一个方向虽然又接上了，但步长不一致（{offset} vs {}），判定为误匹配",
                 self.flip_offset
             );
-            self.flip_votes = 0;
-            self.flip_reference = None;
-            return PushOutcome::NoMatch;
+            self.reset_flip_vote();
+            return false;
         }
         self.flip_votes = 0;
+        true
+    }
 
+    /// 确认换向：把内层画布转置、补上第一次投票那一帧，再喂入当前帧。
+    fn apply_flip(&mut self, next: Frame) -> PushOutcome {
         // 能接上：把已经攒下的画布整体转置，然后按新方向继续。
         //
         // ⚠️ 切换之后喂进去的帧**也必须转置**：`ScrollStitcher` 在尺寸不一致时会直接
@@ -1081,9 +1263,54 @@ impl DirectedStitcher {
         self.inner = flipped;
         log::info!("滚动截屏方向切换为：{}", self.axis.label());
         if let Some(pending) = pending {
-            let _ = self.inner.push(pending, &self.options);
+            // 补帧只用于接上第一票那一帧；结果不向外传递，最终结果以下一行当前帧为准。
+            let _outcome = self.inner.push(pending, &self.options);
         }
         self.inner.push(self.for_inner(next), &self.options)
+    }
+
+    /// 当前方向没匹配上时，试着用另一个方向接上；连续两次步长一致才真正换向。
+    fn try_flip_direction(&mut self, next: Frame) -> PushOutcome {
+        // 只在"还没成功拼进任何内容"之前允许换方向。
+        //
+        // 一旦当前方向已经拼进去过，说明方向判断是对的；此时某两帧接不上往往只是
+        // "这一帧滚得太远"（滚轮一次跳好几屏就会这样）。此刻去试另一个方向很危险：
+        // 空白区域在任何位移下都"匹配"，于是会把纵向滚动判成横向。
+        if self.inner.frames() > 1 {
+            return PushOutcome::NoMatch;
+        }
+
+        // 横向时把两边都转置，纵向时原样——两种情况的判断逻辑因此是同一条
+        let (last, next_flipped) = self.flipped_pair(&next);
+        // 第二次投票要拿"第一次投票那一帧"当参照，不能再拿上一次成功拼接的帧：
+        // 后者会让位移一帧一帧攒大，很快超过帧高，于是永远匹配不上（第一版就是这样，
+        // 单测里横向四帧的内容只在第一帧之后就再也接不上了）。
+        let reference = self.flip_reference.clone().unwrap_or(last);
+        // 正向、反向都算"这个方向接得上"：反向（用户往回滚）同样说明该换成这个方向。
+        // 投票时必须在**真正参与匹配的重叠区**里确认有内容，而不是看新露出来的那一条：
+        //   * 正向命中 find(reference, next_flipped)：重叠在 next_flipped 的 [s, h-d)；
+        //   * 反向命中 find(next_flipped, reference)：重叠在 next_flipped 的 [s+d, h)。
+        // 新露带可能是页面空白边距（合法横向滚动的常见情形），旧的检查会把它当纯色误匹配
+        // 永久否决；反过来重叠区纯色、只有新带花哨时也不该投票。
+        let Some((offset, overlap_start, overlap_end)) =
+            self.flipped_match(&reference, &next_flipped)
+        else {
+            self.reset_flip_vote();
+            return PushOutcome::NoMatch;
+        };
+        // **还要求重叠区里有真内容**：纯色区域任何位移都能"匹配"，那种匹配毫无意义
+        if overlap_end <= overlap_start
+            || !band_has_texture(&next_flipped, overlap_start, overlap_end)
+        {
+            log::debug!("另一个方向虽然能匹配上，但重叠区是纯色，判定为误匹配，保持当前方向");
+            self.reset_flip_vote();
+            return PushOutcome::NoMatch;
+        }
+        let tolerance = (self.flip_offset / 4).max(4);
+        if !self.note_flip_vote(next_flipped, offset, tolerance) {
+            return PushOutcome::NoMatch;
+        }
+        self.apply_flip(next)
     }
 }
 
@@ -1886,9 +2113,14 @@ mod tests {
             let next = window(&tall, b, 200);
             let prev_sig = signatures(&prev, samples);
             let next_sig = signatures(&next, samples);
-            let internal =
-                find_vertical_offset_with_signatures(&prev, &next, &prev_sig, &next_sig, &options)
-                    .map(|r| (r.offset, r.mean_error, r.sticky_rows));
+            let internal = find_vertical_offset_with_signatures(OffsetSearch {
+                prev: &prev,
+                next: &next,
+                previous: &prev_sig,
+                current: &next_sig,
+                options: &options,
+            })
+            .map(|r| (r.offset, r.mean_error, r.sticky_rows));
             let public = find_vertical_offset(&prev, &next, &options)
                 .map(|r| (r.offset, r.mean_error, r.sticky_rows));
             assert_eq!(internal, public, "预计算签名变体应与公开入口等价 ({a}→{b})");

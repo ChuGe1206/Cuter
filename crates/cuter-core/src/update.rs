@@ -33,6 +33,16 @@ pub const MAX_BODY: usize = 1024 * 1024;
 
 /// 第一次失败后等多久再试：开机那几秒网络栈经常还没就绪，等一下比立刻放弃有用。
 const RETRY_BACKOFF: Duration = Duration::from_millis(600);
+/// 一次取回清单最多尝试的次数（首次 + 一次重试）。
+const FETCH_ATTEMPTS: u32 = 2;
+/// HTTP 默认端口。
+const DEFAULT_HTTP_PORT: u16 = 80;
+/// HTTPS 默认端口。
+const DEFAULT_HTTPS_PORT: u16 = 443;
+/// HTTP 成功状态码。
+const HTTP_OK: u16 = 200;
+/// 读响应时每次从套接字读取的缓冲区字节数。
+const READ_BUFFER_BYTES: usize = 8192;
 
 /// 一份版本清单。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -177,7 +187,11 @@ impl Target {
     /// HTTP/1.1 `Host`：IPv6 加方括号；非默认端口也不能省略（RFC 9110 §7.2）。
     fn host_header(&self) -> String {
         let host = self.bracketed_host();
-        let default_port = if self.tls { 443 } else { 80 };
+        let default_port = if self.tls {
+            DEFAULT_HTTPS_PORT
+        } else {
+            DEFAULT_HTTP_PORT
+        };
         if self.port == default_port {
             host
         } else {
@@ -196,9 +210,9 @@ fn split_url(url: &str) -> Result<Target, String> {
         return Err("地址里不能包含空白字符".to_owned());
     }
     let (rest, tls, default_port) = if let Some(rest) = url.strip_prefix("https://") {
-        (rest, true, 443)
+        (rest, true, DEFAULT_HTTPS_PORT)
     } else if let Some(rest) = url.strip_prefix("http://") {
-        (rest, false, 80)
+        (rest, false, DEFAULT_HTTP_PORT)
     } else {
         return Err("地址必须以 http:// 或 https:// 开头".to_owned());
     };
@@ -207,61 +221,7 @@ fn split_url(url: &str) -> Result<Target, String> {
         Some(index) => (&rest[..index], format!("/{}", &rest[index..])),
         None => (rest, "/".to_owned()),
     };
-    if authority.is_empty() {
-        return Err("地址里没有主机名".to_owned());
-    }
-    if authority.contains('@') {
-        return Err("地址不支持用户信息（user@host）".to_owned());
-    }
-    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-        // IPv6 字面量：`[::1]`、`[::1]:8866`、`[2001:db8::1]/path`。
-        let Some(close) = bracketed.find(']') else {
-            return Err("IPv6 地址缺少右方括号 ]".to_owned());
-        };
-        let host = &bracketed[..close];
-        if host.is_empty() {
-            return Err("地址里没有主机名".to_owned());
-        }
-        if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(format!("方括号里的不是合法 IPv6 地址：{host}"));
-        }
-        let after = &bracketed[close + 1..];
-        let port = if after.is_empty() {
-            default_port
-        } else if let Some(port) = after.strip_prefix(':') {
-            if port.is_empty() {
-                return Err("端口不能为空".to_owned());
-            }
-            port.parse::<u16>()
-                .map_err(|_| format!("端口不是数字：{port}"))?
-        } else {
-            return Err("IPv6 字面量的右方括号后只能跟 :端口".to_owned());
-        };
-        (host.to_owned(), port)
-    } else {
-        if authority.contains('[') || authority.contains(']') {
-            return Err("IPv6 字面量必须完整地写在方括号里".to_owned());
-        }
-        if authority.matches(':').count() > 1 {
-            return Err("IPv6 地址必须用方括号包围，例如 [::1]:8866".to_owned());
-        }
-        match authority.rsplit_once(':') {
-            Some((_, "")) => {
-                return Err("端口不能为空".to_owned());
-            }
-            Some((host, port)) => {
-                let port: u16 = port.parse().map_err(|_| format!("端口不是数字：{port}"))?;
-                (host.to_owned(), port)
-            }
-            None => (authority.to_owned(), default_port),
-        }
-    };
-    if host.is_empty() || host.chars().any(char::is_whitespace) {
-        return Err("地址里没有主机名".to_owned());
-    }
-    if port == 0 {
-        return Err("端口必须在 1..=65535 之间".to_owned());
-    }
+    let (host, port) = parse_authority(authority, default_port)?;
     // GET 目标不能带片段（fragment 只属于浏览器端）。
     let path = path
         .split('#')
@@ -277,6 +237,74 @@ fn split_url(url: &str) -> Result<Target, String> {
     })
 }
 
+/// 拆 `authority`（主机[:端口]），支持方括号包围的 IPv6 字面量。
+fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), String> {
+    if authority.is_empty() {
+        return Err("地址里没有主机名".to_owned());
+    }
+    if authority.contains('@') {
+        return Err("地址不支持用户信息（user@host）".to_owned());
+    }
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        parse_bracketed_authority(bracketed, default_port)?
+    } else {
+        parse_plain_authority(authority, default_port)?
+    };
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return Err("地址里没有主机名".to_owned());
+    }
+    if port == 0 {
+        return Err("端口必须在 1..=65535 之间".to_owned());
+    }
+    Ok((host, port))
+}
+
+/// 拆方括号 IPv6 字面量（`bracketed` 是 `[` 之后的部分）。
+fn parse_bracketed_authority(bracketed: &str, default_port: u16) -> Result<(String, u16), String> {
+    // IPv6 字面量：`[::1]`、`[::1]:8866`、`[2001:db8::1]/path`。
+    let Some(close) = bracketed.find(']') else {
+        return Err("IPv6 地址缺少右方括号 ]".to_owned());
+    };
+    let host = &bracketed[..close];
+    if host.is_empty() {
+        return Err("地址里没有主机名".to_owned());
+    }
+    if host.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(format!("方括号里的不是合法 IPv6 地址：{host}"));
+    }
+    let after = &bracketed[close + 1..];
+    let port = if after.is_empty() {
+        default_port
+    } else if let Some(port) = after.strip_prefix(':') {
+        if port.is_empty() {
+            return Err("端口不能为空".to_owned());
+        }
+        port.parse::<u16>()
+            .map_err(|_| format!("端口不是数字：{port}"))?
+    } else {
+        return Err("IPv6 字面量的右方括号后只能跟 :端口".to_owned());
+    };
+    Ok((host.to_owned(), port))
+}
+
+/// 拆不含方括号的 `主机[:端口]`。
+fn parse_plain_authority(authority: &str, default_port: u16) -> Result<(String, u16), String> {
+    if authority.contains('[') || authority.contains(']') {
+        return Err("IPv6 字面量必须完整地写在方括号里".to_owned());
+    }
+    if authority.matches(':').count() > 1 {
+        return Err("IPv6 地址必须用方括号包围，例如 [::1]:8866".to_owned());
+    }
+    match authority.rsplit_once(':') {
+        Some((_, "")) => Err("端口不能为空".to_owned()),
+        Some((host, port)) => {
+            let port: u16 = port.parse().map_err(|_| format!("端口不是数字：{port}"))?;
+            Ok((host.to_owned(), port))
+        }
+        None => Ok((authority.to_owned(), default_port)),
+    }
+}
+
 /// 取回清单原文。
 ///
 /// 失败重试一次：更新检查多在开机后跑，那一刻网络栈经常还没就绪
@@ -286,7 +314,7 @@ pub fn fetch(url: &str, timeout: Duration) -> Result<String, String> {
     let target = split_url(url)?;
     let started = Instant::now();
     let mut last = String::new();
-    for attempt in 0..2 {
+    for attempt in 0..FETCH_ATTEMPTS {
         if attempt > 0 {
             // 重试退避也计入总预算；不够退避+一次实际尝试就不重试。
             if remaining(started, timeout).is_none_or(|left| left <= RETRY_BACKOFF) {
@@ -324,6 +352,33 @@ fn remaining(started: Instant, budget: Duration) -> Option<Duration> {
 
 fn fetch_plain(target: &Target, timeout: Duration) -> Result<String, String> {
     let started = Instant::now();
+    let mut stream = connect_plain(target, started, timeout)?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        target.path,
+        target.host_header(),
+        user_agent()
+    );
+    write_all_before(&mut stream, request.as_bytes(), started, timeout)
+        .map_err(|err| io_failure("发送请求失败", err, timeout))?;
+    let raw = read_limited_before(&mut stream, started, timeout)
+        .map_err(|err| io_failure("读取响应失败", err, timeout))?;
+    if raw.len() > MAX_BODY {
+        return Err(format!("更新清单响应超过 {MAX_BODY} 字节上限，放弃"));
+    }
+    let (status, body) = split_response_bytes(&raw).map_err(|err| err.to_string())?;
+    if status != HTTP_OK {
+        return Err(format!("服务器返回 HTTP {status}"));
+    }
+    Ok(body)
+}
+
+/// 逐个解析地址分时间片连接 `target`；第一个地址超时不能吞掉所有总预算。
+fn connect_plain(
+    target: &Target,
+    started: Instant,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
     let addresses: Vec<std::net::SocketAddr> = (target.host.as_str(), target.port)
         .to_socket_addrs()
         .map_err(|err| format!("解析主机名失败：{err}"))?
@@ -352,26 +407,7 @@ fn fetch_plain(target: &Target, timeout: Duration) -> Result<String, String> {
             Err(err) => last = format!("{address}：{err}"),
         }
     }
-    let mut stream =
-        stream.ok_or_else(|| format!("连接 {}:{} 失败：{last}", target.host, target.port))?;
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-        target.path,
-        target.host_header(),
-        user_agent()
-    );
-    write_all_before(&mut stream, request.as_bytes(), started, timeout)
-        .map_err(|err| io_failure("发送请求失败", err, timeout))?;
-    let raw = read_limited_before(&mut stream, started, timeout)
-        .map_err(|err| io_failure("读取响应失败", err, timeout))?;
-    if raw.len() > MAX_BODY {
-        return Err(format!("更新清单响应超过 {MAX_BODY} 字节上限，放弃"));
-    }
-    let (status, body) = split_response_bytes(&raw).map_err(|err| err.to_string())?;
-    if status != 200 {
-        return Err(format!("服务器返回 HTTP {status}"));
-    }
-    Ok(body)
+    stream.ok_or_else(|| format!("连接 {}:{} 失败：{last}", target.host, target.port))
 }
 
 fn io_failure(prefix: &str, err: std::io::Error, timeout: Duration) -> String {
@@ -418,7 +454,7 @@ fn read_limited_before(
 ) -> std::io::Result<Vec<u8>> {
     let cap = MAX_BODY + 1;
     let mut raw = Vec::new();
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; READ_BUFFER_BYTES];
     while raw.len() < cap {
         let left = remaining(started, budget)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "超过总时限"))?;
@@ -448,6 +484,8 @@ mod winhttp {
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
+    use super::HTTP_OK;
+
     type Handle = *mut c_void;
 
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
@@ -457,6 +495,7 @@ mod winhttp {
 
     #[link(name = "winhttp")]
     unsafe extern "system" {
+        // Rule-Exception: RUST-FUNC 外部 WinHTTP 原生签名固定为 5 个参数，不能改形状。
         fn WinHttpOpen(
             agent: *const u16,
             access_type: u32,
@@ -465,6 +504,7 @@ mod winhttp {
             flags: u32,
         ) -> Handle;
         fn WinHttpConnect(session: Handle, server: *const u16, port: u16, reserved: u32) -> Handle;
+        // Rule-Exception: RUST-FUNC 外部 WinHTTP 原生签名固定为 7 个参数，不能改形状。
         fn WinHttpOpenRequest(
             connect: Handle,
             verb: *const u16,
@@ -474,6 +514,7 @@ mod winhttp {
             accept_types: *const *const u16,
             flags: u32,
         ) -> Handle;
+        // Rule-Exception: RUST-FUNC 外部 WinHTTP 原生签名固定为 5 个参数，不能改形状。
         fn WinHttpSetTimeouts(
             handle: Handle,
             resolve: i32,
@@ -481,6 +522,7 @@ mod winhttp {
             send: i32,
             receive: i32,
         ) -> i32;
+        // Rule-Exception: RUST-FUNC 外部 WinHTTP 原生签名固定为 7 个参数，不能改形状。
         fn WinHttpSendRequest(
             request: Handle,
             headers: *const u16,
@@ -491,6 +533,7 @@ mod winhttp {
             context: usize,
         ) -> i32;
         fn WinHttpReceiveResponse(request: Handle, reserved: *mut c_void) -> i32;
+        // Rule-Exception: RUST-FUNC 外部 WinHTTP 原生签名固定为 6 个参数，不能改形状。
         fn WinHttpQueryHeaders(
             request: Handle,
             info_level: u32,
@@ -531,25 +574,54 @@ mod winhttp {
         format!("{what} 失败：{}", std::io::Error::last_os_error())
     }
 
-    pub fn get(
-        host: &str,
-        port: u16,
-        path: &str,
+    /// 本次请求的总时限：开始时刻与预算。
+    #[derive(Clone, Copy)]
+    struct Deadline {
+        started: Instant,
         timeout: Duration,
-        max_body: usize,
-    ) -> Result<String, String> {
-        let started = Instant::now();
-        let apply_timeouts = |handle: Handle| -> Result<(), String> {
-            let left = timeout.saturating_sub(started.elapsed());
+    }
+
+    impl Deadline {
+        fn new(timeout: Duration) -> Self {
+            Self {
+                started: Instant::now(),
+                timeout,
+            }
+        }
+
+        /// 把剩余预算（毫秒，至少 1）应用到 WinHTTP 句柄；预算耗尽则报错。
+        fn apply_to(self, handle: Handle) -> Result<(), String> {
+            let left = self.timeout.saturating_sub(self.started.elapsed());
             if left.is_zero() {
-                return Err(format!("更新检查超过 {} ms 总时限", timeout.as_millis()));
+                return Err(format!(
+                    "更新检查超过 {} ms 总时限",
+                    self.timeout.as_millis()
+                ));
             }
             let millis = i32::try_from(left.as_millis().max(1)).unwrap_or(i32::MAX);
             if unsafe { WinHttpSetTimeouts(handle, millis, millis, millis, millis) } == 0 {
                 return Err(last_error("WinHttpSetTimeouts"));
             }
             Ok(())
-        };
+        }
+    }
+
+    /// WinHTTP GET 的输入参数。
+    pub struct GetRequest<'a> {
+        /// 主机（IPv6 字面量需带方括号）。
+        pub host: &'a str,
+        /// 端口。
+        pub port: u16,
+        /// 请求路径（含查询）。
+        pub path: &'a str,
+        /// 总时限。
+        pub timeout: Duration,
+        /// 响应体字节上限。
+        pub max_body: usize,
+    }
+
+    /// 打开 WinHTTP 会话并应用总时限。
+    fn open_session(deadline: Deadline) -> Result<Handle_, String> {
         let agent = wide(&format!("Cuter/{}", crate::VERSION));
         let session = Handle_(unsafe {
             WinHttpOpen(
@@ -563,20 +635,33 @@ mod winhttp {
         if session.0.is_null() {
             return Err(last_error("WinHttpOpen"));
         }
-        apply_timeouts(session.0)?;
+        deadline.apply_to(session.0)?;
+        Ok(session)
+    }
 
+    /// 连接主机并应用总时限。
+    fn open_connection(
+        session: Handle,
+        host: &str,
+        port: u16,
+        deadline: Deadline,
+    ) -> Result<Handle_, String> {
         let host_w = wide(host);
-        let connect = Handle_(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) });
+        let connect = Handle_(unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) });
         if connect.0.is_null() {
             return Err(last_error("WinHttpConnect"));
         }
-        apply_timeouts(connect.0)?;
+        deadline.apply_to(connect.0)?;
+        Ok(connect)
+    }
 
+    /// 创建 GET 请求并应用总时限。
+    fn open_request(connect: Handle, path: &str, deadline: Deadline) -> Result<Handle_, String> {
         let verb = wide("GET");
         let object = wide(path);
         let request = Handle_(unsafe {
             WinHttpOpenRequest(
-                connect.0,
+                connect,
                 verb.as_ptr(),
                 object.as_ptr(),
                 std::ptr::null(),
@@ -588,21 +673,17 @@ mod winhttp {
         if request.0.is_null() {
             return Err(last_error("WinHttpOpenRequest"));
         }
-        apply_timeouts(request.0)?;
-        if unsafe { WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) }
-            == 0
-        {
-            return Err(last_error("WinHttpSendRequest"));
-        }
-        if unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) } == 0 {
-            return Err(last_error("WinHttpReceiveResponse"));
-        }
+        deadline.apply_to(request.0)?;
+        Ok(request)
+    }
 
+    /// 查询状态码，要求 HTTP 200。
+    fn expect_http_ok(request: Handle) -> Result<(), String> {
         let mut status: u32 = 0;
         let mut status_len = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
         let ok = unsafe {
             WinHttpQueryHeaders(
-                request.0,
+                request,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 std::ptr::null(),
                 std::ptr::addr_of_mut!(status).cast(),
@@ -613,21 +694,25 @@ mod winhttp {
         if ok == 0 {
             return Err(last_error("WinHttpQueryHeaders"));
         }
-        if status != 200 {
+        if status != u32::from(HTTP_OK) {
             return Err(format!("服务器返回 HTTP {status}"));
         }
+        Ok(())
+    }
 
+    /// 读完响应体（最多 `max_body` 字节）；空 available 表示结束。
+    fn read_body(request: Handle, deadline: Deadline, max_body: usize) -> Result<String, String> {
         let mut body: Vec<u8> = Vec::new();
         loop {
-            apply_timeouts(request.0)?;
+            deadline.apply_to(request)?;
             let mut available: u32 = 0;
-            if unsafe { WinHttpQueryDataAvailable(request.0, &mut available) } == 0 {
+            if unsafe { WinHttpQueryDataAvailable(request, &mut available) } == 0 {
                 return Err(last_error("WinHttpQueryDataAvailable"));
             }
             if available == 0 {
                 break;
             }
-            apply_timeouts(request.0)?;
+            deadline.apply_to(request)?;
             // 不按服务端声明的 available 直接分配：每次最多读到上限+1 字节，
             // 否则一个声称有数 GB 数据的响应会在检查上限之前先耗尽内存。
             let room = max_body.saturating_add(1).saturating_sub(body.len());
@@ -635,7 +720,7 @@ mod winhttp {
             let mut chunk = vec![0u8; want];
             let mut read: u32 = 0;
             if unsafe {
-                WinHttpReadData(request.0, chunk.as_mut_ptr().cast(), want as u32, &mut read)
+                WinHttpReadData(request, chunk.as_mut_ptr().cast(), want as u32, &mut read)
             } == 0
             {
                 return Err(last_error("WinHttpReadData"));
@@ -651,13 +736,43 @@ mod winhttp {
         }
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
+
+    pub fn get(request: GetRequest<'_>) -> Result<String, String> {
+        let GetRequest {
+            host,
+            port,
+            path,
+            timeout,
+            max_body,
+        } = request;
+        let deadline = Deadline::new(timeout);
+        let session = open_session(deadline)?;
+        let connect = open_connection(session.0, host, port, deadline)?;
+        let request = open_request(connect.0, path, deadline)?;
+        if unsafe { WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) }
+            == 0
+        {
+            return Err(last_error("WinHttpSendRequest"));
+        }
+        if unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) } == 0 {
+            return Err(last_error("WinHttpReceiveResponse"));
+        }
+        expect_http_ok(request.0)?;
+        read_body(request.0, deadline, max_body)
+    }
 }
 
 #[cfg(windows)]
 fn fetch_tls(target: &Target, timeout: Duration) -> Result<String, String> {
     // WinHttpConnect 对 IPv6 要求带方括号的字面量（与 URL/Host 的写法一致）。
     let host = target.bracketed_host();
-    winhttp::get(&host, target.port, &target.path, timeout, MAX_BODY)
+    winhttp::get(winhttp::GetRequest {
+        host: &host,
+        port: target.port,
+        path: &target.path,
+        timeout,
+        max_body: MAX_BODY,
+    })
 }
 
 #[cfg(not(windows))]

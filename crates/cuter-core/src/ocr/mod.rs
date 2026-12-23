@@ -153,17 +153,26 @@ pub struct OcrResult {
     pub elapsed_ms: u64,
 }
 
+/// [`OcrResult::plain_text`] 的文本排版方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlainTextMode {
+    /// 每个文本块单独一行，保留引擎给出的换行。
+    Lines,
+    /// 把没有句末标点的行合并成段落。
+    Paragraph,
+}
+
 impl OcrResult {
-    /// 纯文本（`paragraph = true` 时按行拼接）。
+    /// 纯文本（[`PlainTextMode::Paragraph`] 时按段落拼接）。
     #[must_use]
-    pub fn plain_text(&self, paragraph: bool) -> String {
+    pub fn plain_text(&self, mode: PlainTextMode) -> String {
         let mut lines: Vec<&str> = self
             .blocks
             .iter()
             .map(|b| b.text.trim())
             .filter(|t| !t.is_empty())
             .collect();
-        if paragraph {
+        if mode == PlainTextMode::Paragraph {
             // 简单分段：以标点结尾的行视为段落结束
             let mut out = String::new();
             for line in lines.drain(..) {
@@ -427,8 +436,14 @@ mod tests {
             ],
             elapsed_ms: 3,
         };
-        assert_eq!(result.plain_text(true), "第一句话。\n第二句\n");
-        assert_eq!(result.plain_text(false), "第一句话。\n第二句");
+        assert_eq!(
+            result.plain_text(PlainTextMode::Paragraph),
+            "第一句话。\n第二句\n"
+        );
+        assert_eq!(
+            result.plain_text(PlainTextMode::Lines),
+            "第一句话。\n第二句"
+        );
     }
 
     #[test]
@@ -441,7 +456,10 @@ mod tests {
                 .collect(),
             elapsed_ms: 1,
         };
-        assert_eq!(result.plain_text(true), "Hello world 2025 10\n");
+        assert_eq!(
+            result.plain_text(PlainTextMode::Paragraph),
+            "Hello world 2025 10\n"
+        );
 
         // 中文续行仍直连，不因修复英文而凭空插入空格。
         let chinese = OcrResult {
@@ -451,7 +469,7 @@ mod tests {
             ],
             elapsed_ms: 1,
         };
-        assert_eq!(chinese.plain_text(true), "你好世界\n");
+        assert_eq!(chinese.plain_text(PlainTextMode::Paragraph), "你好世界\n");
     }
 
     #[test]
@@ -624,6 +642,6 @@ mod tests {
             elapsed_ms: 1,
         }
         .in_reading_order();
-        assert_eq!(result.plain_text(false), "右\n左");
+        assert_eq!(result.plain_text(PlainTextMode::Lines), "右\n左");
     }
 }

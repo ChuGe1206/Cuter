@@ -153,18 +153,16 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> window
     TRUE
 }
 
-/// 判断单个顶层窗口是否参与吸附；`Some` 表示收录。
-///
-/// `z_index` 只用于调试日志（它在 z 序里的位置），不参与任何判断。
-fn snap_window_for(hwnd: HWND, z_index: usize) -> Option<SnapWindow> {
+/// 可见性、自身进程与 DWM 幽灵窗口的快速过滤；`false` 表示该窗口不参与吸附。
+fn is_eligible_window(hwnd: HWND) -> bool {
     // 1) 可见性与最小化：最便宜的两个判断，先挡掉绝大多数系统窗口。
     // SAFETY: hwnd 由 EnumWindows 提供，在本次回调期间一直有效；两个查询都是只读的。
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        return None;
+        return false;
     }
     // SAFETY: 同上。
     if unsafe { IsIconic(hwnd) }.as_bool() {
-        return None;
+        return false;
     }
 
     // 2) 本进程自己的窗口（遮罩、贴图、悬浮工具条……）不参与吸附。
@@ -174,7 +172,7 @@ fn snap_window_for(hwnd: HWND, z_index: usize) -> Option<SnapWindow> {
     unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
     // SAFETY: GetCurrentProcessId 无参数、无副作用，只读当前进程 id。
     if pid == unsafe { GetCurrentProcessId() } {
-        return None;
+        return false;
     }
 
     // 3) DWM 幽灵窗口：UWP 应用挂起后窗口仍然「可见」，但已被 DWM 隐藏（cloaked），
@@ -193,7 +191,14 @@ fn snap_window_for(hwnd: HWND, z_index: usize) -> Option<SnapWindow> {
     .is_ok();
     // 查询失败（Win7 没有这个属性、非 DWM 合成、窗口已被销毁）一律按「未 cloaked」
     // 处理：宁可多收一个，也不要因为一次查询失败漏掉用户看得见的窗口。
-    if cloaked_ok && cloaked != 0 {
+    !(cloaked_ok && cloaked != 0)
+}
+
+/// 判断单个顶层窗口是否参与吸附；`Some` 表示收录。
+///
+/// `z_index` 只用于调试日志（它在 z 序里的位置），不参与任何判断。
+fn snap_window_for(hwnd: HWND, z_index: usize) -> Option<SnapWindow> {
+    if !is_eligible_window(hwnd) {
         return None;
     }
 

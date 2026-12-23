@@ -21,7 +21,7 @@ use crate::annotate::frame_to_color_image;
 use crate::theme::Theme;
 use cuter_core::frame::Frame;
 use cuter_core::geom::Size;
-use cuter_core::ocr::{OcrResult, TextBlock};
+use cuter_core::ocr::{OcrResult, PlainTextMode, TextBlock};
 
 /// 面板上的动作。
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +54,35 @@ enum ViewMode {
 
 /// 预览图在左栏内允许放大的最大倍数。
 const PREVIEW_MAX_SCALE: f32 = 4.0;
+/// 面板内一次性提示保持的帧数。
+const STATUS_FRAMES: u32 = 150;
+/// 正文区域给底栏预留的高度与最小高度。
+const BODY_BOTTOM_RESERVE: f32 = 80.0;
+const MIN_BODY_HEIGHT: f32 = 80.0;
+/// 左右两栏：左图占可用宽度的比例与允许宽度区间。
+const LEFT_COLUMN_RATIO: f32 = 0.46;
+const LEFT_COLUMN_MIN_WIDTH: f32 = 200.0;
+const LEFT_COLUMN_MAX_WIDTH: f32 = 720.0;
+/// 预览图上文本块的高亮底色与描边宽度。
+const BLOCK_TINT_RED: u8 = 0;
+const BLOCK_TINT_GREEN: u8 = 145;
+const BLOCK_TINT_BLUE: u8 = 255;
+const BLOCK_FILL_ALPHA_SELECTED: u8 = 85;
+const BLOCK_FILL_ALPHA: u8 = 60;
+const BLOCK_STROKE_WIDTH_ACTIVE: f32 = 2.0;
+const BLOCK_STROKE_WIDTH: f32 = 1.0;
+/// 文本块编号徽标：尺寸、圆角、字号与贴住预览区顶边的偏移。
+const BADGE_WIDTH: f32 = 16.0;
+const BADGE_HEIGHT: f32 = 14.0;
+const BADGE_RADIUS: u8 = 3;
+const BADGE_FONT_SIZE: f32 = 10.0;
+const BADGE_ABOVE_ANCHOR: f32 = 14.0;
+/// 悬停文本提示：字号、内边距、相对指针的偏移与圆角。
+const TOOLTIP_FONT_SIZE: f32 = 12.0;
+const TOOLTIP_PAD_X: f32 = 6.0;
+const TOOLTIP_PAD_Y: f32 = 3.0;
+const TOOLTIP_OFFSET: f32 = 14.0;
+const TOOLTIP_RADIUS: u8 = 4;
 
 /// 按左栏宽度等比缩放；小图最多放大到 [`PREVIEW_MAX_SCALE`]。
 fn preview_scale(column_width: f32, image: Size) -> f32 {
@@ -66,10 +95,65 @@ fn preview_view_size(column_width: f32, image: Size) -> Vec2 {
     Vec2::new(image.w as f32 * scale, image.h as f32 * scale)
 }
 
+/// 一次 `L` 按键的上下文：谁在接收键盘输入、按下的修饰键、以及是否按下 `L`。
+#[derive(Clone, Copy, Debug)]
+struct LKeyInput {
+    wants_keyboard_input: bool,
+    modifiers: egui::Modifiers,
+    pressed: bool,
+}
+
 /// `L` 只在没有控件使用键盘输入、且没有 Ctrl/Alt/Command 组合时切换视图。
 /// 编辑全文时 `L` 是普通字符，不能被裸快捷键抢走。
-fn l_toggles_view(wants_keyboard_input: bool, modifiers: egui::Modifiers, pressed: bool) -> bool {
-    pressed && !wants_keyboard_input && !modifiers.ctrl && !modifiers.command && !modifiers.alt
+fn l_toggles_view(press: LKeyInput) -> bool {
+    press.pressed
+        && !press.wants_keyboard_input
+        && !press.modifiers.ctrl
+        && !press.modifiers.command
+        && !press.modifiers.alt
+}
+
+/// 文本块在预览图上的视觉状态：是否被指向、是否被选中。
+#[derive(Clone, Copy, Debug)]
+struct BlockVisual {
+    hit: bool,
+    chosen: bool,
+}
+
+impl BlockVisual {
+    fn emphasized(self) -> bool {
+        self.hit || self.chosen
+    }
+}
+
+/// 预览图的屏幕几何：分配到的矩形与图片像素到屏幕的缩放。
+#[derive(Clone, Copy, Debug)]
+struct PreviewGeometry {
+    rect: egui::Rect,
+    scale: f32,
+}
+
+impl PreviewGeometry {
+    fn to_screen(self, p: cuter_core::geom::Point) -> egui::Pos2 {
+        egui::pos2(
+            self.rect.min.x + p.x as f32 * self.scale,
+            self.rect.min.y + p.y as f32 * self.scale,
+        )
+    }
+}
+
+/// 视图切换按钮的选中态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModeButtonState {
+    Active,
+    Inactive,
+}
+
+/// 底栏显示的行数与耗时。
+#[derive(Clone, Copy, Debug)]
+struct OcrSummary {
+    lines: usize,
+    elapsed_ms: u64,
 }
 
 /// 逐行列表点击“复制”或按 Ctrl+C 时复制的内容。
@@ -109,18 +193,17 @@ pub struct OcrPanel {
 impl OcrPanel {
     /// 构造结果面板。
     ///
-    /// `paragraph` 来自 `config.ocr.paragraph`：按标点断行还是按识别块一行一块。
-    /// 它必须由调用方传进来——面板自己写死 `true` 会让设置界面里那个
-    /// 「段落模式」开关变成一枚假开关。
+    /// `mode` 来自 `config.ocr.paragraph` 映射（[`PlainTextMode::from_paragraph`]）：
+    /// 按标点合并段落还是按识别块一行一块；它必须由调用方传进来，不能用 bool 位置参数。
     #[must_use]
     pub fn new(
         frame: Frame,
         result: OcrResult,
         language: impl Into<String>,
-        paragraph: bool,
+        mode: PlainTextMode,
         theme: Theme,
     ) -> Self {
-        let text = result.plain_text(paragraph);
+        let text = result.plain_text(mode);
         Self {
             frame,
             result,
@@ -159,7 +242,7 @@ impl OcrPanel {
     /// 给面板一个一次性提示（例如「已复制」）。
     pub fn set_status(&mut self, text: impl Into<String>) {
         self.status = Some(text.into());
-        self.status_frames = 150;
+        self.status_frames = STATUS_FRAMES;
     }
 
     /// “复制全部”成功后宿主只更新主窗口状态，面板本身保持打开；这里在返回动作时
@@ -199,8 +282,10 @@ impl OcrPanel {
         self.texture.as_ref().expect("刚刚写入过").id()
     }
 
-    /// 每帧绘制面板。
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<OcrAction> {
+    /// 面板级快捷键：Esc 关闭、Ctrl+Enter 复制并关闭、L 切换视图。
+    ///
+    /// 返回 `Some` 时调用方本帧应立即返回该动作；L 切换不打断本帧绘制。
+    fn handle_shortcuts(&mut self, ui: &egui::Ui) -> Option<OcrAction> {
         // Esc 关闭：设计稿的标题栏上没有关闭按钮，靠窗口的 ✗ 或这个键
         if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
             return Some(OcrAction::Close);
@@ -217,11 +302,11 @@ impl OcrPanel {
         // 文本编辑正在接收键盘输入时，L 属于用户要输入的字符，不是快捷键。
         let wants_keyboard_input = ui.ctx().egui_wants_keyboard_input();
         if ui.ctx().input(|i| {
-            l_toggles_view(
+            l_toggles_view(LKeyInput {
                 wants_keyboard_input,
-                i.modifiers,
-                i.key_pressed(egui::Key::L),
-            )
+                modifiers: i.modifiers,
+                pressed: i.key_pressed(egui::Key::L),
+            })
         }) {
             let next = match self.mode {
                 ViewMode::Text => ViewMode::Lines,
@@ -229,78 +314,110 @@ impl OcrPanel {
             };
             self.set_mode(next);
         }
-        if self.status_frames > 0 {
-            self.status_frames -= 1;
-            if self.status_frames == 0 {
-                self.status = None;
-            }
-        }
+        None
+    }
 
+    /// 一次性状态提示到期后清掉。
+    fn tick_status(&mut self) {
+        if self.status_frames == 0 {
+            return;
+        }
+        self.status_frames -= 1;
+        if self.status_frames == 0 {
+            self.status = None;
+        }
+    }
+
+    /// 每帧绘制面板。
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<OcrAction> {
+        if let Some(action) = self.handle_shortcuts(ui) {
+            return Some(action);
+        }
+        self.tick_status();
         let mut action = None;
 
         // ---- 标题栏：标题 + 元信息胶囊，右侧是视图切换 ----
-        ui.horizontal(|ui| {
-            ui.heading(tr!("识别结果"));
-            ui.add_space(6.0);
-            chip_label(ui, &self.theme, &self.language);
-            chip_label(
-                ui,
-                &self.theme,
-                &fill!(tr!("{} 行"), self.result.blocks.len()),
-            );
-            chip_label(ui, &self.theme, &format!("{} ms", self.result.elapsed_ms));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(status) = &self.status {
-                    ui.label(
-                        egui::RichText::new(status)
-                            .color(self.theme.accent)
-                            .size(12.0),
-                    );
-                    ui.add_space(4.0);
-                }
-                let lines = self.mode == ViewMode::Lines;
-                if mode_button(ui, &self.theme, tr!("逐行对照 (L)"), lines).clicked() {
-                    self.set_mode(ViewMode::Lines);
-                }
-                if mode_button(ui, &self.theme, tr!("编辑全文"), !lines).clicked() {
-                    self.set_mode(ViewMode::Text);
-                }
-            });
-        });
+        self.title_bar(ui);
         ui.separator();
 
         if self.result.blocks.is_empty() {
-            // 空结果也把提示放在「正文」那一格里，底栏才会贴在面板底部
-            let available = ui.available_size();
-            let body_height = (available.y - 80.0).max(80.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(available.x, body_height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_min_height(body_height);
-                    ui.label(
-                        egui::RichText::new(tr!("没有识别到文字。可以试试：放大框选范围、避免半透明背景、或换成更清晰的字体。"))
-                            .color(self.theme.on_surface_dim),
-                    );
-                },
-            );
-            footer(
-                ui,
-                &self.theme,
-                self.result.blocks.len(),
-                self.result.elapsed_ms,
-                &mut action,
-            );
-            self.set_copy_feedback(&action);
+            self.empty_body(ui);
+            self.finish_frame(ui, &mut action);
             return action;
         }
 
         // ---- 左图右文 ----
+        self.main_body(ui, &mut action);
+        self.finish_frame(ui, &mut action);
+        action
+    }
+
+    /// 标题栏：标题 + 元信息胶囊，右侧是状态提示与视图切换。
+    fn title_bar(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
+        ui.horizontal(|ui| {
+            ui.heading(tr!("识别结果"));
+            ui.add_space(6.0);
+            chip_label(ui, &theme, &self.language);
+            chip_label(ui, &theme, &fill!(tr!("{} 行"), self.result.blocks.len()));
+            chip_label(ui, &theme, &format!("{} ms", self.result.elapsed_ms));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(status) = &self.status {
+                    ui.label(egui::RichText::new(status).color(theme.accent).size(12.0));
+                    ui.add_space(4.0);
+                }
+                let lines = self.mode == ViewMode::Lines;
+                let lines_state = if lines {
+                    ModeButtonState::Active
+                } else {
+                    ModeButtonState::Inactive
+                };
+                let text_state = if lines {
+                    ModeButtonState::Inactive
+                } else {
+                    ModeButtonState::Active
+                };
+                if mode_button(ui, &theme, tr!("逐行对照 (L)"), lines_state).clicked() {
+                    self.set_mode(ViewMode::Lines);
+                }
+                if mode_button(ui, &theme, tr!("编辑全文"), text_state).clicked() {
+                    self.set_mode(ViewMode::Text);
+                }
+            });
+        });
+    }
+
+    /// 空结果：提示放在「正文」那一格里，底栏才会贴在面板底部。
+    fn empty_body(&self, ui: &mut egui::Ui) {
+        let available = ui.available_size();
+        let body_height = Self::body_height(available.y);
+        let theme = self.theme;
+        ui.allocate_ui_with_layout(
+            Vec2::new(available.x, body_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_height(body_height);
+                ui.label(
+                    egui::RichText::new(tr!("没有识别到文字。可以试试：放大框选范围、避免半透明背景、或换成更清晰的字体。"))
+                        .color(theme.on_surface_dim),
+                );
+            },
+        );
+    }
+
+    /// 正文可用高度里先扣掉底栏那一行。
+    fn body_height(available_height: f32) -> f32 {
+        (available_height - BODY_BOTTOM_RESERVE).max(MIN_BODY_HEIGHT)
+    }
+
+    /// 左图右文的主体布局。
+    fn main_body(&mut self, ui: &mut egui::Ui, action: &mut Option<OcrAction>) {
         // 底栏（行数 + 按钮）要占一行：先把它的高度留出来，
         // 否则正文会把底栏顶到面板外面去（第一版就是这样，抓图才发现）。
         let available = ui.available_size();
-        let body_height = (available.y - 80.0).max(80.0);
-        let left_width = (available.x * 0.46).clamp(200.0, 720.0);
+        let body_height = Self::body_height(available.y);
+        let left_width =
+            (available.x * LEFT_COLUMN_RATIO).clamp(LEFT_COLUMN_MIN_WIDTH, LEFT_COLUMN_MAX_WIDTH);
 
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
@@ -309,7 +426,7 @@ impl OcrPanel {
                 |ui| {
                     ui.set_min_height(body_height);
                     if let Some(clicked) = self.preview(ui, left_width) {
-                        action = Some(clicked);
+                        *action = Some(clicked);
                     }
                 },
             );
@@ -319,62 +436,67 @@ impl OcrPanel {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_min_height(body_height);
-                    ui.label(
-                        egui::RichText::new(tr!("识别文本"))
-                            .color(self.theme.on_surface_dim)
-                            .size(12.0),
-                    );
-                    match self.mode {
-                        ViewMode::Text => {
-                            egui::ScrollArea::vertical()
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut self.text)
-                                            .desired_width(f32::INFINITY)
-                                            .desired_rows(24)
-                                            .font(egui::TextStyle::Monospace),
-                                    );
-                                });
-                        }
-                        ViewMode::Lines => {
-                            if let Some(a) = self.line_list(ui) {
-                                action = Some(a);
-                            }
-                        }
+                    if let Some(clicked) = self.right_column(ui) {
+                        *action = Some(clicked);
                     }
-                    // 设计稿：列表下方的提示框
-                    egui::Frame::new()
-                        .fill(self.theme.surface_sunken)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::same(10))
-                        .show(ui, |ui| {
-                            for line in [
-                                tr!("按 Ctrl+C 复制选中行 · H 悬停高亮对应框"),
-                                tr!("Ctrl+Enter 复制并关闭 · Esc 关闭"),
-                            ] {
-                                ui.label(
-                                    egui::RichText::new(line)
-                                        .size(11.0)
-                                        .color(self.theme.on_surface_dim),
-                                );
-                            }
-                        });
                 },
             );
         });
+    }
 
-        // ---- 底栏：左侧行数与耗时，右侧「重新识别 / 复制全部」----
-        footer(
-            ui,
-            &self.theme,
-            self.result.blocks.len(),
-            self.result.elapsed_ms,
-            &mut action,
+    /// 右栏：可编辑全文或逐行列表，下面跟设计稿的快捷键提示框。
+    fn right_column(&mut self, ui: &mut egui::Ui) -> Option<OcrAction> {
+        let theme = self.theme;
+        ui.label(
+            egui::RichText::new(tr!("识别文本"))
+                .color(theme.on_surface_dim)
+                .size(12.0),
         );
-        self.set_copy_feedback(&action);
-
+        let action = match self.mode {
+            ViewMode::Text => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.text)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(24)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                    });
+                None
+            }
+            ViewMode::Lines => self.line_list(ui),
+        };
+        // 设计稿：列表下方的提示框
+        egui::Frame::new()
+            .fill(theme.surface_sunken)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                for line in [
+                    tr!("按 Ctrl+C 复制选中行 · H 悬停高亮对应框"),
+                    tr!("Ctrl+Enter 复制并关闭 · Esc 关闭"),
+                ] {
+                    ui.label(
+                        egui::RichText::new(line)
+                            .size(11.0)
+                            .color(theme.on_surface_dim),
+                    );
+                }
+            });
         action
+    }
+
+    /// 底栏 + 面板内「已复制」反馈。
+    fn finish_frame(&mut self, ui: &mut egui::Ui, action: &mut Option<OcrAction>) {
+        let theme = self.theme;
+        let summary = OcrSummary {
+            lines: self.result.blocks.len(),
+            elapsed_ms: self.result.elapsed_ms,
+        };
+        footer(ui, &theme, summary, action);
+        self.set_copy_feedback(action);
     }
 
     /// 逐行列表：鼠标在哪一行，左边图上就高亮哪个块——**双向联动的另一半**。
@@ -389,76 +511,70 @@ impl OcrPanel {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (index, block) in self.result.blocks.iter().enumerate() {
-                    // 图上命中的那一块，它对应的行也跟着亮——联动的另一半方向。
-                    let hovered = self.hovered == Some(index) || previous == Some(index);
-                    let chosen = self.selected == Some(index);
-                    let fill = if chosen {
-                        self.theme.accent_subtle
-                    } else if hovered {
-                        self.theme.surface_hover
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let stroke = if chosen {
-                        Stroke::new(1.0, self.theme.accent)
-                    } else {
-                        Stroke::NONE
-                    };
-                    let mut copied = false;
-                    let row = egui::Frame::new()
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                badge(ui, &self.theme, index + 1);
-                                ui.label(
-                                    egui::RichText::new(block.text.trim())
-                                        .size(12.0)
-                                        .color(self.theme.on_surface),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button(tr!("复制")).clicked() {
-                                            copied = true;
-                                        }
-                                    },
-                                );
-                            });
-                        })
-                        .response;
-                    // 选中的那一行滚进视野（从图上点过来时尤其重要：
-                    // 识别结果几十行，不滚过去用户根本看不到对应关系）
-                    if chosen && self.scroll_to_selected {
-                        ui.scroll_to_rect(row.rect, Some(egui::Align::Center));
-                        self.scroll_to_selected = false;
-                    }
-                    let row = row.interact(Sense::click());
-                    if row.hovered() {
-                        self.row_hover = Some(index);
-                    }
-                    if copied || row.clicked() {
-                        self.selected = Some(index);
-                        action = Some(OcrAction::CopyBlock(block_copy_text(block)));
+                for index in 0..self.result.blocks.len() {
+                    if let Some(clicked) = self.line_row(ui, index, previous) {
+                        action = Some(clicked);
                     }
                 }
             });
         // 提示写明“按 Ctrl+C 复制选中行”。行列表只读、没有 TextEdit 的原生复制，
         // 所以在这里接上：优先当前悬停/图上命中的块，否则用已选中的行。
-        let ctrl_c =
-            ui.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::C));
-        if action.is_none()
-            && ctrl_c
-            && let Some(index) = self.ctrl_c_block_index()
-            && let Some(block) = self.result.blocks.get(index)
-        {
-            self.selected = Some(index);
-            action = Some(OcrAction::CopyBlock(block_copy_text(block)));
+        if action.is_none() {
+            action = self.ctrl_c_action(ui);
         }
         action
+    }
+
+    /// 列表中的一行：选中/悬停底色、行号徽标、文本、复制按钮与点击命中。
+    fn line_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        previous: Option<usize>,
+    ) -> Option<OcrAction> {
+        let theme = self.theme;
+        let text = {
+            let block = self.result.blocks.get(index)?;
+            block.text.trim().to_owned()
+        };
+        // 图上命中的那一块，它对应的行也跟着亮——联动的另一半方向。
+        let hovered = self.hovered == Some(index) || previous == Some(index);
+        let chosen = self.selected == Some(index);
+        let look = LineRowLook {
+            theme: &theme,
+            chosen,
+            hovered,
+        };
+        let (row, copied) = line_row_frame(ui, look, index, &text);
+        // 选中的那一行滚进视野（从图上点过来时尤其重要：
+        // 识别结果几十行，不滚过去用户根本看不到对应关系）
+        if chosen && self.scroll_to_selected {
+            ui.scroll_to_rect(row.rect, Some(egui::Align::Center));
+            self.scroll_to_selected = false;
+        }
+        let row = row.interact(Sense::click());
+        if row.hovered() {
+            self.row_hover = Some(index);
+        }
+        if copied || row.clicked() {
+            self.selected = Some(index);
+            return Some(OcrAction::CopyBlock(text));
+        }
+        None
+    }
+
+    /// Ctrl+C：优先当前悬停/图上命中的块，否则用已选中的行。
+    fn ctrl_c_action(&mut self, ui: &egui::Ui) -> Option<OcrAction> {
+        let ctrl_c =
+            ui.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::C));
+        if !ctrl_c {
+            return None;
+        }
+        let index = self.ctrl_c_block_index()?;
+        let block = self.result.blocks.get(index)?;
+        let text = block_copy_text(block);
+        self.selected = Some(index);
+        Some(OcrAction::CopyBlock(text))
     }
 
     /// 左侧预览图 + 文本块叠框。返回点击某个块时应当执行的动作。
@@ -472,122 +588,66 @@ impl OcrPanel {
         let view = preview_view_size(width, size);
         let scale = preview_scale(width, size);
         let (rect, response) = ui.allocate_exact_size(view, Sense::click());
+        let geometry = PreviewGeometry { rect, scale };
 
-        let texture = self.texture(ui.ctx());
-        let painter = ui.painter_at(rect);
-        painter.image(
-            texture,
-            rect,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        self.paint_preview_image(ui, geometry);
 
         // 鼠标位置（换算回图片像素），用于命中测试
         let pointer = response.hover_pos();
-        let to_image =
-            |p: egui::Pos2| egui::pos2((p.x - rect.left()) / scale, (p.y - rect.top()) / scale);
-
         // 命中测试交给 `OcrResult::block_at`（纯几何、有单测）：那里在重叠时给最小的块，
         // 用户指着一小段时想要的就是那一小段。悬停行另存 `row_hover`，两边各写各的，
         // 绘制时取并集——这样"指针在列表上"也不会把图上那份命中抹掉（0.1.49 修，
         // 之前共用一个字段，左栏先画、每帧都先把右栏刚设的值覆盖成 None）。
-        self.hovered = pointer.and_then(|p| {
-            let local = to_image(p);
-            self.result.block_at(cuter_core::geom::Point::new(
-                local.x.round().max(0.0) as i32,
-                local.y.round().max(0.0) as i32,
-            ))
-        });
-        for (index, block) in self.result.blocks.iter().enumerate() {
-            let hit = self.hovered == Some(index) || self.row_hover == Some(index);
-            let chosen = self.selected == Some(index);
-            let fill = Color32::from_rgba_unmultiplied(0, 145, 255, if chosen { 85 } else { 60 });
-            let stroke = Stroke::new(if hit || chosen { 2.0 } else { 1.0 }, self.theme.accent);
-
-            // 框按**四边形**画：系统引擎给的是轴对齐矩形（画圆角矩形更好看），在线引擎
-            // 可能给真正的旋转/竖排四边形——那时必须画多边形，否则斜框外面那几个"空白角"
-            // 也会被涂上高亮，看着像框错了字。
-            let to_screen = |p: cuter_core::geom::Point| {
-                egui::pos2(
-                    rect.min.x + p.x as f32 * scale,
-                    rect.min.y + p.y as f32 * scale,
-                )
-            };
-            let badge_anchor = if block.is_axis_aligned() {
-                let box_rect = egui::Rect::from_min_size(
-                    rect.min
-                        + Vec2::new(block.bounds.x as f32 * scale, block.bounds.y as f32 * scale),
-                    Vec2::new(block.bounds.w as f32 * scale, block.bounds.h as f32 * scale),
-                );
-                if hit || chosen {
-                    painter.rect_filled(box_rect, CornerRadius::same(2), fill);
-                }
-                painter.rect_stroke(box_rect, CornerRadius::same(2), stroke, StrokeKind::Outside);
-                box_rect.left_top()
-            } else {
-                let corners: Vec<egui::Pos2> = block.quad.iter().map(|p| to_screen(*p)).collect();
-                if hit || chosen {
-                    painter.add(egui::Shape::convex_polygon(
-                        corners.clone(),
-                        fill,
-                        Stroke::NONE,
-                    ));
-                }
-                painter.add(egui::Shape::closed_line(corners, stroke));
-                to_screen(block.top_left_corner())
-            };
-
-            // 设计稿：每个框左上角带编号，和右侧行号一一对应（斜框挂在最上的那个角）
-            let badge_rect = egui::Rect::from_min_size(
-                egui::pos2(badge_anchor.x, (badge_anchor.y - 14.0).max(rect.top())),
-                Vec2::new(16.0, 14.0),
-            );
-            painter.rect_filled(badge_rect, CornerRadius::same(3), self.theme.accent);
-            painter.text(
-                badge_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                (index + 1).to_string(),
-                egui::FontId::proportional(10.0),
-                Color32::WHITE,
-            );
-        }
+        self.update_hover(geometry, pointer);
+        self.paint_blocks(ui, geometry);
 
         // 悬停时在图上显示该行文本，省得来回看右侧
-        if let (Some(index), Some(p)) = (self.hovered, pointer)
-            && let Some(block) = self.result.blocks.get(index)
-        {
-            let label = egui::RichText::new(&block.text)
-                .color(self.theme.label_fg)
-                .size(12.0);
-            let galley = ui.painter().layout_no_wrap(
-                block.text.clone(),
-                egui::FontId::proportional(12.0),
-                self.theme.label_fg,
-            );
-            let padding = Vec2::new(6.0, 3.0);
-            let chip = egui::Rect::from_min_size(
-                egui::pos2(p.x + 14.0, p.y + 14.0),
-                galley.size() + padding * 2.0,
-            );
-            let chip = chip.intersect(ui.ctx().viewport_rect());
-            ui.painter()
-                .rect_filled(chip, CornerRadius::same(4), self.theme.label_bg);
-            ui.painter()
-                .galley(chip.min + padding, galley, self.theme.label_fg);
-            let _ = label;
+        self.paint_hover_tooltip(ui, pointer);
+
+        if let Some(action) = self.preview_click(&response) {
+            return Some(action);
         }
 
-        if response.clicked()
-            && let Some(index) = self.hovered
-        {
-            // 选中并让右侧列表滚到这一行（双向联动的那一半：图 → 文）
-            self.selected = Some(index);
-            self.scroll_to_selected = true;
-            if let Some(block) = self.result.blocks.get(index) {
-                return Some(OcrAction::CopyBlock(block_copy_text(block)));
-            }
-        }
+        self.preview_hint(ui);
+        None
+    }
 
+    /// 把当前帧（按需上传纹理后）贴到预览框里。
+    fn paint_preview_image(&mut self, ui: &egui::Ui, geometry: PreviewGeometry) {
+        let texture = self.texture(ui.ctx());
+        ui.painter_at(geometry.rect).image(
+            texture,
+            geometry.rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    /// 给每个文本块叠上高亮框与编号。
+    fn paint_blocks(&self, ui: &egui::Ui, geometry: PreviewGeometry) {
+        let painter = ui.painter_at(geometry.rect);
+        let overlay = BlockOverlay {
+            painter: &painter,
+            theme: &self.theme,
+        };
+        for (index, block) in self.result.blocks.iter().enumerate() {
+            let visual = BlockVisual {
+                hit: self.hovered == Some(index) || self.row_hover == Some(index),
+                chosen: self.selected == Some(index),
+            };
+            overlay.paint(
+                BlockTarget {
+                    block,
+                    index,
+                    visual,
+                },
+                geometry,
+            );
+        }
+    }
+
+    /// 预览图下方的操作提示。
+    fn preview_hint(&self, ui: &mut egui::Ui) {
         ui.label(
             egui::RichText::new(tr!(
                 "单击图中的框可复制该行文字；切到「逐行对照」可以直接看哪行对哪块"
@@ -595,7 +655,241 @@ impl OcrPanel {
             .color(self.theme.on_surface_dim)
             .size(11.0),
         );
-        None
+    }
+
+    /// 点击图上命中的块：选中并让右侧列表滚到这一行（双向联动的那一半：图 → 文）。
+    fn preview_click(&mut self, response: &egui::Response) -> Option<OcrAction> {
+        if !response.clicked() {
+            return None;
+        }
+        let index = self.hovered?;
+        self.selected = Some(index);
+        self.scroll_to_selected = true;
+        let block = self.result.blocks.get(index)?;
+        Some(OcrAction::CopyBlock(block_copy_text(block)))
+    }
+
+    /// 把屏幕指针换算成图片像素坐标并更新图上命中的文本块。
+    fn update_hover(&mut self, geometry: PreviewGeometry, pointer: Option<egui::Pos2>) {
+        self.hovered = pointer.and_then(|p| {
+            let local = to_image(p, geometry);
+            self.result.block_at(cuter_core::geom::Point::new(
+                local.x.round().max(0.0) as i32,
+                local.y.round().max(0.0) as i32,
+            ))
+        });
+    }
+
+    /// 悬停时在图上显示该行文本，省得来回看右侧。
+    fn paint_hover_tooltip(&self, ui: &mut egui::Ui, pointer: Option<egui::Pos2>) {
+        let (Some(index), Some(p)) = (self.hovered, pointer) else {
+            return;
+        };
+        let Some(block) = self.result.blocks.get(index) else {
+            return;
+        };
+        let galley = ui.painter().layout_no_wrap(
+            block.text.clone(),
+            egui::FontId::proportional(TOOLTIP_FONT_SIZE),
+            self.theme.label_fg,
+        );
+        let padding = Vec2::new(TOOLTIP_PAD_X, TOOLTIP_PAD_Y);
+        let chip = egui::Rect::from_min_size(
+            egui::pos2(p.x + TOOLTIP_OFFSET, p.y + TOOLTIP_OFFSET),
+            galley.size() + padding * 2.0,
+        );
+        let chip = chip.intersect(ui.ctx().viewport_rect());
+        ui.painter().rect_filled(
+            chip,
+            CornerRadius::same(TOOLTIP_RADIUS),
+            self.theme.label_bg,
+        );
+        ui.painter()
+            .galley(chip.min + padding, galley, self.theme.label_fg);
+    }
+}
+
+/// 一行列表的视觉输入：主题、是否选中、是否被悬停/图上命中。
+#[derive(Clone, Copy)]
+struct LineRowLook<'a> {
+    theme: &'a Theme,
+    chosen: bool,
+    hovered: bool,
+}
+
+/// 构建一行列表的卡片（底色/描边/徽标/文本/复制按钮），返回响应与复制按钮是否被点。
+fn line_row_frame(
+    ui: &mut egui::Ui,
+    look: LineRowLook<'_>,
+    index: usize,
+    text: &str,
+) -> (egui::Response, bool) {
+    let theme = look.theme;
+    let fill = if look.chosen {
+        theme.accent_subtle
+    } else if look.hovered {
+        theme.surface_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if look.chosen {
+        Stroke::new(1.0, theme.accent)
+    } else {
+        Stroke::NONE
+    };
+    let mut copied = false;
+    let response = egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                badge(ui, theme, index + 1);
+                ui.label(egui::RichText::new(text).size(12.0).color(theme.on_surface));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(tr!("复制")).clicked() {
+                        copied = true;
+                    }
+                });
+            });
+        })
+        .response;
+    (response, copied)
+}
+
+/// 屏幕坐标 → 图片像素坐标。
+fn to_image(p: egui::Pos2, geometry: PreviewGeometry) -> egui::Pos2 {
+    egui::pos2(
+        (p.x - geometry.rect.left()) / geometry.scale,
+        (p.y - geometry.rect.top()) / geometry.scale,
+    )
+}
+
+/// 一个待绘制文本块：几何、序号与视觉状态。
+#[derive(Clone, Copy)]
+struct BlockTarget<'a> {
+    block: &'a TextBlock,
+    index: usize,
+    visual: BlockVisual,
+}
+
+/// 预览图上文本块的叠框与编号绘制。
+struct BlockOverlay<'a> {
+    painter: &'a egui::Painter,
+    theme: &'a Theme,
+}
+
+impl BlockOverlay<'_> {
+    /// 文本块高亮底色：选中时更深一点。
+    fn fill(&self, visual: BlockVisual) -> Color32 {
+        Color32::from_rgba_unmultiplied(
+            BLOCK_TINT_RED,
+            BLOCK_TINT_GREEN,
+            BLOCK_TINT_BLUE,
+            if visual.chosen {
+                BLOCK_FILL_ALPHA_SELECTED
+            } else {
+                BLOCK_FILL_ALPHA
+            },
+        )
+    }
+
+    /// 文本块描边：被指向或选中时加粗。
+    fn stroke(&self, visual: BlockVisual) -> Stroke {
+        Stroke::new(
+            if visual.emphasized() {
+                BLOCK_STROKE_WIDTH_ACTIVE
+            } else {
+                BLOCK_STROKE_WIDTH
+            },
+            self.theme.accent,
+        )
+    }
+
+    /// 画一个文本块：按几何选轴对齐矩形或旋转四边形路径，再挂编号。
+    fn paint(&self, target: BlockTarget<'_>, geometry: PreviewGeometry) {
+        let anchor = if target.block.is_axis_aligned() {
+            self.paint_axis_aligned(target.block, target.visual, geometry)
+        } else {
+            self.paint_quad(target.block, target.visual, geometry)
+        };
+        // 设计稿：每个框左上角带编号，和右侧行号一一对应（斜框挂在最上的那个角）
+        self.paint_badge(anchor, target.index, geometry.rect);
+    }
+
+    /// 轴对齐文本块：圆角矩形填充（高亮时）+ 外侧描边，返回左上角编号锚点。
+    fn paint_axis_aligned(
+        &self,
+        block: &TextBlock,
+        visual: BlockVisual,
+        geometry: PreviewGeometry,
+    ) -> egui::Pos2 {
+        // 框按**四边形**画：系统引擎给的是轴对齐矩形（画圆角矩形更好看），在线引擎
+        // 可能给真正的旋转/竖排四边形——那时必须画多边形，否则斜框外面那几个"空白角"
+        // 也会被涂上高亮，看着像框错了字。
+        let box_rect = egui::Rect::from_min_size(
+            geometry.rect.min
+                + Vec2::new(
+                    block.bounds.x as f32 * geometry.scale,
+                    block.bounds.y as f32 * geometry.scale,
+                ),
+            Vec2::new(
+                block.bounds.w as f32 * geometry.scale,
+                block.bounds.h as f32 * geometry.scale,
+            ),
+        );
+        if visual.emphasized() {
+            self.painter
+                .rect_filled(box_rect, CornerRadius::same(2), self.fill(visual));
+        }
+        self.painter.rect_stroke(
+            box_rect,
+            CornerRadius::same(2),
+            self.stroke(visual),
+            StrokeKind::Outside,
+        );
+        box_rect.left_top()
+    }
+
+    /// 旋转/竖排文本块：四边形填充（高亮时）+ 轮廓线，返回左上角编号锚点。
+    fn paint_quad(
+        &self,
+        block: &TextBlock,
+        visual: BlockVisual,
+        geometry: PreviewGeometry,
+    ) -> egui::Pos2 {
+        let corners: Vec<egui::Pos2> = block.quad.iter().map(|p| geometry.to_screen(*p)).collect();
+        if visual.emphasized() {
+            self.painter.add(egui::Shape::convex_polygon(
+                corners.clone(),
+                self.fill(visual),
+                Stroke::NONE,
+            ));
+        }
+        self.painter
+            .add(egui::Shape::closed_line(corners, self.stroke(visual)));
+        geometry.to_screen(block.top_left_corner())
+    }
+
+    /// 文本块左上角的编号徽标。
+    fn paint_badge(&self, anchor: egui::Pos2, index: usize, clip: egui::Rect) {
+        let badge_rect = egui::Rect::from_min_size(
+            egui::pos2(anchor.x, (anchor.y - BADGE_ABOVE_ANCHOR).max(clip.top())),
+            Vec2::new(BADGE_WIDTH, BADGE_HEIGHT),
+        );
+        self.painter.rect_filled(
+            badge_rect,
+            CornerRadius::same(BADGE_RADIUS),
+            self.theme.accent,
+        );
+        self.painter.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            (index + 1).to_string(),
+            egui::FontId::proportional(BADGE_FONT_SIZE),
+            Color32::WHITE,
+        );
     }
 }
 
@@ -614,8 +908,13 @@ fn chip_label(ui: &mut egui::Ui, theme: &Theme, text: &str) {
 }
 
 /// 视图切换按钮：选中的那个用 accent 底 + accent 文字（设计稿的「编辑全文 / 逐行对照」）。
-fn mode_button(ui: &mut egui::Ui, theme: &Theme, text: &str, active: bool) -> egui::Response {
-    let (fill, color) = if active {
+fn mode_button(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    text: &str,
+    state: ModeButtonState,
+) -> egui::Response {
+    let (fill, color) = if state == ModeButtonState::Active {
         (theme.accent_subtle, theme.accent)
     } else {
         (Color32::TRANSPARENT, theme.on_surface_dim)
@@ -651,13 +950,17 @@ fn badge(ui: &mut egui::Ui, theme: &Theme, number: usize) {
 }
 
 /// 底栏：左边行数与耗时，右边「重新识别 / 复制全部」。
-fn footer(ui: &mut egui::Ui, theme: &Theme, lines: usize, ms: u64, action: &mut Option<OcrAction>) {
+fn footer(ui: &mut egui::Ui, theme: &Theme, summary: OcrSummary, action: &mut Option<OcrAction>) {
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new(fill!(tr!("识别 {} 行，用时 {} ms"), lines, ms))
-                .size(12.0)
-                .color(theme.on_surface_dim),
+            egui::RichText::new(fill!(
+                tr!("识别 {} 行，用时 {} ms"),
+                summary.lines,
+                summary.elapsed_ms
+            ))
+            .size(12.0)
+            .color(theme.on_surface_dim),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if primary_button(ui, theme, tr!("复制全部")).clicked() {
@@ -703,17 +1006,28 @@ mod tests {
 
     #[test]
     fn l_shortcut_does_not_steal_typing_or_modified_keys() {
-        assert!(!l_toggles_view(true, egui::Modifiers::NONE, true));
-        assert!(!l_toggles_view(false, egui::Modifiers::CTRL, true));
-        assert!(!l_toggles_view(false, egui::Modifiers::ALT, true));
-        assert!(!l_toggles_view(false, egui::Modifiers::NONE, false));
-        assert!(l_toggles_view(false, egui::Modifiers::NONE, true));
+        let press = |wants_keyboard_input, modifiers, pressed| LKeyInput {
+            wants_keyboard_input,
+            modifiers,
+            pressed,
+        };
+        assert!(!l_toggles_view(press(true, egui::Modifiers::NONE, true)));
+        assert!(!l_toggles_view(press(false, egui::Modifiers::CTRL, true)));
+        assert!(!l_toggles_view(press(false, egui::Modifiers::ALT, true)));
+        assert!(!l_toggles_view(press(false, egui::Modifiers::NONE, false)));
+        assert!(l_toggles_view(press(false, egui::Modifiers::NONE, true)));
     }
 
     #[test]
     fn copy_all_sets_in_panel_feedback_only_for_copy() {
         let frame = Frame::filled(Size::new(8, 8), [0, 0, 0, 255]);
-        let mut panel = OcrPanel::new(frame, OcrResult::default(), "en", true, Theme::dark());
+        let mut panel = OcrPanel::new(
+            frame,
+            OcrResult::default(),
+            "en",
+            PlainTextMode::Paragraph,
+            Theme::dark(),
+        );
 
         panel.set_copy_feedback(&Some(OcrAction::Close));
         assert!(panel.status.is_none());
@@ -742,7 +1056,7 @@ mod tests {
                 elapsed_ms: 12,
             },
             "en",
-            true,
+            PlainTextMode::Paragraph,
             Theme::dark(),
         )
     }

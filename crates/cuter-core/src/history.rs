@@ -40,6 +40,21 @@ pub const IMAGES_DIR: &str = "images";
 /// 缩略图目录。
 pub const THUMBS_DIR: &str = "thumbs";
 
+/// 原子 rename 遇到瞬时冲突时的最大尝试次数。
+const RENAME_MAX_ATTEMPTS: u32 = 80;
+/// 前多少次尝试立即重试、不等待（之后每次多等 1 ms）。
+const RENAME_BACKOFF_GRACE_ATTEMPTS: u32 = 7;
+/// 单次重试等待的上限（毫秒）。
+const RENAME_BACKOFF_MAX_MS: u32 = 8;
+/// Win32 `ERROR_ACCESS_DENIED`。
+const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
+/// Win32 `ERROR_SHARING_VIOLATION`。
+const WIN32_ERROR_SHARING_VIOLATION: i32 = 32;
+/// Win32 `ERROR_LOCK_VIOLATION`。
+const WIN32_ERROR_LOCK_VIOLATION: i32 = 33;
+/// 生成唯一临时/备份文件名时的最大尝试次数。
+const MAX_UNIQUE_NAME_ATTEMPTS: u32 = 1_000;
+
 /// 一条历史记录。**只存元数据**：图在磁盘上，按 id 找。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -119,6 +134,115 @@ struct Index {
 /// 当前清单版本。将来改格式时用它做迁移，而不是"读不动就当空的"。
 const INDEX_VERSION: u32 = 1;
 
+/// [`HistoryStore::add`] 的入参：要保存的帧、保留上限与时间元数据。
+#[derive(Debug, Clone)]
+pub struct HistoryInsert<'a> {
+    /// 要记录的原图。
+    pub frame: &'a Frame,
+    /// 最多保留多少条；`0` 表示历史关闭，直接拒绝写入。
+    pub limit: usize,
+    /// 缩略图最大宽度（像素）。
+    pub thumb_width: u32,
+    /// 记录时间（Unix 秒）。
+    pub created: u64,
+    /// 本地时间的显示文本（`YYYY-MM-DD HH:MM:SS`）。
+    pub created_text: String,
+}
+
+/// 清单字节的解析结果。
+enum ParsedIndex {
+    /// 当前格式的条目。
+    Entries(Vec<HistoryEntry>),
+    /// 版本比本程序新：保留已知条目只读展示。
+    FutureVersion {
+        version: i64,
+        entries: Vec<HistoryEntry>,
+    },
+    /// 清单损坏及原因。
+    Corrupt(String),
+}
+
+/// 已分配 id 的一次新增写入。
+struct PendingEntry<'a> {
+    frame: &'a Frame,
+    entry: HistoryEntry,
+    limit: usize,
+    thumb_width: u32,
+}
+
+/// 解析清单字节：先探查 version，再按当前格式反序列化 entries。
+fn parse_index(bytes: &[u8]) -> ParsedIndex {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => return ParsedIndex::Corrupt(format!("清单不是合法 UTF-8：{err}")),
+    };
+    let value: toml::Value = match toml::from_str(text) {
+        Ok(value) => value,
+        Err(err) => return ParsedIndex::Corrupt(format!("清单不是合法 TOML：{err}")),
+    };
+    // 先只探查 version，再按当前格式反序列化 entries：
+    // 这样即使未来版本改了条目结构也能识别为只读，不会被当成“坏文件”迁移。
+    if let Some(version) = value.get("version").and_then(toml::Value::as_integer)
+        && version > i64::from(INDEX_VERSION)
+    {
+        let entries = toml::from_str::<Index>(text)
+            .map(|index| index.entries)
+            .unwrap_or_default();
+        return ParsedIndex::FutureVersion { version, entries };
+    }
+    match toml::from_str::<Index>(text) {
+        Ok(index) => ParsedIndex::Entries(index.entries),
+        Err(err) => ParsedIndex::Corrupt(format!("清单结构不兼容：{err}")),
+    }
+}
+
+/// 读取清单并处理损坏/未来版本；返回条目与只读原因。
+fn load_index(root: &Path, index_path: &Path) -> (Vec<HistoryEntry>, Option<String>) {
+    let bytes = match std::fs::read(index_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), None),
+        Err(err) => {
+            let reason = format!("读取历史清单 {} 失败：{err}", index_path.display());
+            log::warn!("{reason}；本次按只读空历史打开，避免覆盖原清单");
+            return (Vec::new(), Some(reason));
+        }
+        Ok(bytes) => bytes,
+    };
+    match parse_index(&bytes) {
+        ParsedIndex::Entries(entries) => (entries, None),
+        ParsedIndex::FutureVersion { version, entries } => {
+            let reason = format!("历史清单版本 {version} 比本程序支持的 {INDEX_VERSION} 新");
+            log::warn!("{reason}；保留原清单并只读打开");
+            (entries, Some(reason))
+        }
+        ParsedIndex::Corrupt(reason) => handle_corrupt_index(root, &bytes, &reason),
+    }
+}
+
+/// 损坏清单的备用处理：能备份就备份后从空历史继续，否则只读打开。
+fn handle_corrupt_index(
+    root: &Path,
+    bytes: &[u8],
+    reason: &str,
+) -> (Vec<HistoryEntry>, Option<String>) {
+    match quarantine_corrupt_index(root, bytes) {
+        Ok(backup) => {
+            log::warn!(
+                "读取历史清单失败（{reason}），原清单已备份到 {}，本次从空历史继续",
+                backup.display()
+            );
+            (Vec::new(), None)
+        }
+        Err(backup_err) => {
+            let reason = format!(
+                "历史清单不可用（{reason}），且备份到 {} 失败：{backup_err}",
+                root.join(INDEX_FILE).display()
+            );
+            log::warn!("{reason}；本次只读打开，不覆盖原清单");
+            (Vec::new(), Some(reason))
+        }
+    }
+}
+
 impl HistoryStore {
     /// 打开（必要时创建）历史目录并读回清单。
     ///
@@ -134,67 +258,7 @@ impl HistoryStore {
     pub fn open(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let index_path = root.join(INDEX_FILE);
-        let mut read_only_reason = None;
-        let mut entries = match std::fs::read(&index_path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(err) => {
-                let reason = format!("读取历史清单 {} 失败：{err}", index_path.display());
-                log::warn!("{reason}；本次按只读空历史打开，避免覆盖原清单");
-                read_only_reason = Some(reason);
-                Vec::new()
-            }
-            Ok(bytes) => {
-                let parsed = std::str::from_utf8(&bytes)
-                    .map_err(|err| format!("清单不是合法 UTF-8：{err}"))
-                    .and_then(|text| {
-                        let value: toml::Value = toml::from_str(text)
-                            .map_err(|err| format!("清单不是合法 TOML：{err}"))?;
-                        // 先只探查 version，再按当前格式反序列化 entries：
-                        // 这样即使未来版本改了条目结构也能识别为只读，不会被当成“坏文件”迁移。
-                        if let Some(version) =
-                            value.get("version").and_then(toml::Value::as_integer)
-                            && version > i64::from(INDEX_VERSION)
-                        {
-                            return Ok(Err(version.to_string()));
-                        }
-                        match toml::from_str::<Index>(text) {
-                            Ok(index) => Ok(Ok(index.entries)),
-                            Err(err) => Err(format!("清单结构不兼容：{err}")),
-                        }
-                    });
-                match parsed {
-                    Ok(Ok(entries)) => entries,
-                    Ok(Err(version)) => {
-                        let reason =
-                            format!("历史清单版本 {version} 比本程序支持的 {INDEX_VERSION} 新");
-                        log::warn!("{reason}；保留原清单并只读打开");
-                        read_only_reason = Some(reason);
-                        // 若未来版本仍兼容当前条目形状，就只读展示已知条目；否则留空，仍不改磁盘。
-                        toml::from_str::<Index>(std::str::from_utf8(&bytes).unwrap_or_default())
-                            .map(|index| index.entries)
-                            .unwrap_or_default()
-                    }
-                    Err(reason) => match quarantine_corrupt_index(&root, &bytes) {
-                        Ok(backup) => {
-                            log::warn!(
-                                "读取历史清单失败（{reason}），原清单已备份到 {}，本次从空历史继续",
-                                backup.display()
-                            );
-                            Vec::new()
-                        }
-                        Err(backup_err) => {
-                            let reason = format!(
-                                "历史清单不可用（{reason}），且备份到 {} 失败：{backup_err}",
-                                root.join(INDEX_FILE).display()
-                            );
-                            log::warn!("{reason}；本次只读打开，不覆盖原清单");
-                            read_only_reason = Some(reason);
-                            Vec::new()
-                        }
-                    },
-                }
-            }
-        };
+        let (mut entries, read_only_reason) = load_index(&root, &index_path);
         // 以文件为准：清单里指向的文件没了就把这条丢掉。
         let before = entries.len();
         entries.retain(|entry| entry.image_path(&root).is_file());
@@ -296,22 +360,19 @@ impl HistoryStore {
     ///
     /// 提交顺序是“写新文件 → 原子持久化新清单 → 提交内存并删除被淘汰文件”。
     /// 清单写入失败时，新文件会被清理，内存条目与旧文件保持原样。
-    pub fn add(
-        &mut self,
-        frame: &Frame,
-        limit: usize,
-        thumb_width: u32,
-        created: u64,
-        created_text: String,
-    ) -> Result<HistoryEntry> {
+    pub fn add(&mut self, insert: HistoryInsert<'_>) -> Result<HistoryEntry> {
+        let HistoryInsert {
+            frame,
+            limit,
+            thumb_width,
+            created,
+            created_text,
+        } = insert;
         if limit == 0 || frame.is_empty() {
             return Err(Error::Invalid("历史已关闭或图片为空".to_owned()));
         }
         self.ensure_writable()?;
-        std::fs::create_dir_all(self.root.join(IMAGES_DIR))
-            .map_err(|e| Error::io(&self.root, e))?;
-        std::fs::create_dir_all(self.root.join(THUMBS_DIR))
-            .map_err(|e| Error::io(&self.root, e))?;
+        self.ensure_dirs()?;
 
         let id = self.next_id()?;
         let entry_template = HistoryEntry {
@@ -325,36 +386,12 @@ impl HistoryStore {
 
         let image_path = entry_template.image_path(&self.root);
         let thumb_path = entry_template.thumb_path(&self.root);
-        let result: Result<(HistoryEntry, Vec<HistoryEntry>, Vec<HistoryEntry>)> = (|| {
-            frame.save_as(&image_path, ImageFormat::Png)?;
-            let bytes = std::fs::metadata(&image_path).map(|m| m.len()).unwrap_or(0);
-            let entry = HistoryEntry {
-                bytes,
-                ..entry_template
-            };
-
-            // 缩略图失败不该让整条记录失败：面板大不了显示占位符，
-            // 但"再复制一次"用的是原图，功能不受影响。
-            let thumb = frame.resized(
-                thumb_size(frame.size(), thumb_width),
-                image::imageops::FilterType::Triangle,
-            );
-            if let Err(err) = thumb.save_as(&thumb_path, ImageFormat::Png) {
-                log::warn!("写历史缩略图失败（面板会退回占位符）：{err}");
-                let _ = std::fs::remove_file(&thumb_path);
-            }
-
-            let mut next_entries = self.entries.clone();
-            next_entries.insert(0, entry.clone());
-            let evicted = if next_entries.len() > limit {
-                next_entries.split_off(limit)
-            } else {
-                Vec::new()
-            };
-            // 新清单先落盘成功，再允许删除任何旧文件。失败时由外层清理新文件。
-            Self::save_index_entries(&self.root, &next_entries)?;
-            Ok((entry, next_entries, evicted))
-        })();
+        let result = self.commit_entry(PendingEntry {
+            frame,
+            entry: entry_template,
+            limit,
+            thumb_width,
+        });
 
         match result {
             Ok((entry, next_entries, evicted)) => {
@@ -369,6 +406,58 @@ impl HistoryStore {
                 Err(err)
             }
         }
+    }
+
+    /// 确保原图目录与缩略图目录存在。
+    fn ensure_dirs(&self) -> Result<()> {
+        std::fs::create_dir_all(self.root.join(IMAGES_DIR))
+            .map_err(|e| Error::io(&self.root, e))?;
+        std::fs::create_dir_all(self.root.join(THUMBS_DIR))
+            .map_err(|e| Error::io(&self.root, e))?;
+        Ok(())
+    }
+
+    /// 写入原图与缩略图并原子提交新清单；成功后才允许外层删除被淘汰的文件。
+    fn commit_entry(
+        &self,
+        pending: PendingEntry<'_>,
+    ) -> Result<(HistoryEntry, Vec<HistoryEntry>, Vec<HistoryEntry>)> {
+        let PendingEntry {
+            frame,
+            entry: entry_template,
+            limit,
+            thumb_width,
+        } = pending;
+        let image_path = entry_template.image_path(&self.root);
+        let thumb_path = entry_template.thumb_path(&self.root);
+        frame.save_as(&image_path, ImageFormat::Png)?;
+        let bytes = std::fs::metadata(&image_path).map(|m| m.len()).unwrap_or(0);
+        let entry = HistoryEntry {
+            bytes,
+            ..entry_template
+        };
+
+        // 缩略图失败不该让整条记录失败：面板大不了显示占位符，
+        // 但"再复制一次"用的是原图，功能不受影响。
+        let thumb = frame.resized(
+            thumb_size(frame.size(), thumb_width),
+            image::imageops::FilterType::Triangle,
+        );
+        if let Err(err) = thumb.save_as(&thumb_path, ImageFormat::Png) {
+            log::warn!("写历史缩略图失败（面板会退回占位符）：{err}");
+            remove_file(&thumb_path);
+        }
+
+        let mut next_entries = self.entries.clone();
+        next_entries.insert(0, entry.clone());
+        let evicted = if next_entries.len() > limit {
+            next_entries.split_off(limit)
+        } else {
+            Vec::new()
+        };
+        // 新清单先落盘成功，再允许删除任何旧文件。失败时由外层清理新文件。
+        Self::save_index_entries(&self.root, &next_entries)?;
+        Ok((entry, next_entries, evicted))
     }
 
     /// 删除一条：先持久化不含它的新清单，成功后再删除磁盘上的两个文件。
@@ -473,7 +562,7 @@ fn quarantine_corrupt_index(root: &Path, bytes: &[u8]) -> std::io::Result<PathBu
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    for attempt in 0..1_000_u32 {
+    for attempt in 0..MAX_UNIQUE_NAME_ATTEMPTS {
         let suffix = if attempt == 0 {
             format!("{stamp}-{pid}")
         } else {
@@ -493,11 +582,11 @@ fn quarantine_corrupt_index(root: &Path, bytes: &[u8]) -> std::io::Result<PathBu
         })();
         drop(file);
         if let Err(err) = written {
-            let _ = std::fs::remove_file(&backup);
+            remove_file(&backup);
             return Err(err);
         }
         if let Err(err) = std::fs::remove_file(&source) {
-            let _ = std::fs::remove_file(&backup);
+            remove_file(&backup);
             return Err(err);
         }
         return Ok(backup);
@@ -544,19 +633,20 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         rename_replacing(&tmp, path)
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        remove_file(&tmp);
     }
     result
 }
 
 /// 只在 Windows 的瞬时共享冲突上重试 `rename`；每次重试都复用并保留同一个已落盘的临时文件。
 fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
-    const MAX_ATTEMPTS: u32 = 80;
-    for attempt in 0..MAX_ATTEMPTS {
+    for attempt in 0..RENAME_MAX_ATTEMPTS {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(err) if attempt + 1 < MAX_ATTEMPTS && is_transient_rename_conflict(&err) => {
-                let backoff_ms = attempt.saturating_sub(7).min(8);
+            Err(err) if attempt + 1 < RENAME_MAX_ATTEMPTS && is_transient_rename_conflict(&err) => {
+                let backoff_ms = attempt
+                    .saturating_sub(RENAME_BACKOFF_GRACE_ATTEMPTS)
+                    .min(RENAME_BACKOFF_MAX_MS);
                 if backoff_ms == 0 {
                     std::thread::yield_now();
                 } else {
@@ -580,7 +670,14 @@ fn is_transient_rename_conflict(err: &std::io::Error) -> bool {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
             return true;
         }
-        matches!(err.raw_os_error(), Some(5 | 32 | 33))
+        matches!(
+            err.raw_os_error(),
+            Some(
+                WIN32_ERROR_ACCESS_DENIED
+                    | WIN32_ERROR_SHARING_VIOLATION
+                    | WIN32_ERROR_LOCK_VIOLATION
+            )
+        )
     }
     #[cfg(not(windows))]
     {
@@ -605,7 +702,7 @@ fn create_unique_temp_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::Fi
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    for _ in 0..1_000 {
+    for _ in 0..MAX_UNIQUE_NAME_ATTEMPTS {
         let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let mut temp_name = file_name.to_os_string();
         temp_name.push(format!(".{pid}.{sequence}.{stamp}.tmp"));
@@ -647,15 +744,31 @@ mod tests {
         Frame::filled(Size::new(w, h), [shade, shade, shade, 255])
     }
 
+    fn insert<'a>(
+        frame: &'a Frame,
+        limit: usize,
+        thumb_width: u32,
+        created: u64,
+        created_text: &str,
+    ) -> HistoryInsert<'a> {
+        HistoryInsert {
+            frame,
+            limit,
+            thumb_width,
+            created,
+            created_text: created_text.to_owned(),
+        }
+    }
+
     fn add(store: &mut HistoryStore, w: u32, h: u32, shade: u8, limit: usize) {
         store
-            .add(
+            .add(insert(
                 &frame(w, h, shade),
                 limit,
                 240,
                 1_700_000_000,
-                "2026-09-29 20:00:00".to_owned(),
-            )
+                "2026-09-29 20:00:00",
+            ))
             .expect("写入历史");
     }
 
@@ -673,13 +786,13 @@ mod tests {
         let root = temp_root("add");
         let mut store = HistoryStore::open(&root);
         let entry = store
-            .add(
+            .add(insert(
                 &frame(800, 600, 10),
                 5,
                 240,
                 1_700_000_000,
-                "2026-09-29 20:00:00".to_owned(),
-            )
+                "2026-09-29 20:00:00",
+            ))
             .unwrap();
 
         assert!(entry.image_path(&root).is_file(), "原图必须落盘");
@@ -717,11 +830,7 @@ mod tests {
     fn zero_limit_writes_nothing() {
         let root = temp_root("zero");
         let mut store = HistoryStore::open(&root);
-        assert!(
-            store
-                .add(&frame(10, 10, 1), 0, 240, 0, String::new())
-                .is_err()
-        );
+        assert!(store.add(insert(&frame(10, 10, 1), 0, 240, 0, "")).is_err());
         assert!(store.is_empty());
         assert!(!root.exists(), "关闭历史时不该建目录");
         let _ = std::fs::remove_dir_all(&root);
@@ -766,7 +875,7 @@ mod tests {
         let root = temp_root("roundtrip");
         let mut store = HistoryStore::open(&root);
         let original = frame(64, 32, 77);
-        store.add(&original, 3, 240, 0, String::new()).unwrap();
+        store.add(insert(&original, 3, 240, 0, "")).unwrap();
         let back = store.load_image(1).unwrap();
         assert_eq!(back.size(), original.size());
         assert_eq!(
@@ -790,7 +899,7 @@ mod tests {
         let root = temp_root("thumb");
         let mut store = HistoryStore::open(&root);
         let entry = store
-            .add(&frame(1200, 800, 33), 5, 240, 0, String::new())
+            .add(insert(&frame(1200, 800, 33), 5, 240, 0, ""))
             .unwrap();
         let (w, h, rgba) = store.load_thumb_rgba(entry.id).expect("缩略图能读回");
         assert_eq!((w, h), (240, 160));
@@ -853,13 +962,13 @@ mod tests {
         );
 
         let entry = store
-            .add(
+            .add(insert(
                 &frame(40, 30, 99),
                 5,
                 240,
                 1_700_000_001,
-                "2026-09-29 20:00:01".to_owned(),
-            )
+                "2026-09-29 20:00:01",
+            ))
             .unwrap();
         assert_eq!(entry.id, 2, "磁盘已有 images/1.png，新 id 必须跳过 1");
         assert_eq!(
@@ -896,7 +1005,7 @@ mod tests {
         assert!(store.entries().is_empty());
 
         let err = store
-            .add(&frame(16, 16, 1), 5, 240, 0, String::new())
+            .add(insert(&frame(16, 16, 1), 5, 240, 0, ""))
             .unwrap_err();
         assert!(
             err.to_string().contains("只读"),
@@ -937,13 +1046,13 @@ mod tests {
         std::fs::rename(root.join(INDEX_FILE), &parked_index).unwrap();
         std::fs::create_dir(root.join(INDEX_FILE)).unwrap();
         let err = store
-            .add(
+            .add(insert(
                 &frame(72, 56, 200),
                 2,
                 240,
                 1_700_000_002,
-                "2026-09-29 20:00:02".to_owned(),
-            )
+                "2026-09-29 20:00:02",
+            ))
             .unwrap_err();
         assert!(!err.to_string().is_empty());
 
@@ -977,13 +1086,13 @@ mod tests {
         std::fs::remove_dir(root.join(INDEX_FILE)).unwrap();
         std::fs::rename(&parked_index, root.join(INDEX_FILE)).unwrap();
         let entry = store
-            .add(
+            .add(insert(
                 &frame(72, 56, 200),
                 2,
                 240,
                 1_700_000_002,
-                "2026-09-29 20:00:02".to_owned(),
-            )
+                "2026-09-29 20:00:02",
+            ))
             .unwrap();
         assert_eq!(entry.id, 4, "失败的那次不得耗尽/污染 id");
         let ids: Vec<u64> = store.entries().iter().map(|item| item.id).collect();

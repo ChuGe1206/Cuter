@@ -306,29 +306,14 @@ fn capture_rect_impl(region: Rect) -> Result<Frame> {
         previous,
     };
 
-    // CAPTUREBLT 是必需的：没有它捕获不到分层窗口（某些工具提示、半透明 UI、
-    // 屏幕键盘），截图里会出现「空洞」。ROP_CODE 是 newtype，只能按值位或回来。
-    let rop = ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
-    // SAFETY: memory_dc 已选入尺寸为 region 的 DIB；screen_dc 是覆盖整个虚拟桌面的
-    // 屏幕 DC，region 的负坐标（多屏布局）对它是合法的源坐标。
-    unsafe {
-        BitBlt(
-            memory_dc.0,
-            0,
-            0,
-            region.w as i32,
-            region.h as i32,
-            Some(screen_dc.0),
-            region.x,
-            region.y,
-            rop,
-        )
-    }
-    .map_err(|err| win32_error("BitBlt", &err))?;
+    blit_region(memory_dc.0, screen_dc.0, region)?;
 
     // SAFETY: GdiFlush 无参数、无副作用，只是把 GDI 的批处理队列刷完，
     // 保证 bits 指向的像素已经写完（BitBlt 之后读像素前必须调用）。
-    let _ = unsafe { GdiFlush() };
+    // 有意忽略返回值：失败没有可恢复动作，保持既有像素读取路径。
+    if !unsafe { GdiFlush() }.as_bool() {
+        log::debug!("GdiFlush 失败（忽略），继续读取像素");
+    }
 
     let len = region.size().rgba_len();
     // SAFETY: bits 由 CreateDIBSection 映射、长度恰为 w*h*4（32bpp、顶向下、紧密排列，
@@ -341,6 +326,30 @@ fn capture_rect_impl(region: Rect) -> Result<Frame> {
 
     // from_bgrx 负责 BGRA→RGBA 与 alpha=255。
     Frame::from_bgrx(region.size(), data)
+}
+
+/// 把屏幕 DC 上 `region` 的像素拷进已选入目标 DIB 的内存 DC。
+///
+/// `CAPTUREBLT` 是必需的：没有它捕获不到分层窗口（某些工具提示、半透明 UI、
+/// 屏幕键盘），截图里会出现「空洞」。`ROP_CODE` 是 newtype，只能按值位或回来。
+fn blit_region(memory: HDC, screen: HDC, region: Rect) -> Result<()> {
+    let rop = ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
+    // SAFETY: memory 已选入尺寸为 region 的 DIB；screen 是覆盖整个虚拟桌面的
+    // 屏幕 DC，region 的负坐标（多屏布局）对它是合法的源坐标。
+    unsafe {
+        BitBlt(
+            memory,
+            0,
+            0,
+            region.w as i32,
+            region.h as i32,
+            Some(screen),
+            region.x,
+            region.y,
+            rop,
+        )
+    }
+    .map_err(|err| win32_error("BitBlt", &err))
 }
 
 /// `GetDC(NULL)` 借出的屏幕 DC，离开作用域时自动归还。
@@ -365,7 +374,10 @@ impl Drop for ScreenDc {
     fn drop(&mut self) {
         // SAFETY: 句柄由 GetDC(None) 成功返回，且本结构体是它的唯一所有者，
         // 因此只会归还一次；hwnd 参数必须与申请时一致（同样是 None）。
-        let _ = unsafe { ReleaseDC(None, self.0) };
+        // 有意忽略：Drop 无法补救，归还失败只会泄漏一个屏幕 DC。
+        if unsafe { ReleaseDC(None, self.0) } == 0 {
+            log::debug!("归还屏幕 DC 失败（忽略）");
+        }
     }
 }
 
@@ -389,7 +401,10 @@ impl MemoryDc {
 impl Drop for MemoryDc {
     fn drop(&mut self) {
         // SAFETY: 句柄由 CreateCompatibleDC 创建，且本结构体独占所有权、只会删除一次。
-        let _ = unsafe { DeleteDC(self.0) };
+        // 有意忽略：Drop 无法补救，删除失败只会泄漏一个 DC。
+        if !unsafe { DeleteDC(self.0) }.as_bool() {
+            log::debug!("释放内存 DC 失败（忽略）");
+        }
     }
 }
 
@@ -433,7 +448,10 @@ impl Drop for DibSection {
     fn drop(&mut self) {
         // SAFETY: bitmap 由 CreateDIBSection 创建，本结构体独占所有权；
         // 调用方必须在删除前先把它从 DC 里换出去（见 capture_rect_impl 的收尾顺序）。
-        let _ = unsafe { DeleteObject(HGDIOBJ(self.bitmap.0)) };
+        // 有意忽略：Drop 无法补救，删除失败只会泄漏一个位图句柄。
+        if !unsafe { DeleteObject(HGDIOBJ(self.bitmap.0)) }.as_bool() {
+            log::debug!("释放 DIB 位图失败（忽略）");
+        }
     }
 }
 
@@ -450,7 +468,11 @@ impl Drop for SelectedObject {
     fn drop(&mut self) {
         // SAFETY: dc 在本结构体存活期间保持有效，previous 正是它原本的 GDI 对象
         // （CreateCompatibleDC 出来的 DC 初始持有 1x1 单色位图，不会是空句柄）。
-        let _ = unsafe { SelectObject(self.dc, self.previous) };
+        // 有意忽略：Drop 无法补救，还原失败只会让 DC 继续持有旧对象直到被删除。
+        let restored = unsafe { SelectObject(self.dc, self.previous) };
+        if restored.is_invalid() {
+            log::debug!("还原捕获 DC 旧对象失败（忽略）");
+        }
     }
 }
 

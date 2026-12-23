@@ -7,6 +7,38 @@
 
 ---
 
+## 0.1.84 · 2026-12-23
+
+### 托盘菜单重做为紧凑 root-host 菜单 + CI 门禁实测 + 规范存量大规模拆分
+
+- **托盘菜单重做**：不再创建 deferred 子视口，也不再有品牌 header/分组小标题；宿主把已有根窗口
+  DWM cloak 后临时借成 248×306 的紧凑菜单（旧约 300×436，面积约 -42%），保留全部 10 个动作与快捷键。
+  Preparing→show→Cloaked→首帧 ui→Painted→uncloak+焦点确认→Revealed；Esc/失焦/点击动作关闭并恢复
+  原设置窗口标题/几何/层级/原 WndProc；设置窗可见时恢复，托盘模式隐藏。根窗口 builder 最小尺寸放宽为
+  240×300，设置页动态守住 560×416。删除旧 tray deferred 闭包/字段/helper/死翻译。
+- **CI 真实运行修复**：push 触发加入 develop/main（保留 master）；MSRV 从错误的 1.88 改为依赖
+  egui/eframe 0.36.2 要求的 **1.95**；cargo-deny 给三 crate 加 `publish=false` +
+  `[licenses.private] ignore=true` 并补 0BSD/OFL-1.1/Ubuntu-font-1.0；ci.yml i18n step 先
+  `extract_keys.py` 再 `en_table.py`，PYTHONUTF8=1，两个脚本 stdout 统一 UTF-8。
+  CI run **51353070914**（commit 41e5cd7）五个 job 全部 success：fmt/msrv/audit/deny/windows。
+- **规范存量拆分**（行为/布局/文案保持；完整 488 tests/clippy/fmt 绿）：
+  - `cuter-core` 14 文件：非测试函数 >50 行清零；>4 参数仅剩 5 个外部 WinHTTP 原生 extern 声明
+    （逐条 Rule-Exception）；bool 位置参数清零；生产 `let _ =` Result 丢弃清零；新增 `HistoryInsert`、
+    `PlainTextMode`、`DibRequest`/`BitmapSelection` 等。core 212 passed/10 ignored + doctest 1 passed。
+  - `cuter-ui` 全模块：toolbar::draw_icon 349行→按图标族拆9 helper（27 个图标分支逐 token 对比一致）；
+    overlay::ui/paint/control_snap_rect、pin::ui/menu、scroll_panel/ocr_panel/history_panel/tray_panel/
+    annotate/flatten 超长函数拆分；toolbar::show 改 `ToolbarInput`；Overlay::new 改 `OverlayInit`；
+    polled pointer/scroll mode/Pin 开关/menu_style 复选框与 hover/bool 状态改枚举/具名结构。
+  - `cuter-app`：app.rs 的 declare_viewports 471→24 行（拆 declare_overlay/pin/ocr/history/scroll 等）；
+    新增 tray_menu_physical_bounds、announce_update_outcome；GeometryFixMode/ControlVisibility/
+    UpdateCheckTrigger/DeferredWindows/PinOpenRequest 等替代 bool/多位置参数；修复 OcrPanel::new
+    `PlainTextMode`、HistoryInsert、overlay 新 API 调用与 test 编译。
+  - 仍剩存量（不谎称全清，后续继续）：app.rs 约 35 个 >50 行函数（logic/paint_control/new_with/
+    declare_pin_viewports/section_* 等）、若干 settings/nav 参数与 `let _ =`；desktop/main/save_dialog 等
+    文件的大函数与参数；部分绘图/配置数值字面量尚未全部常量化。
+验证：**488 passed / 0 failed / 11 ignored**；clippy `-D warnings` 通过；fmt `--check` 通过；
+i18n keys 483 / entries 499 / MISSING 0；debug `--tray-menu` 真实点击设置与 Esc 恢复设置均已实测。
+
 ## 0.1.83 · 2026-12-23
 
 ### 按 `docs/code-standards` 治理：格式基线、公共文档与门禁（无行为变更）

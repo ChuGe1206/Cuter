@@ -174,14 +174,32 @@ pub fn render_for(skin: IconSkin, size: u32) -> Vec<u8> {
 
             // 辉光 / 柔影：两圈半透明描边
             for (index, (inset, side, radius, width)) in glow.into_iter().enumerate() {
-                let coverage = rounded_rect_outline_coverage(px, py, inset, side, radius, width);
+                let coverage = rounded_rect_outline_coverage(
+                    px,
+                    py,
+                    OutlineShape {
+                        inset,
+                        size: side,
+                        radius,
+                        width,
+                    },
+                );
                 let alpha = palette.glow_alpha[index];
                 color = mix(color, palette.glow, (coverage * alpha).clamp(0.0, 1.0));
             }
 
             // 「甘」形取景框
             let (inset, side, radius, width) = frame;
-            let mut line = rounded_rect_outline_coverage(px, py, inset, side, radius, width);
+            let mut line = rounded_rect_outline_coverage(
+                px,
+                py,
+                OutlineShape {
+                    inset,
+                    size: side,
+                    radius,
+                    width,
+                },
+            );
             for (a, b) in ticks {
                 let d = distance_to_segment(px, py, a, b);
                 line = line.max((tick_width * 0.5 + 0.5 - d).clamp(0.0, 1.0));
@@ -215,16 +233,17 @@ fn rounded_rect_distance(x: f32, y: f32, size: f32, radius: f32) -> f32 {
 }
 
 /// 圆角矩形描边的抗锯齿覆盖率（`[0, 1]`）。
-fn rounded_rect_outline_coverage(
-    x: f32,
-    y: f32,
+struct OutlineShape {
     inset: f32,
     size: f32,
     radius: f32,
     width: f32,
-) -> f32 {
-    let d = rounded_rect_distance(x - inset, y - inset, size, radius);
-    (width * 0.5 + 0.5 - d.abs()).clamp(0.0, 1.0)
+}
+
+/// 圆角矩形描边的抗锯齿覆盖率（`[0, 1]`）。
+fn rounded_rect_outline_coverage(x: f32, y: f32, shape: OutlineShape) -> f32 {
+    let d = rounded_rect_distance(x - shape.inset, y - shape.inset, shape.size, shape.radius);
+    (shape.width * 0.5 + 0.5 - d.abs()).clamp(0.0, 1.0)
 }
 
 /// 圆角矩形的抗锯齿覆盖率（`[0, 1]`）。

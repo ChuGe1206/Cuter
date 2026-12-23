@@ -138,7 +138,8 @@ impl WindowsOcr {
         };
 
         let language = engine.RecognizerLanguage()?.LanguageTag()?.to_string();
-        let max_dimension = WinOcrEngine::MaxImageDimension().unwrap_or(10_000);
+        let max_dimension =
+            WinOcrEngine::MaxImageDimension().unwrap_or(FALLBACK_MAX_IMAGE_DIMENSION);
 
         Ok(Self {
             engine,
@@ -225,7 +226,7 @@ where
             }
             // Started：继续等。
             AsyncWait::Pending => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(ASYNC_POLL_INTERVAL);
             }
         }
     }
@@ -237,6 +238,10 @@ where
 
 /// 单次识别等待的硬上限：引擎/驱动卡死时不能让 `ocr_busy` 永远不释放。
 const ASYNC_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// 等待异步识别完成时的轮询间隔。
+const ASYNC_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+/// 系统查询不到最大图像尺寸时的兜底上限（像素）。
+const FALLBACK_MAX_IMAGE_DIMENSION: u32 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AsyncWait {
@@ -302,23 +307,9 @@ impl OcrEngine for WindowsOcr {
             let Ok(line) = lines.GetAt(index) else {
                 continue;
             };
-            let Ok(text) = line.Text() else {
-                continue;
-            };
-            let text = text.to_string();
-            if text.trim().is_empty() {
-                continue;
+            if let Some(block) = line_to_block(index, &line) {
+                blocks.push(block);
             }
-
-            // 一行的包围盒 = 该行所有词包围盒的并集。
-            // Windows OCR 只给词级的矩形，行文本却已经在 OcrLine 上给好了，
-            // 所以这里把两者拼起来即可。
-            let Some(bounds) = line_bounds(&line) else {
-                log::debug!("第 {index} 行没有可用的包围盒，已跳过：{text}");
-                continue;
-            };
-
-            blocks.push(TextBlock::from_quad(quad_of(bounds), text, 1.0));
         }
 
         Ok(OcrResult {
@@ -331,6 +322,25 @@ impl OcrEngine for WindowsOcr {
     fn is_ready(&self) -> bool {
         true
     }
+}
+
+/// 把一行 WinRT 识别结果转成文本块；没有文本或没有可用包围盒时跳过。
+fn line_to_block(index: u32, line: &windows::Media::Ocr::OcrLine) -> Option<TextBlock> {
+    let text = line.Text().ok()?.to_string();
+    if text.trim().is_empty() {
+        return None;
+    }
+    // 一行的包围盒 = 该行所有词包围盒的并集。
+    // Windows OCR 只给词级的矩形，行文本却已经在 OcrLine 上给好了，
+    // 所以这里把两者拼起来即可。
+    let bounds = match line_bounds(line) {
+        Some(bounds) => bounds,
+        None => {
+            log::debug!("第 {index} 行没有可用的包围盒，已跳过：{text}");
+            return None;
+        }
+    };
+    Some(TextBlock::from_quad(quad_of(bounds), text, 1.0))
 }
 
 /// 一行所有词的包围盒并集。
@@ -459,7 +469,11 @@ mod tests {
         let result = engine.recognize(&frame).expect("识别调用本身不应失败");
         println!("空白图识别到 {} 个文本块", result.blocks.len());
         assert!(
-            result.blocks.is_empty() || !result.plain_text(true).trim().is_empty(),
+            result.blocks.is_empty()
+                || !result
+                    .plain_text(crate::ocr::PlainTextMode::Paragraph)
+                    .trim()
+                    .is_empty(),
             "识别结果要么为空，要么文本非空，不应出现矛盾的半成品"
         );
     }

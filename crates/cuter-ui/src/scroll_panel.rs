@@ -103,6 +103,112 @@ const CHIP_PAD_Y: f32 = 3.0;
 const OUTLINE_BUTTON_PAD_X: f32 = 12.0;
 const PRIMARY_BUTTON_PAD_X: f32 = 15.0;
 const TEXT_BUTTON_PAD_X: f32 = 8.0;
+/// 顶栏两行布局的判宽容差（避免浮点测量误差把刚好放下的顶栏挤成两行）。
+const HEADER_BREAK_TOLERANCE: f32 = 0.5;
+/// 底板描边宽度与向内收缩量（画在窗口最外层）。
+const BORDER_WIDTH: f32 = 1.0;
+const BORDER_INSET: f32 = 0.5;
+/// 底部预留高度：有进度条时多留一行，没有预览时还要放两行提示。
+const BOTTOM_HEIGHT_WITH_PROGRESS: f32 = 92.0;
+const BOTTOM_HEIGHT: f32 = 72.0;
+const NO_PREVIEW_HINT_HEIGHT: f32 = 48.0;
+/// 预览区最小高度，以及预览图内缩 / 圆角 / 最小可绘制边 / 最小宽高比。
+const MIN_PREVIEW_HEIGHT: f32 = 72.0;
+const PREVIEW_INSET: f32 = 4.0;
+const PREVIEW_IMAGE_RADIUS: u8 = 4;
+const MIN_PREVIEW_SIDE: f32 = 8.0;
+const MIN_PREVIEW_ASPECT: f32 = 0.001;
+/// 预览框底部「已达上限」提示距底边的距离。
+const PREVIEW_CAP_TEXT_BOTTOM_OFFSET: f32 = 10.0;
+
+/// 暂停按钮要画的图案：运行中显示「暂停」两条竖杠，暂停中显示「继续」三角。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PauseFace {
+    Running,
+    Paused,
+}
+
+/// 顶栏右侧动作按钮的文案与强调色。
+struct ActionLabels<'a> {
+    auto_text: &'a str,
+    auto_color: Color32,
+    cancel_text: &'a str,
+}
+
+/// 顶栏在本帧的文案与测量结果。
+struct HeaderLayout {
+    title: &'static str,
+    meta: Vec<String>,
+    auto_text: &'static str,
+    auto_color: Color32,
+    cancel_text: &'static str,
+    left_w: f32,
+    right_w: f32,
+    two_row_header: bool,
+}
+
+impl HeaderLayout {
+    fn measure(ui: &egui::Ui, theme: &Theme, input: &ScrollPanelInput<'_>) -> Self {
+        let title = tr!("滚动截屏");
+        let frames_text = fill!(tr!("{} 帧"), input.frames);
+        let size_text = (input.size.w > 0 && input.size.h > 0)
+            .then(|| fill!(tr!("{} × {}"), input.size.w, input.size.h));
+        let axis_text = axis_chip(input.axis).to_owned();
+        let mut meta = vec![frames_text];
+        if let Some(text) = size_text {
+            meta.push(text);
+        }
+        meta.push(axis_text);
+
+        let auto_text = if input.auto {
+            tr!("自动滚动：开 (A)")
+        } else {
+            tr!("自动滚动：关 (A)")
+        };
+        let auto_color = if input.auto {
+            theme.accent
+        } else {
+            theme.on_surface_dim
+        };
+        let cancel_text = tr!("取消");
+        let gap = HEADER_GAP;
+        let meta_width = meta.iter().map(|text| chip_width(ui, text)).sum::<f32>()
+            + gap * meta.len().saturating_sub(1) as f32;
+        let left_w = title_width(ui, title) + gap + meta_width;
+        let right_w =
+            text_button_width(ui, auto_text) + gap + outline_button_width(ui, cancel_text);
+        let row_gap = metrics::SPACE_3;
+        let two_row_header =
+            left_w + row_gap + right_w > ui.available_width() + HEADER_BREAK_TOLERANCE;
+        Self {
+            title,
+            meta,
+            auto_text,
+            auto_color,
+            cancel_text,
+            left_w,
+            right_w,
+            two_row_header,
+        }
+    }
+
+    fn action_labels(&self) -> ActionLabels<'_> {
+        ActionLabels {
+            auto_text: self.auto_text,
+            auto_color: self.auto_color,
+            cancel_text: self.cancel_text,
+        }
+    }
+}
+
+/// 顶栏右侧两个按钮的测量矩形与最终动作（取消优先于自动滚动）。
+struct ActionPairResult {
+    #[cfg(test)]
+    auto_rect: egui::Rect,
+    #[cfg(test)]
+    cancel_rect: egui::Rect,
+    action: Option<ScrollAction>,
+}
 
 impl ScrollPanel {
     /// 使用指定主题创建滚动截屏控制面板。
@@ -119,217 +225,217 @@ impl ScrollPanel {
 
     /// 每帧绘制。返回本帧发生的动作。
     pub fn ui(&mut self, ui: &mut egui::Ui, input: &ScrollPanelInput<'_>) -> Option<ScrollAction> {
-        let mut action = None;
+        let mut action = keyboard_action(ui);
         let theme = self.theme;
-
-        // 键盘出口：这个窗口是「采集进行中」的唯一出口，用户不该被迫去精准点按钮。
-        // 面板里没有任何文本输入框，所以这几个键不会和输入冲突。
-        let (enter, escape, space, auto_key) = ui.input(|i| {
-            (
-                i.key_pressed(egui::Key::Enter),
-                i.key_pressed(egui::Key::Escape),
-                i.key_pressed(egui::Key::Space),
-                i.key_pressed(egui::Key::A),
-            )
-        });
-        if escape {
-            action = Some(ScrollAction::Cancel);
-        } else if auto_key {
-            action = Some(ScrollAction::ToggleAuto);
-        } else if enter {
-            action = Some(ScrollAction::Finish);
-        } else if space {
-            action = Some(ScrollAction::TogglePause);
-        }
 
         // 底板：1px 描边画在窗口边缘，内容整体缩进 PAD
         let outer = ui.max_rect();
+        #[cfg(test)]
+        {
+            self.layout = ScrollLayoutSnapshot {
+                panel: Some(outer),
+                ..ScrollLayoutSnapshot::default()
+            };
+        }
         egui::Frame::new()
             .inner_margin(Margin::same(PAD))
             .show(ui, |ui| {
-                // ---- 顶栏：用真实字体测量决定单行/两行，而不是按字符数猜宽度 ----
-                // 英文的“Auto-scroll: on (A)”和 “Horizontal”比等长中文宽得多；若左侧
-                // 标题/胶囊+右侧开关/取消在可用宽度内放不下，就自动拆成上下两行。
-                let title_text = tr!("滚动截屏");
-                let frames_text = fill!(tr!("{} 帧"), input.frames);
-                let size_text = (input.size.w > 0 && input.size.h > 0)
-                    .then(|| fill!(tr!("{} × {}"), input.size.w, input.size.h));
-                let axis_text = axis_chip(input.axis).to_owned();
-                let mut meta = vec![frames_text];
-                if let Some(text) = size_text {
-                    meta.push(text);
-                }
-                meta.push(axis_text);
-
-                let auto_text = if input.auto {
-                    tr!("自动滚动：开 (A)")
-                } else {
-                    tr!("自动滚动：关 (A)")
-                };
-                let auto_color = if input.auto {
-                    theme.accent
-                } else {
-                    theme.on_surface_dim
-                };
-                let cancel_text = tr!("取消");
-                let gap = HEADER_GAP;
-                let meta_width_f32 = meta.iter().map(|text| chip_width(ui, text)).sum::<f32>()
-                    + gap * meta.len().saturating_sub(1) as f32;
-                let left_w = title_width(ui, title_text) + gap + meta_width_f32;
-                let auto_w = text_button_width(ui, auto_text);
-                let cancel_w = outline_button_width(ui, cancel_text);
-                let right_w = auto_w + gap + cancel_w;
-                let row_gap = metrics::SPACE_3;
-                let row_width = ui.available_width();
-                let two_row_header = left_w + row_gap + right_w > row_width + 0.5;
-                #[cfg(test)]
-                {
-                    self.layout = ScrollLayoutSnapshot {
-                        panel: Some(outer),
-                        two_row_header,
-                        ..ScrollLayoutSnapshot::default()
-                    };
-                }
-
-                if two_row_header {
-                    // 第一行：标题 + 全部胶囊（空间再不足时由横向裁切前先保证不碰按钮）。
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        let (_title_rect, _chip_rects) =
-                            meta_row(ui, &theme, title_text, &meta, gap);
-                        #[cfg(test)]
-                        {
-                            self.layout.title = Some(_title_rect);
-                            self.layout.chips = _chip_rects;
-                        }
-                    });
-                    // 第二行：自动滚动 + 取消，整组右对齐，与标题行物理分离。
-                    let leading = (row_width - right_w).max(0.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        ui.add_space(leading);
-                        let (_auto_rect, _cancel_rect, auto_clicked, cancel_clicked) =
-                            action_pair(ui, &theme, auto_text, auto_color, cancel_text, gap);
-                        #[cfg(test)]
-                        {
-                            self.layout.auto_btn = Some(_auto_rect);
-                            self.layout.cancel_btn = Some(_cancel_rect);
-                        }
-                        if auto_clicked {
-                            action = Some(ScrollAction::ToggleAuto);
-                        }
-                        if cancel_clicked {
-                            action = Some(ScrollAction::Cancel);
-                        }
-                    });
-                } else {
-                    // 宽布局：标题/胶囊在左，自动滚动/取消靠右，同一行且不挤压。
-                    let remaining = (row_width - left_w - right_w).max(0.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        let (_title_rect, _chip_rects) =
-                            meta_row(ui, &theme, title_text, &meta, gap);
-                        ui.add_space(remaining);
-                        let (_auto_rect, _cancel_rect, auto_clicked, cancel_clicked) =
-                            action_pair(ui, &theme, auto_text, auto_color, cancel_text, gap);
-                        #[cfg(test)]
-                        {
-                            self.layout.title = Some(_title_rect);
-                            self.layout.chips = _chip_rects;
-                            self.layout.auto_btn = Some(_auto_rect);
-                            self.layout.cancel_btn = Some(_cancel_rect);
-                        }
-                        if auto_clicked {
-                            action = Some(ScrollAction::ToggleAuto);
-                        }
-                        if cancel_clicked {
-                            action = Some(ScrollAction::Cancel);
-                        }
-                    });
-                }
-
+                self.header(ui, input, &mut action);
                 ui.add_space(metrics::SPACE_3);
-
-                // ---- 中间：拼接预览（没有内容时退化成提示文案） ----
-                let has_preview = input.preview.is_some();
-                // 底部那块要几行：状态行 + 快捷键行 + 按钮（+ 进度条），给足余量再让预览吃剩下的。
-                // 余量给少了的表现很隐蔽：状态行与「完成」按钮会被挤到窗口外面半行。
-                let bottom_h = if input.max_height > 0 { 92.0 } else { 72.0 };
-                let hints_h = if has_preview { 0.0 } else { 48.0 };
-                let box_h = (ui.available_height() - bottom_h - hints_h).max(72.0);
-                let (rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), box_h),
-                    egui::Sense::hover(),
-                );
-                self.preview_box(ui, rect, input);
-                if !has_preview {
-                    ui.add_space(metrics::SPACE_2);
-                    ui.label(
-                        RichText::new(tr!("请在要截取的窗口里正常滚动，我会自动把新内容拼到下面"))
-                            .size(metrics::TEXT_LABEL)
-                            .color(theme.on_surface_dim),
-                    );
-                    ui.label(
-                        RichText::new(tr!("长度到上限时会提示「新的滚动内容不会被再追加」"))
-                            .size(metrics::TEXT_CAPTION)
-                            .color(theme.on_surface_faint),
-                    );
-                }
-
-                // ---- 长截图进度：已拼高度 / 长度上限 ----
-                // 面板上的「帧数 / 拼接尺寸」是快照，看不出「离上限还有多远」——这条 4px 的
-                // 轨道就是那个比例。上限没设置（0）时不画，免得空占一行。
-                if input.max_height > 0 {
-                    ui.add_space(metrics::SPACE_2);
-                    progress_bar(ui, &theme, progress_ratio(input.length, input.max_height));
-                }
-
-                // ---- 底部：状态行 + 键盘提示（左）与唯一的实心按钮（右） ----
-                // 不能用 Layout::bottom_up 包一层：它在「当前光标」处再自下而上排，
-                // 而这里光标已经在窗口底部，结果是整块被推到窗口外面（真机截图里
-                // 「完成 (Enter)」只剩半颗）。普通自上而下排，高度靠上面的预留保证。
+                self.preview_area(ui, input);
+                self.progress_area(ui, input);
                 ui.add_space(metrics::SPACE_2);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(status_text(input))
-                                .size(metrics::TEXT_CAPTION)
-                                .color(status_color(input, &theme)),
-                        );
-                        ui.label(
-                            RichText::new(tr!("回车完成 · 空格暂停/继续 · Esc 取消"))
-                                .size(metrics::TEXT_CAPTION)
-                                .color(theme.on_surface_faint),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (finish_clicked, _finish_rect) =
-                            primary_button(ui, &theme, tr!("完成 (Enter)"));
-                        if finish_clicked {
-                            action = Some(ScrollAction::Finish);
-                        }
-                        let (pause_clicked, _pause_rect) = pause_button(ui, &theme, input.paused);
-                        if pause_clicked {
-                            action = Some(ScrollAction::TogglePause);
-                        }
-                        #[cfg(test)]
-                        {
-                            self.layout.finish_btn = Some(_finish_rect);
-                            self.layout.pause_btn = Some(_pause_rect);
-                        }
-                    });
-                });
+                self.footer(ui, input, &mut action);
             });
 
         // 底板描边（画在最外层，压住内容边缘）
         ui.painter().rect_stroke(
-            outer.shrink(0.5),
+            outer.shrink(BORDER_INSET),
             CornerRadius::ZERO,
-            Stroke::new(1.0, theme.outline),
+            Stroke::new(BORDER_WIDTH, theme.outline),
             StrokeKind::Inside,
         );
 
         action
+    }
+
+    /// 顶栏：用真实字体测量决定单行/两行，而不是按字符数猜宽度。
+    fn header(
+        &mut self,
+        ui: &mut egui::Ui,
+        input: &ScrollPanelInput<'_>,
+        action: &mut Option<ScrollAction>,
+    ) {
+        let theme = self.theme;
+        let layout = HeaderLayout::measure(ui, &theme, input);
+        #[cfg(test)]
+        {
+            self.layout.two_row_header = layout.two_row_header;
+        }
+        if layout.two_row_header {
+            self.two_row_header(ui, &layout, action);
+        } else {
+            self.single_row_header(ui, &layout, action);
+        }
+    }
+
+    /// 两行布局：第一行标题 + 全部胶囊，第二行自动滚动 + 取消整组右对齐。
+    fn two_row_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        layout: &HeaderLayout,
+        action: &mut Option<ScrollAction>,
+    ) {
+        let theme = self.theme;
+        let row_width = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let (_title_rect, _chip_rects) = meta_row(ui, &theme, layout.title, &layout.meta);
+            #[cfg(test)]
+            {
+                self.layout.title = Some(_title_rect);
+                self.layout.chips = _chip_rects;
+            }
+        });
+        let leading = (row_width - layout.right_w).max(0.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.add_space(leading);
+            let pair = action_pair(ui, &theme, &layout.action_labels());
+            #[cfg(test)]
+            {
+                self.layout.auto_btn = Some(pair.auto_rect);
+                self.layout.cancel_btn = Some(pair.cancel_rect);
+            }
+            if let Some(clicked) = pair.action {
+                *action = Some(clicked);
+            }
+        });
+    }
+
+    /// 宽布局：标题/胶囊在左，自动滚动/取消靠右，同一行且不挤压。
+    fn single_row_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        layout: &HeaderLayout,
+        action: &mut Option<ScrollAction>,
+    ) {
+        let theme = self.theme;
+        let remaining = (ui.available_width() - layout.left_w - layout.right_w).max(0.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let (_title_rect, _chip_rects) = meta_row(ui, &theme, layout.title, &layout.meta);
+            ui.add_space(remaining);
+            let pair = action_pair(ui, &theme, &layout.action_labels());
+            #[cfg(test)]
+            {
+                self.layout.title = Some(_title_rect);
+                self.layout.chips = _chip_rects;
+                self.layout.auto_btn = Some(pair.auto_rect);
+                self.layout.cancel_btn = Some(pair.cancel_rect);
+            }
+            if let Some(clicked) = pair.action {
+                *action = Some(clicked);
+            }
+        });
+    }
+
+    /// 中间：拼接预览；没有内容时退化成两行提示文案。
+    fn preview_area(&mut self, ui: &mut egui::Ui, input: &ScrollPanelInput<'_>) {
+        let theme = self.theme;
+        let has_preview = input.preview.is_some();
+        // 底部那块要几行：状态行 + 快捷键行 + 按钮（+ 进度条），给足余量再让预览吃剩下的。
+        // 余量给少了的表现很隐蔽：状态行与「完成」按钮会被挤到窗口外面半行。
+        let bottom_h = if input.max_height > 0 {
+            BOTTOM_HEIGHT_WITH_PROGRESS
+        } else {
+            BOTTOM_HEIGHT
+        };
+        let hints_h = if has_preview {
+            0.0
+        } else {
+            NO_PREVIEW_HINT_HEIGHT
+        };
+        let box_h = (ui.available_height() - bottom_h - hints_h).max(MIN_PREVIEW_HEIGHT);
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), box_h), egui::Sense::hover());
+        self.preview_box(ui, rect, input);
+        if has_preview {
+            return;
+        }
+        ui.add_space(metrics::SPACE_2);
+        ui.label(
+            RichText::new(tr!("请在要截取的窗口里正常滚动，我会自动把新内容拼到下面"))
+                .size(metrics::TEXT_LABEL)
+                .color(theme.on_surface_dim),
+        );
+        ui.label(
+            RichText::new(tr!("长度到上限时会提示「新的滚动内容不会被再追加」"))
+                .size(metrics::TEXT_CAPTION)
+                .color(theme.on_surface_faint),
+        );
+    }
+
+    /// 长截图进度：已拼高度 / 长度上限；上限为 0 时不画，免得空占一行。
+    fn progress_area(&self, ui: &mut egui::Ui, input: &ScrollPanelInput<'_>) {
+        if input.max_height == 0 {
+            return;
+        }
+        ui.add_space(metrics::SPACE_2);
+        progress_bar(
+            ui,
+            &self.theme,
+            progress_ratio(input.length, input.max_height),
+        );
+    }
+
+    /// 底部：状态行 + 键盘提示（左）与唯一的实心按钮（右）。
+    ///
+    /// 不能用 Layout::bottom_up 包一层：它在「当前光标」处再自下而上排，
+    /// 而这里光标已经在窗口底部，结果是整块被推到窗口外面（真机截图里
+    /// 「完成 (Enter)」只剩半颗）。普通自上而下排，高度靠上面的预留保证。
+    fn footer(
+        &mut self,
+        ui: &mut egui::Ui,
+        input: &ScrollPanelInput<'_>,
+        action: &mut Option<ScrollAction>,
+    ) {
+        let theme = self.theme;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(status_text(input))
+                        .size(metrics::TEXT_CAPTION)
+                        .color(status_color(input, &theme)),
+                );
+                ui.label(
+                    RichText::new(tr!("回车完成 · 空格暂停/继续 · Esc 取消"))
+                        .size(metrics::TEXT_CAPTION)
+                        .color(theme.on_surface_faint),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (finish_clicked, _finish_rect) =
+                    primary_button(ui, &theme, tr!("完成 (Enter)"));
+                if finish_clicked {
+                    *action = Some(ScrollAction::Finish);
+                }
+                let face = if input.paused {
+                    PauseFace::Paused
+                } else {
+                    PauseFace::Running
+                };
+                let (pause_clicked, _pause_rect) = pause_button(ui, &theme, face);
+                if pause_clicked {
+                    *action = Some(ScrollAction::TogglePause);
+                }
+                #[cfg(test)]
+                {
+                    self.layout.finish_btn = Some(_finish_rect);
+                    self.layout.pause_btn = Some(_pause_rect);
+                }
+            });
+        });
     }
 
     /// 中间的预览框：底色 + 等比缩放的缩略图 + 上限提示。
@@ -350,32 +456,10 @@ impl ScrollPanel {
         if preview.width() == 0 || preview.height() == 0 {
             return;
         }
-
-        // 纹理只在预览代号变化时重传
-        if input.preview_generation != self.uploaded_generation {
-            let image = frame_to_color_image(preview);
-            match &mut self.texture {
-                Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
-                None => {
-                    self.texture = Some(ui.ctx().load_texture(
-                        "cuter-scroll-preview",
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ));
-                }
-            }
-            self.uploaded_generation = input.preview_generation;
-        }
-
-        // 缩放：铺满宽度、高度按比例；两者取更紧的那个约束
-        let inner = rect.shrink(4.0);
-        let aspect = preview.height() as f32 / preview.width() as f32;
-        if inner.width() <= 8.0 || inner.height() <= 8.0 {
+        self.sync_preview_texture(ui, preview, input.preview_generation);
+        let Some(target) = preview_target(rect, preview) else {
             return;
-        }
-        let width = inner.width().min(inner.height() / aspect.max(0.001));
-        let view = Vec2::new(width, width * aspect);
-        let target = egui::Rect::from_center_size(inner.center(), view);
+        };
         if let Some(texture) = &self.texture {
             painter.image(
                 texture.id(),
@@ -386,21 +470,98 @@ impl ScrollPanel {
         }
         painter.rect_stroke(
             target,
-            CornerRadius::same(4),
+            CornerRadius::same(PREVIEW_IMAGE_RADIUS),
             Stroke::new(1.0, theme.outline),
             StrokeKind::Inside,
         );
-        // 标出长度上限的位置，让用户知道什么时候会被截断
-        if input.max_height > 0 && input.length >= input.max_height {
-            painter.text(
-                egui::pos2(rect.center().x, rect.bottom() - 10.0),
-                Align2::CENTER_BOTTOM,
-                tr!("已达长度上限，新的滚动内容不会再被追加"),
-                egui::FontId::proportional(metrics::TEXT_CAPTION),
-                theme.danger,
-            );
-        }
+        paint_length_cap(&painter, rect, input, &theme);
     }
+
+    /// 纹理只在预览代号变化时重传。
+    fn sync_preview_texture(
+        &mut self,
+        ui: &egui::Ui,
+        preview: &cuter_core::frame::Frame,
+        generation: u64,
+    ) {
+        if generation == self.uploaded_generation {
+            return;
+        }
+        let image = frame_to_color_image(preview);
+        match &mut self.texture {
+            Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.texture = Some(ui.ctx().load_texture(
+                    "cuter-scroll-preview",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+        self.uploaded_generation = generation;
+    }
+}
+
+/// 键盘出口：这个窗口是「采集进行中」的唯一出口，用户不该被迫去精准点按钮。
+/// 面板里没有任何文本输入框，所以这几个键不会和输入冲突。
+fn keyboard_action(ui: &egui::Ui) -> Option<ScrollAction> {
+    let (enter, escape, space, auto_key) = ui.input(|i| {
+        (
+            i.key_pressed(egui::Key::Enter),
+            i.key_pressed(egui::Key::Escape),
+            i.key_pressed(egui::Key::Space),
+            i.key_pressed(egui::Key::A),
+        )
+    });
+    if escape {
+        Some(ScrollAction::Cancel)
+    } else if auto_key {
+        Some(ScrollAction::ToggleAuto)
+    } else if enter {
+        Some(ScrollAction::Finish)
+    } else if space {
+        Some(ScrollAction::TogglePause)
+    } else {
+        None
+    }
+}
+
+/// 缩放：铺满宽度、高度按比例；两者取更紧的那个约束。
+fn preview_target(rect: egui::Rect, preview: &cuter_core::frame::Frame) -> Option<egui::Rect> {
+    let inner = rect.shrink(PREVIEW_INSET);
+    if inner.width() <= MIN_PREVIEW_SIDE || inner.height() <= MIN_PREVIEW_SIDE {
+        return None;
+    }
+    let aspect = preview.height() as f32 / preview.width() as f32;
+    let width = inner
+        .width()
+        .min(inner.height() / aspect.max(MIN_PREVIEW_ASPECT));
+    Some(egui::Rect::from_center_size(
+        inner.center(),
+        Vec2::new(width, width * aspect),
+    ))
+}
+
+/// 标出长度上限的位置，让用户知道什么时候会被截断。
+fn paint_length_cap(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    input: &ScrollPanelInput<'_>,
+    theme: &Theme,
+) {
+    if input.max_height == 0 || input.length < input.max_height {
+        return;
+    }
+    painter.text(
+        egui::pos2(
+            rect.center().x,
+            rect.bottom() - PREVIEW_CAP_TEXT_BOTTOM_OFFSET,
+        ),
+        Align2::CENTER_BOTTOM,
+        tr!("已达长度上限，新的滚动内容不会再被追加"),
+        egui::FontId::proportional(metrics::TEXT_CAPTION),
+        theme.danger,
+    );
 }
 
 /// 控制面板窗口标题。
@@ -519,30 +680,35 @@ fn meta_row(
     theme: &Theme,
     title: &str,
     meta: &[String],
-    gap: f32,
 ) -> (egui::Rect, Vec<egui::Rect>) {
     let title_rect = title_label(ui, theme, title);
     let mut chip_rects = Vec::with_capacity(meta.len());
     for text in meta {
-        ui.add_space(gap);
+        ui.add_space(HEADER_GAP);
         chip_rects.push(chip(ui, theme, text));
     }
     (title_rect, chip_rects)
 }
 
 /// 顶栏右组：自动滚动开关（文字按钮）+ 取消（描边按钮），从左到右排列。
-fn action_pair(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    auto_text: &str,
-    auto_color: Color32,
-    cancel_text: &str,
-    gap: f32,
-) -> (egui::Rect, egui::Rect, bool, bool) {
-    let (auto_clicked, auto_rect) = text_button(ui, theme, auto_text, auto_color);
-    ui.add_space(gap);
-    let (cancel_clicked, cancel_rect) = outline_button(ui, theme, cancel_text);
-    (auto_rect, cancel_rect, auto_clicked, cancel_clicked)
+fn action_pair(ui: &mut egui::Ui, theme: &Theme, labels: &ActionLabels<'_>) -> ActionPairResult {
+    let (auto_clicked, _auto_rect) = text_button(ui, theme, labels.auto_text, labels.auto_color);
+    ui.add_space(HEADER_GAP);
+    let (cancel_clicked, _cancel_rect) = outline_button(ui, theme, labels.cancel_text);
+    let action = if cancel_clicked {
+        Some(ScrollAction::Cancel)
+    } else if auto_clicked {
+        Some(ScrollAction::ToggleAuto)
+    } else {
+        None
+    };
+    ActionPairResult {
+        #[cfg(test)]
+        auto_rect: _auto_rect,
+        #[cfg(test)]
+        cancel_rect: _cancel_rect,
+        action,
+    }
 }
 
 /// 顶栏上的元信息胶囊（和 OCR 面板、历史面板、设置页同一套观感）。
@@ -621,7 +787,7 @@ fn primary_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> (bool, egui::
 
 /// 暂停/继续按钮。用矢量图标而不是文案，避免新增只在当前语言可用的字符串；
 /// 与全局 Space 快捷键走同一个 [`ScrollAction::TogglePause`]。
-fn pause_button(ui: &mut egui::Ui, theme: &Theme, paused: bool) -> (bool, egui::Rect) {
+fn pause_button(ui: &mut egui::Ui, theme: &Theme, face: PauseFace) -> (bool, egui::Rect) {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(42.0, 30.0), egui::Sense::click());
     let fill = if response.hovered() {
         theme.surface_hover
@@ -636,6 +802,7 @@ fn pause_button(ui: &mut egui::Ui, theme: &Theme, paused: bool) -> (bool, egui::
         Stroke::new(1.0, theme.outline),
         StrokeKind::Inside,
     );
+    let paused = face == PauseFace::Paused;
     let color = if paused {
         theme.accent
     } else {

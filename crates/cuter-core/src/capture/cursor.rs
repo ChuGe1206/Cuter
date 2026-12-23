@@ -366,7 +366,10 @@ impl Drop for IconInfo {
             }
             // SAFETY: 位图由 GetIconInfo 新建，本结构体是它的唯一所有者，
             // 因此只会删除一次；调用方已在删除前读完像素。
-            let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
+            // 有意忽略：Drop 无法补救，删除失败只会泄漏一个位图句柄。
+            if !unsafe { DeleteObject(HGDIOBJ(bitmap.0)) }.as_bool() {
+                log::debug!("释放光标位图失败（忽略）");
+            }
         }
     }
 }
@@ -407,10 +410,24 @@ fn read_bitmap_bgra(bitmap: HBITMAP, size: Size) -> Result<Vec<u8>> {
     let mut buffer = vec![0u8; size.rgba_len()];
     let dc = MemoryDc::create()?;
 
-    let mut lines = get_dibits(&dc, bitmap, size, &mut bmi, &mut buffer, true);
+    let mut lines = get_dibits(DibRequest {
+        dc: &dc,
+        bitmap,
+        size,
+        bmi: &mut bmi,
+        buffer: &mut buffer,
+        selection: BitmapSelection::Selected,
+    });
     if lines == 0 {
         log::debug!("位图选入 DC 后 GetDIBits 失败（文档不允许该用法），改为不选入重试");
-        lines = get_dibits(&dc, bitmap, size, &mut bmi, &mut buffer, false);
+        lines = get_dibits(DibRequest {
+            dc: &dc,
+            bitmap,
+            size,
+            bmi: &mut bmi,
+            buffer: &mut buffer,
+            selection: BitmapSelection::Unselected,
+        });
     }
     if lines == 0 {
         return Err(Error::Win32 {
@@ -440,21 +457,42 @@ fn target_bmi(size: Size) -> BITMAPINFO {
     bmi
 }
 
-/// 调用一次 `GetDIBits` 并返回它报告的扫描行数（0 表示失败）。
+/// 调用 `GetDIBits` 时位图是否先被选入 DC。
 #[cfg(windows)]
-fn get_dibits(
-    dc: &MemoryDc,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BitmapSelection {
+    /// 先按常见示例把位图选入 DC 再读（MSDN 不推荐该用法）。
+    Selected,
+    /// 不把位图选入 DC（MSDN 要求的用法）。
+    Unselected,
+}
+
+/// 一次 `GetDIBits` 调用所需的输入。
+#[cfg(windows)]
+struct DibRequest<'a> {
+    dc: &'a MemoryDc,
     bitmap: HBITMAP,
     size: Size,
-    bmi: &mut BITMAPINFO,
-    buffer: &mut [u8],
-    selected: bool,
-) -> i32 {
+    bmi: &'a mut BITMAPINFO,
+    buffer: &'a mut [u8],
+    selection: BitmapSelection,
+}
+
+/// 调用一次 `GetDIBits` 并返回它报告的扫描行数（0 表示失败）。
+#[cfg(windows)]
+fn get_dibits(request: DibRequest<'_>) -> i32 {
+    let DibRequest {
+        dc,
+        bitmap,
+        size,
+        bmi,
+        buffer,
+        selection,
+    } = request;
     // guard 必须绑到具名变量上才能活到函数末尾（`let _ =` 会立刻释放）。
-    let _selection = if selected {
-        SelectedObject::select(dc.0, bitmap)
-    } else {
-        None
+    let _selection = match selection {
+        BitmapSelection::Selected => SelectedObject::select(dc.0, bitmap),
+        BitmapSelection::Unselected => None,
     };
     // SAFETY: buffer 长度恰为 w*h*4（32bpp 无行填充）；bmi 已描述好目标格式；
     // bitmap 由 IconInfo 持有，在本函数返回前一直有效。
@@ -495,7 +533,10 @@ impl MemoryDc {
 impl Drop for MemoryDc {
     fn drop(&mut self) {
         // SAFETY: 句柄由 CreateCompatibleDC 创建，本结构体独占所有权、只会删除一次。
-        let _ = unsafe { DeleteDC(self.0) };
+        // 有意忽略：Drop 无法补救，删除失败只会泄漏一个 DC。
+        if !unsafe { DeleteDC(self.0) }.as_bool() {
+            log::debug!("释放光标内存 DC 失败（忽略）");
+        }
     }
 }
 
@@ -531,7 +572,11 @@ impl Drop for SelectedObject {
     fn drop(&mut self) {
         // SAFETY: dc 在本结构体存活期间保持有效；previous 正是它原本持有的 GDI
         // 对象（CreateCompatibleDC 出来的 DC 初始持有 1x1 单色位图，不会是空句柄）。
-        let _ = unsafe { SelectObject(self.dc, self.previous) };
+        // 有意忽略：Drop 无法补救，还原失败只会让 DC 继续持有旧对象直到被删除。
+        let restored = unsafe { SelectObject(self.dc, self.previous) };
+        if restored.is_invalid() {
+            log::debug!("还原光标 DC 旧对象失败（忽略）");
+        }
     }
 }
 
@@ -1347,14 +1392,21 @@ mod tests {
             .expect("GetObjectW 不应失败")
             .expect("颜色位图必然有尺寸");
         let dc = MemoryDc::create().expect("CreateCompatibleDC 不应失败");
-        let read = |selected: bool| {
+        let read = |selection: BitmapSelection| {
             let mut bmi = target_bmi(size);
             let mut buffer = vec![0u8; size.rgba_len()];
-            let lines = get_dibits(&dc, icon.color(), size, &mut bmi, &mut buffer, selected);
+            let lines = get_dibits(DibRequest {
+                dc: &dc,
+                bitmap: icon.color(),
+                size,
+                bmi: &mut bmi,
+                buffer: &mut buffer,
+                selection,
+            });
             (lines, buffer)
         };
-        let (selected_lines, selected_bytes) = read(true);
-        let (plain_lines, plain_bytes) = read(false);
+        let (selected_lines, selected_bytes) = read(BitmapSelection::Selected);
+        let (plain_lines, plain_bytes) = read(BitmapSelection::Unselected);
 
         println!(
             "GetDIBits 证据（{}x{}）：选入 DC 返回 {selected_lines} 行，不选入返回 {plain_lines} 行，\

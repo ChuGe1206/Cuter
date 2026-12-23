@@ -22,6 +22,14 @@
 
 ## 最近几个版本
 
+### 0.1.84 紧凑 root-host 托盘菜单、CI 门禁实测与规范存量拆分
+
+- 托盘菜单不再 deferred；248×306 紧凑面板借用根窗口 cloak-reveal-focus，保留全部动作。
+- CI 修复：develop 触发、MSRV 1.95、cargo-deny private/license、i18n 提取顺序+UTF8；run 51353070914 全绿。
+- 规范存量：core 超长函数清零、bool/let_ 清零（FFI 例外）；UI 全模块与 app.rs 大函数批量拆分；剩余 app 存量登记。
+验证：488 passed / 0 failed / 11 ignored；clippy -D warnings、fmt --check 通过；i18n 483/499/0；
+真实 debug `--tray-menu`：310×383 物理窗口、点击设置成功、Esc 恢复可见设置窗、托盘模式隐藏。
+
 ### 0.1.83 代码规范落地：fmt/文档/门禁/root-host 新代码整改（无行为变更）
 
 - `docs/CODE-STANDARDS-COMPLIANCE.md` 台账 + RE-001..008；root-host bool→枚举、状态枚举化、Win32 返回值

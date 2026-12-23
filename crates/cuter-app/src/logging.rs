@@ -284,6 +284,12 @@ struct RollingFile {
     state: Mutex<RollingState>,
 }
 
+/// 日志文件大小与保留数量限制（打包参数避免 5 个位置参数）。
+struct RollingLimits {
+    max_bytes: u64,
+    keep: u32,
+}
+
 struct RollingState {
     dir: PathBuf,
     path: PathBuf,
@@ -293,14 +299,14 @@ struct RollingState {
 
 impl RollingFile {
     /// `file` 只用于打开阶段确认路径可写；后续每次写入都重新打开，不保留这个句柄。
-    fn from_file(dir: PathBuf, path: PathBuf, file: File, max_bytes: u64, keep: u32) -> Self {
+    fn from_file(dir: PathBuf, path: PathBuf, file: File, limits: RollingLimits) -> Self {
         drop(file);
         Self {
             state: Mutex::new(RollingState {
                 dir,
                 path,
-                max_bytes,
-                keep,
+                max_bytes: limits.max_bytes,
+                keep: limits.keep,
             }),
         }
     }
@@ -436,8 +442,15 @@ fn open_log_file() -> Option<(PathBuf, RollingFile)> {
     }
     match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(file) => {
-            let rolling =
-                RollingFile::from_file(dir, path.clone(), file, MAX_LOG_BYTES, KEEP_FILES);
+            let rolling = RollingFile::from_file(
+                dir,
+                path.clone(),
+                file,
+                RollingLimits {
+                    max_bytes: MAX_LOG_BYTES,
+                    keep: KEEP_FILES,
+                },
+            );
             // `_lock` 到这里才释放；随后构造的 RollingFile 每次写入都会重新取锁并重开文件。
             drop(_lock);
             Some((path, rolling))
@@ -613,7 +626,15 @@ mod tests {
             .append(true)
             .open(&path)
             .unwrap();
-        let mut writer = RollingFile::from_file(dir.clone(), path.clone(), file, 8, 3);
+        let mut writer = RollingFile::from_file(
+            dir.clone(),
+            path.clone(),
+            file,
+            RollingLimits {
+                max_bytes: 8,
+                keep: 3,
+            },
+        );
 
         std::io::Write::write_all(&mut writer, b"1234").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"1234");
@@ -637,7 +658,15 @@ mod tests {
         std::fs::write(dir.join("cuter.log.1"), b"older-one").unwrap();
         std::fs::create_dir(dir.join("cuter.log.2")).unwrap();
         let file = OpenOptions::new().append(true).open(&path).unwrap();
-        let mut writer = RollingFile::from_file(dir.clone(), path.clone(), file, 4, 3);
+        let mut writer = RollingFile::from_file(
+            dir.clone(),
+            path.clone(),
+            file,
+            RollingLimits {
+                max_bytes: 4,
+                keep: 3,
+            },
+        );
 
         // 写前滚动失败：保留句柄重新打开旧 base 继续追加，不丢这条日志、不覆盖 .1。
         std::io::Write::write_all(&mut writer, b"!").unwrap();
@@ -680,7 +709,8 @@ mod tests {
                     .append(true)
                     .open(&path)
                     .unwrap();
-                let mut writer = RollingFile::from_file(dir, path, file, max_bytes, keep);
+                let mut writer =
+                    RollingFile::from_file(dir, path, file, RollingLimits { max_bytes, keep });
                 for index in 0..8u32 {
                     // 每条记录固定 5 字节；8 条正好 40 字节，等于一个阈值。
                     let line = format!("{prefix}{index:03}\n");

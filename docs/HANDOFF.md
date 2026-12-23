@@ -5884,3 +5884,34 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
 台账仍 **141 项：131 已修复、10 待后续**。release/zip/setup 见 BUG-AUDIT 4.16。
 
 ---
+
+## 108. 0.1.84：紧凑 root-host 托盘菜单、CI 实测修复与规范存量拆分（2026-12-23）
+
+- **CI**：push 触发 [develop, main, master]；run 51343266259（07d25e3）fmt/audit 成功，MSRV/deny 失败；
+  修复：rust-version/MSRV=1.95（egui/eframe 0.36.2 要求）、三 crate `publish=false` + cargo-deny
+  private ignore + license allow 补 0BSD/OFL-1.1/Ubuntu-font-1.0；本地 cargo-deny 0.22.3 离线
+  licenses/bans/sources ok。run 51349982985（bd17a94）fmt/msrv/audit/deny 均 success，windows 仅
+  i18n step 失败（CI 干净检出未先 extract_keys + 中文输出 cp1252）；ci.yml 先 extract_keys 再 en_table，
+  PYTHONUTF8=1，两脚本 stdout reconfigure utf-8。run **51353070914**（41e5cd7）五个 job **全 success**。
+- **托盘重做**：删除 tray deferred 视口/闭包/builder/id/focused；TrayPanel 248×306（旧约300×436），
+  无 header/分组标题；10 个动作与快捷键不变。宿主把根窗口 cloak→show→首帧 ui→Painted→uncloak+焦点→Revealed；
+  收尾恢复几何/标题/WndProc；Configured restore_visible 时恢复设置窗，否则隐藏；Capture/CaptureMonitor/Quit LeaveHidden。
+  根 min 240×300，设置页动态守 560×416。真实 debug 125%：物理窗 310×383；点击设置成功、Esc 托盘模式隐藏、
+  设置可见+第二实例 --tray-menu 后 Esc 恢复设置窗（同 HWND）。旧翻译“其他”“版本 {}”已从 Rust 表与 Python EN 源移除，
+  i18n keys 483 / entries 499 / MISSING 0。
+- **规范存量第一大批（3 个子任务）**：
+  - core 14 文件：超长函数清零（JSON `value` 递归解析约52行与 WinHTTP FFI 声明为本轮后扫描剩余/例外；FFI 5 个超参声明 Rule-Exception）；
+    bool 清零；生产 `let _` Result 清零；`HistoryInsert`、`PlainTextMode`、`DibRequest`/`BitmapSelection`、`ConnectRequest` 等；
+    core 212 passed/10 ignored + doctest 1 passed、clippy/fmt 绿。
+  - UI 全模块：toolbar draw_icon 349→按27图标分支拆9族（token 比对全部一致）；overlay/pin/toolbar 的 ui/paint/menu 大函数拆 helper；
+    ToolbarInput、OverlayInit、PointerButtons、OverlayScrollMode、ClickThroughState/RoundedState、MenuIntent/CheckState、
+    TextMark、OcrPanel PlainTextMode 等跨 crate API 已由 root 全部适配；测试 173 passed。
+  - app.rs：declare_viewports 471→24 行，拆 overlay/pin/ocr/history/scroll declarers + log_overlay_first_pass + scroll_panel_input 等；
+    announce_update_outcome、tray_menu_physical_bounds；GeometryFixMode/ControlVisibility/UpdateCheckTrigger/DeferredWindows/
+    PinOpenRequest；app tests 96 passed/1 ignored。icon::OutlineShape、logging::RollingLimits 也去掉 5–6 参。
+  - 剩余：app.rs 约 35 个 >50 行函数（logic/paint_control/new_with/declare_pin_viewports/section_* 等）、若干 settings/nav 参数与
+    生产 `let _`；desktop/main/save_dialog 等大函数/参数；部分绘图与配置数值字面量。目标保持 active，不计为全部清零。
+- 验证（0.1.84）：`cargo test --workspace --offline` **488 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt --check 通过；
+  docs/audit/i18n 见 BUG-AUDIT 4.17。debug tray 实机测试通过。
+
+---

@@ -104,8 +104,11 @@ impl Config {
     #[must_use]
     pub fn load() -> Self {
         let (config, recovery) = Self::load_with_recovery();
-        if let Some(recovery) = recovery {
-            let _ = RECOVERY.set(recovery);
+        if let Some(recovery) = recovery
+            && let Err(existing) = RECOVERY.set(recovery)
+        {
+            // 进程内只保留第一次回退记录，后续回退不覆盖界面提示。
+            log::debug!("已存在配置回退记录，忽略后续回退：{}", existing.error);
         }
         config
     }
@@ -220,8 +223,30 @@ fn portable_root(dir: &Path) -> Option<PathBuf> {
         .then(|| dir.to_path_buf())
 }
 
-/// 原子写入：先写同目录下的唯一临时文件，落盘后再 `rename` 覆盖目标。
-///
+/// 清理失败路径留下的临时/备份文件；删不掉只记 debug，不覆盖原始错误。
+fn discard_file(path: &Path) {
+    if let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::debug!("清理临时文件失败（{}）：{err}", path.display());
+    }
+}
+
+/// 原子 rename 遇到瞬时冲突时的最大尝试次数。
+const RENAME_MAX_ATTEMPTS: u32 = 80;
+/// 前多少次尝试立即重试、不等待（之后每次多等 1 ms）。
+const RENAME_BACKOFF_GRACE_ATTEMPTS: u32 = 7;
+/// 单次重试等待的上限（毫秒）。
+const RENAME_BACKOFF_MAX_MS: u32 = 8;
+/// Win32 `ERROR_ACCESS_DENIED`。
+const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
+/// Win32 `ERROR_SHARING_VIOLATION`。
+const WIN32_ERROR_SHARING_VIOLATION: i32 = 32;
+/// Win32 `ERROR_LOCK_VIOLATION`。
+const WIN32_ERROR_LOCK_VIOLATION: i32 = 33;
+/// 生成唯一临时/备份文件名时的最大尝试次数。
+const MAX_UNIQUE_NAME_ATTEMPTS: u32 = 1_000;
+
 /// 为什么不能直接 `fs::write`：配置是**每次退出**、每次改设置都会重写的。直接覆写意味着
 /// "写到一半断电 / 被杀进程"会留下半个文件——虽然 [`Config::load`] 会把损坏的配置备份并
 /// 回退默认值（程序仍然起得来），但用户所有设置会一起丢。`rename` 在同一个卷上是原子的
@@ -247,19 +272,20 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
     if result.is_err() {
         // 失败时别把临时文件留在用户目录里；删不掉也无所谓。
-        let _ = std::fs::remove_file(&tmp);
+        discard_file(&tmp);
     }
     result
 }
 
 /// 只在 Windows 的瞬时共享冲突上重试 `rename`；每次重试都复用并保留同一个已落盘的临时文件。
 fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
-    const MAX_ATTEMPTS: u32 = 80;
-    for attempt in 0..MAX_ATTEMPTS {
+    for attempt in 0..RENAME_MAX_ATTEMPTS {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(err) if attempt + 1 < MAX_ATTEMPTS && is_transient_rename_conflict(&err) => {
-                let backoff_ms = attempt.saturating_sub(7).min(8);
+            Err(err) if attempt + 1 < RENAME_MAX_ATTEMPTS && is_transient_rename_conflict(&err) => {
+                let backoff_ms = attempt
+                    .saturating_sub(RENAME_BACKOFF_GRACE_ATTEMPTS)
+                    .min(RENAME_BACKOFF_MAX_MS);
                 if backoff_ms == 0 {
                     std::thread::yield_now();
                 } else {
@@ -283,7 +309,14 @@ fn is_transient_rename_conflict(err: &std::io::Error) -> bool {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
             return true;
         }
-        matches!(err.raw_os_error(), Some(5 | 32 | 33))
+        matches!(
+            err.raw_os_error(),
+            Some(
+                WIN32_ERROR_ACCESS_DENIED
+                    | WIN32_ERROR_SHARING_VIOLATION
+                    | WIN32_ERROR_LOCK_VIOLATION
+            )
+        )
     }
     #[cfg(not(windows))]
     {
@@ -308,7 +341,7 @@ fn create_unique_temp_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::Fi
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    for _ in 0..1_000 {
+    for _ in 0..MAX_UNIQUE_NAME_ATTEMPTS {
         let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let mut temp_name = file_name.to_os_string();
         temp_name.push(format!(".{pid}.{sequence}.{stamp}.tmp"));
@@ -1969,7 +2002,7 @@ fn backup_corrupt_config(path: &Path) -> std::io::Result<PathBuf> {
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    for attempt in 0..1_000_u32 {
+    for attempt in 0..MAX_UNIQUE_NAME_ATTEMPTS {
         let mut backup_name = file_name.to_os_string();
         backup_name.push(format!(".broken-{stamp}-{pid}"));
         if attempt > 0 {
@@ -1989,11 +2022,11 @@ fn backup_corrupt_config(path: &Path) -> std::io::Result<PathBuf> {
         })();
         drop(file);
         if let Err(err) = written {
-            let _ = std::fs::remove_file(&backup_path);
+            discard_file(&backup_path);
             return Err(err);
         }
         if let Err(err) = std::fs::remove_file(path) {
-            let _ = std::fs::remove_file(&backup_path);
+            discard_file(&backup_path);
             return Err(err);
         }
         return Ok(backup_path);

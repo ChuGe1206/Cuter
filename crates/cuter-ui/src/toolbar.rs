@@ -19,7 +19,9 @@ use egui::{
 use cuter_core::config::ToolKind;
 
 use crate::annotate::{PALETTE, ToolSettings};
-use crate::menu_style::{ROW_HEIGHT, TEXT_LEFT, checkbox, divider, hover_fill, keycap};
+use crate::menu_style::{
+    CheckState, MenuIntent, ROW_HEIGHT, TEXT_LEFT, checkbox, divider, hover_fill, keycap,
+};
 use crate::theme::{Theme, metrics};
 
 /// 工具条上的一次交互。
@@ -291,201 +293,289 @@ pub fn position(anchor: Rect, size: Vec2, screen: Rect) -> Pos2 {
     Pos2::new(x.round(), y.round())
 }
 
-/// 渲染工具条。返回本帧发生的交互（每帧最多一个）。
-pub fn show(
-    ctx: &egui::Context,
-    state: &mut ToolbarState,
-    theme: &Theme,
-    anchor: Rect,
-    screen: Rect,
-) -> Option<ToolbarAction> {
-    let narrow = is_narrow_layout(screen);
-    let size = desired_size_for(screen);
-    let origin = position(anchor, size, screen);
+/// 渲染工具条所需的上下文。
+pub struct ToolbarInput<'a> {
+    /// egui 上下文。
+    pub ctx: &'a egui::Context,
+    /// 当前主题。
+    pub theme: &'a Theme,
+    /// 选区（或锚点）矩形，工具条紧贴它出现。
+    pub anchor: Rect,
+    /// 可用屏幕范围（虚拟桌面原点可能为负）。
+    pub screen: Rect,
+}
 
-    let mut action: Option<ToolbarAction> = None;
-    // 记录颜色/线宽/更多按钮的位置，供弹窗与「点击外部关闭」使用
-    let mut color_btn: Option<Rect> = None;
-    let mut width_btn: Option<Rect> = None;
-    let mut more_btn: Option<Rect> = None;
-    #[cfg(test)]
-    let mut snapshot = ToolbarLayoutSnapshot {
-        narrow,
-        ..ToolbarLayoutSnapshot::default()
-    };
+/// 样式组（颜色 / 线宽 / 更多）按钮的命中矩形。
+#[derive(Clone, Copy, Default)]
+struct ToolbarButtons {
+    color: Option<Rect>,
+    width: Option<Rect>,
+    more: Option<Rect>,
+}
 
-    let _area_result = Area::new(Id::new("cuter-toolbar"))
-        .order(Order::Foreground)
-        .fixed_pos(origin)
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(theme.surface.gamma_multiply(0.82))
-                .stroke(Stroke::new(1.0, theme.outline))
-                .corner_radius(CornerRadius::same(metrics::CORNER))
-                .inner_margin(Margin::same(metrics::PADDING as i8))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    if narrow {
-                        // 窄屏：第一行全部标注工具（10×34=340）；第二行样式/历史/完成。
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::ZERO;
-                            let _tools = draw_tool_buttons(ui, theme, state, &mut action);
-                            #[cfg(test)]
-                            {
-                                snapshot.tools = _tools;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::ZERO;
-                            let style = draw_style_buttons(ui, theme, state);
-                            color_btn = style[0];
-                            width_btn = style[1];
-                            more_btn = style[2];
-                            separator(ui, theme);
-                            let _history = draw_history_buttons(ui, theme, state, &mut action);
-                            #[cfg(test)]
-                            {
-                                snapshot.undo = _history[0];
-                                snapshot.redo = _history[1];
-                            }
-                            separator(ui, theme);
-                            let _done = draw_done_button(ui, theme, state, &mut action);
-                            #[cfg(test)]
-                            {
-                                snapshot.done = _done;
-                            }
-                        });
-                    } else {
-                        // 常规屏：保持设计稿的单行：工具 | 样式 | 历史 | 完成。
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::ZERO;
-                            let _tools = draw_tool_buttons(ui, theme, state, &mut action);
-                            #[cfg(test)]
-                            {
-                                snapshot.tools = _tools;
-                            }
-                            separator(ui, theme);
-                            let style = draw_style_buttons(ui, theme, state);
-                            color_btn = style[0];
-                            width_btn = style[1];
-                            more_btn = style[2];
-                            separator(ui, theme);
-                            let _history = draw_history_buttons(ui, theme, state, &mut action);
-                            #[cfg(test)]
-                            {
-                                snapshot.undo = _history[0];
-                                snapshot.redo = _history[1];
-                            }
-                            separator(ui, theme);
-                            let _done = draw_done_button(ui, theme, state, &mut action);
-                            #[cfg(test)]
-                            {
-                                snapshot.done = _done;
-                            }
-                            if state.busy.is_some()
-                                && let Some(label) = &state.busy
-                            {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .color(theme.on_surface_dim)
-                                        .size(13.0),
-                                );
-                            }
-                        });
-                    }
-                });
-        });
-    #[cfg(test)]
-    {
-        snapshot.area = Some(_area_result.response.rect);
-        state.last_layout = snapshot;
+impl ToolbarButtons {
+    /// 三个按钮按设计稿顺序排成数组，供点击命中判定使用。
+    fn as_array(self) -> [Option<Rect>; 3] {
+        [self.color, self.width, self.more]
     }
-    #[cfg(not(test))]
-    let _ = &_area_result;
+}
 
-    // ---- 弹窗 ----
-    let mut popup_rect: Option<Rect> = None;
-    if state.show_color_popup
-        && let Some(rect) = color_btn
-    {
-        let (picked, area) = color_popup(ctx, state, theme, rect, screen);
-        popup_rect = Some(area);
+/// 弹层定位与绘制共享的上下文。
+#[derive(Clone, Copy)]
+struct PopupContext<'a> {
+    ctx: &'a egui::Context,
+    theme: &'a Theme,
+    screen: Rect,
+}
+
+/// 点击落点所在的图层类别。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClickLayer {
+    /// 位于 Foreground 弹层上（egui 自开的内层取色 Popup 也在此层）。
+    Foreground,
+    /// 其他图层。
+    Other,
+}
+
+/// 工具条本体一次的渲染上下文。
+struct ToolbarBar<'a, 'b> {
+    ctx: &'a egui::Context,
+    theme: &'a Theme,
+    narrow: bool,
+    origin: Pos2,
+    state: &'b mut ToolbarState,
+    action: &'b mut Option<ToolbarAction>,
+    #[cfg(test)]
+    snapshot: ToolbarLayoutSnapshot,
+}
+
+impl ToolbarBar<'_, '_> {
+    /// 绘制工具条外框与内容，返回样式组按钮的命中矩形。
+    fn show(mut self) -> ToolbarButtons {
+        let mut buttons = ToolbarButtons::default();
+        let area = Area::new(Id::new("cuter-toolbar"))
+            .order(Order::Foreground)
+            .fixed_pos(self.origin)
+            .show(self.ctx, |ui| {
+                Frame::new()
+                    .fill(self.theme.surface.gamma_multiply(0.82))
+                    .stroke(Stroke::new(1.0, self.theme.outline))
+                    .corner_radius(CornerRadius::same(metrics::CORNER))
+                    .inner_margin(Margin::same(metrics::PADDING as i8))
+                    .show(ui, |ui| {
+                        self.content(ui, &mut buttons);
+                    });
+            });
         #[cfg(test)]
         {
-            state.last_layout.color = color_btn;
-            state.last_layout.width = width_btn;
-            state.last_layout.more = more_btn;
-            state.last_layout.popup = Some(area);
+            self.snapshot.area = Some(area.response.rect);
+            self.state.last_layout = self.snapshot;
         }
+        #[cfg(not(test))]
+        drop(area);
+        buttons
+    }
+
+    /// 按单行/两行模式绘制按钮组。
+    fn content(&mut self, ui: &mut egui::Ui, buttons: &mut ToolbarButtons) {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        if self.narrow {
+            self.narrow_content(ui, buttons);
+        } else {
+            self.wide_content(ui, buttons);
+        }
+    }
+
+    /// 窄屏两行：第一行全部标注工具（10×34=340），第二行样式/历史/完成。
+    fn narrow_content(&mut self, ui: &mut egui::Ui, buttons: &mut ToolbarButtons) {
+        let theme = self.theme;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let _tools = draw_tool_buttons(ui, theme, &*self.state, &mut *self.action);
+            #[cfg(test)]
+            {
+                self.snapshot.tools = _tools;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let style = draw_style_buttons(ui, theme, &mut *self.state);
+            *buttons = ToolbarButtons {
+                color: style[0],
+                width: style[1],
+                more: style[2],
+            };
+            separator(ui, theme);
+            let _history = draw_history_buttons(ui, theme, &*self.state, &mut *self.action);
+            #[cfg(test)]
+            {
+                self.snapshot.undo = _history[0];
+                self.snapshot.redo = _history[1];
+            }
+            separator(ui, theme);
+            let _done = draw_done_button(ui, theme, &*self.state, &mut *self.action);
+            #[cfg(test)]
+            {
+                self.snapshot.done = _done;
+            }
+        });
+    }
+
+    /// 常规屏：保持设计稿的单行：工具 | 样式 | 历史 | 完成。
+    fn wide_content(&mut self, ui: &mut egui::Ui, buttons: &mut ToolbarButtons) {
+        let theme = self.theme;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let _tools = draw_tool_buttons(ui, theme, &*self.state, &mut *self.action);
+            #[cfg(test)]
+            {
+                self.snapshot.tools = _tools;
+            }
+            separator(ui, theme);
+            let style = draw_style_buttons(ui, theme, &mut *self.state);
+            *buttons = ToolbarButtons {
+                color: style[0],
+                width: style[1],
+                more: style[2],
+            };
+            separator(ui, theme);
+            let _history = draw_history_buttons(ui, theme, &*self.state, &mut *self.action);
+            #[cfg(test)]
+            {
+                self.snapshot.undo = _history[0];
+                self.snapshot.redo = _history[1];
+            }
+            separator(ui, theme);
+            let _done = draw_done_button(ui, theme, &*self.state, &mut *self.action);
+            #[cfg(test)]
+            {
+                self.snapshot.done = _done;
+            }
+            if let Some(label) = &self.state.busy {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(label)
+                        .color(theme.on_surface_dim)
+                        .size(13.0),
+                );
+            }
+        });
+    }
+}
+
+/// 渲染工具条。返回本帧发生的交互（每帧最多一个）。
+pub fn show(input: ToolbarInput<'_>, state: &mut ToolbarState) -> Option<ToolbarAction> {
+    let narrow = is_narrow_layout(input.screen);
+    let size = desired_size_for(input.screen);
+    let origin = position(input.anchor, size, input.screen);
+    let mut action: Option<ToolbarAction> = None;
+    let buttons = ToolbarBar {
+        ctx: input.ctx,
+        theme: input.theme,
+        narrow,
+        origin,
+        state: &mut *state,
+        action: &mut action,
+        #[cfg(test)]
+        snapshot: ToolbarLayoutSnapshot {
+            narrow,
+            ..ToolbarLayoutSnapshot::default()
+        },
+    }
+    .show();
+
+    let frame = PopupContext {
+        ctx: input.ctx,
+        theme: input.theme,
+        screen: input.screen,
+    };
+    let (popup_action, popup_rect) = show_popups(&frame, state, buttons);
+    if let Some(picked) = popup_action {
+        action = Some(picked);
+    }
+    #[cfg(test)]
+    record_buttons(state, buttons, popup_rect);
+    close_popups_on_outside_click(&frame, state, buttons, popup_rect);
+
+    // 状态提示条（画在工具条上方，不参与宽度计算）
+    if let Some(status) = state.status.clone() {
+        status_label(input.ctx, input.theme, origin, &status);
+    }
+    action
+}
+
+#[cfg(test)]
+/// 记下本帧样式按钮与弹层的命中矩形，供布局回归测试断言。
+fn record_buttons(state: &mut ToolbarState, buttons: ToolbarButtons, popup_rect: Option<Rect>) {
+    state.last_layout.color = buttons.color;
+    state.last_layout.width = buttons.width;
+    state.last_layout.more = buttons.more;
+    state.last_layout.popup = popup_rect;
+}
+
+/// 依次渲染当前打开的弹层，返回本帧动作与最后一个弹层的外框。
+fn show_popups(
+    frame: &PopupContext<'_>,
+    state: &mut ToolbarState,
+    buttons: ToolbarButtons,
+) -> (Option<ToolbarAction>, Option<Rect>) {
+    let mut action = None;
+    let mut popup_rect = None;
+    if state.show_color_popup
+        && let Some(rect) = buttons.color
+    {
+        let (picked, area) = color_popup(frame, state, rect);
+        popup_rect = Some(area);
         if let Some(color) = picked {
             action = Some(ToolbarAction::SetColor(color));
         }
     }
     if state.show_width_popup
-        && let Some(rect) = width_btn
+        && let Some(rect) = buttons.width
     {
-        let (picked, area) = tool_options_popup(ctx, state, theme, rect, screen);
+        let (picked, area) = tool_options_popup(frame, state, rect);
         popup_rect = Some(area);
-        #[cfg(test)]
-        {
-            state.last_layout.color = color_btn;
-            state.last_layout.width = width_btn;
-            state.last_layout.more = more_btn;
-            state.last_layout.popup = Some(area);
-        }
-        if let Some(a) = picked {
-            action = Some(a);
+        if let Some(picked) = picked {
+            action = Some(picked);
         }
     }
     if state.show_more_popup
-        && let Some(rect) = more_btn
+        && let Some(rect) = buttons.more
     {
-        let (picked, area) = more_popup(ctx, state, theme, rect, screen);
+        let (picked, area) = more_popup(frame, state, rect);
         popup_rect = Some(area);
-        #[cfg(test)]
-        {
-            state.last_layout.color = color_btn;
-            state.last_layout.width = width_btn;
-            state.last_layout.more = more_btn;
-            state.last_layout.popup = Some(area);
-        }
-        if let Some(a) = picked {
-            action = Some(a);
+        if let Some(picked) = picked {
+            action = Some(picked);
         }
     }
-    #[cfg(test)]
-    {
-        state.last_layout.color = color_btn;
-        state.last_layout.width = width_btn;
-        state.last_layout.more = more_btn;
-    }
+    (action, popup_rect)
+}
 
-    // 点击弹窗与按钮之外的位置关闭弹窗。完整取色器是 egui 自己开的**内层 Popup**
-    // （另一个 Foreground Area，通常比外层取色弹窗更大）；只看外层 rect 会把点色盘/
-    // 滑块误判为 outside。因此指针位于任一 Foreground 弹层上也属于工具条内部。
-    if state.any_popup_open() && ctx.input(|i| i.pointer.any_click()) {
-        let pointer = ctx.input(|i| i.pointer.interact_pos());
-        let on_foreground_layer = pointer
-            .and_then(|p| ctx.layer_id_at(p))
-            .is_some_and(|layer| layer.order == Order::Foreground);
-        let inside = popup_click_belongs_to_toolbar(
-            pointer,
-            &[color_btn, width_btn, more_btn],
-            popup_rect,
-            on_foreground_layer,
-        );
-        if !inside {
-            state.close_popups();
-        }
+/// 点击弹窗与按钮之外的位置关闭弹窗。完整取色器是 egui 自己开的**内层 Popup**
+/// （另一个 Foreground Area，通常比外层取色弹窗更大）；只看外层 rect 会把点色盘/
+/// 滑块误判为 outside。因此指针位于任一 Foreground 弹层上也属于工具条内部。
+fn close_popups_on_outside_click(
+    frame: &PopupContext<'_>,
+    state: &mut ToolbarState,
+    buttons: ToolbarButtons,
+    popup_rect: Option<Rect>,
+) {
+    if !state.any_popup_open() || !frame.ctx.input(|i| i.pointer.any_click()) {
+        return;
     }
-
-    // 状态提示条（画在工具条上方，不参与宽度计算）
-    if let Some(status) = state.status.clone() {
-        status_label(ctx, theme, origin, &status);
+    let pointer = frame.ctx.input(|i| i.pointer.interact_pos());
+    let on_foreground_layer = pointer
+        .and_then(|p| frame.ctx.layer_id_at(p))
+        .is_some_and(|layer| layer.order == Order::Foreground);
+    let layer = if on_foreground_layer {
+        ClickLayer::Foreground
+    } else {
+        ClickLayer::Other
+    };
+    let inside = popup_click_belongs_to_toolbar(pointer, &buttons.as_array(), popup_rect, layer);
+    if !inside {
+        state.close_popups();
     }
-
-    action
 }
 
 /// 组 1：全部标注工具按钮，返回各自最终命中矩形。
@@ -514,7 +604,18 @@ fn draw_tool_buttons(
             tr!("数字键"),
             key_hint
         );
-        let response = icon_button(ui, theme, icon, active, true, &tip);
+        let response = icon_button(
+            ui,
+            theme,
+            IconButton {
+                icon,
+                state: IconButtonState {
+                    active,
+                    enabled: true,
+                },
+                tooltip: &tip,
+            },
+        );
         rects.push(response.rect);
         if response.clicked() {
             *action = Some(ToolbarAction::SetTool(tool));
@@ -545,7 +646,18 @@ fn draw_style_buttons(
         state.show_width_popup = open;
     }
 
-    let response = icon_button(ui, theme, Icon::Gear, false, true, tr!("更多"));
+    let response = icon_button(
+        ui,
+        theme,
+        IconButton {
+            icon: Icon::Gear,
+            state: IconButtonState {
+                active: false,
+                enabled: true,
+            },
+            tooltip: tr!("更多"),
+        },
+    );
     let more = Some(response.rect);
     if response.clicked() {
         let open = !state.show_more_popup;
@@ -565,10 +677,14 @@ fn draw_history_buttons(
     let response = icon_button(
         ui,
         theme,
-        Icon::Undo,
-        false,
-        state.can_undo,
-        tr!("撤销 (Ctrl+Z)"),
+        IconButton {
+            icon: Icon::Undo,
+            state: IconButtonState {
+                active: false,
+                enabled: state.can_undo,
+            },
+            tooltip: tr!("撤销 (Ctrl+Z)"),
+        },
     );
     let undo = Some(response.rect);
     if response.clicked() {
@@ -577,10 +693,14 @@ fn draw_history_buttons(
     let response = icon_button(
         ui,
         theme,
-        Icon::Redo,
-        false,
-        state.can_redo,
-        tr!("重做 (Ctrl+Y)"),
+        IconButton {
+            icon: Icon::Redo,
+            state: IconButtonState {
+                active: false,
+                enabled: state.can_redo,
+            },
+            tooltip: tr!("重做 (Ctrl+Y)"),
+        },
     );
     let redo = Some(response.rect);
     if response.clicked() {
@@ -597,7 +717,14 @@ fn draw_done_button(
     action: &mut Option<ToolbarAction>,
 ) -> Option<Rect> {
     let busy = state.busy.is_some();
-    let response = done_button(ui, theme, !busy, tr!("完成 (Enter)"));
+    let response = done_button(
+        ui,
+        theme,
+        DoneButton {
+            enabled: !busy,
+            tooltip: tr!("完成 (Enter)"),
+        },
+    );
     if response.clicked() {
         *action = Some(ToolbarAction::ConfirmDefault);
     }
@@ -608,14 +735,30 @@ fn draw_done_button(
 // 控件
 // ---------------------------------------------------------------------------
 
-fn icon_button(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    icon: Icon,
+/// 图标按钮的外观状态。
+#[derive(Clone, Copy)]
+struct IconButtonState {
+    /// 是否为当前激活项。
     active: bool,
+    /// 是否可点击（禁用时变暗且不响应悬停）。
     enabled: bool,
-    tooltip: &str,
-) -> egui::Response {
+}
+
+/// 图标按钮的规格：图标、外观与悬停提示。
+struct IconButton<'a> {
+    icon: Icon,
+    state: IconButtonState,
+    tooltip: &'a str,
+}
+
+fn icon_button(ui: &mut egui::Ui, theme: &Theme, button: IconButton<'_>) -> egui::Response {
+    let IconButton {
+        icon,
+        state,
+        tooltip,
+    } = button;
+    let active = state.active;
+    let enabled = state.enabled;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(metrics::BUTTON), Sense::click());
     let hovered = enabled && response.hovered();
 
@@ -650,8 +793,15 @@ fn icon_button(
     }
 }
 
+/// “完成”按钮的启用状态与提示。
+struct DoneButton<'a> {
+    enabled: bool,
+    tooltip: &'a str,
+}
+
 /// 工具条上唯一的实心按钮：完成（执行 Enter 对应的默认动作并退出）。
-fn done_button(ui: &mut egui::Ui, theme: &Theme, enabled: bool, tooltip: &str) -> egui::Response {
+fn done_button(ui: &mut egui::Ui, theme: &Theme, button: DoneButton<'_>) -> egui::Response {
+    let DoneButton { enabled, tooltip } = button;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(metrics::BUTTON), Sense::click());
     let hovered = enabled && response.hovered();
 
@@ -785,14 +935,14 @@ fn popup_pos(button: Rect, size: Vec2, screen: Rect) -> Pos2 {
 
 /// 点击是否属于工具条（或其弹层），而不是画布。
 ///
-/// 除了外层弹窗与三个开关按钮的矩形，还必须接受 `on_foreground_layer`：
+/// 除了外层弹窗与三个开关按钮的矩形，还必须接受 [`ClickLayer::Foreground`]：
 /// 完整取色器是 egui 自开的内层 Popup，不在外层 `popup_rect` 里；它位于另一个
 /// Foreground 层上，点色盘/色相滑块时只有这个判据能阻止外层被误关。
 fn popup_click_belongs_to_toolbar(
     pointer: Option<Pos2>,
     toggle_buttons: &[Option<Rect>],
     popup_rect: Option<Rect>,
-    on_foreground_layer: bool,
+    layer: ClickLayer,
 ) -> bool {
     let Some(pointer) = pointer else {
         return false;
@@ -802,76 +952,94 @@ fn popup_click_belongs_to_toolbar(
         .flatten()
         .any(|rect| rect.expand(2.0).contains(pointer))
         || popup_rect.is_some_and(|rect| rect.contains(pointer))
-        || on_foreground_layer
+        || layer == ClickLayer::Foreground
 }
 
 /// 取色弹窗。返回 `(选中的颜色, 弹窗实际矩形)`。
 fn color_popup(
-    ctx: &egui::Context,
+    frame: &PopupContext<'_>,
     state: &mut ToolbarState,
-    theme: &Theme,
     button: Rect,
-    screen: Rect,
 ) -> (Option<Color32>, Rect) {
     // 估计值留出余量（调色板 8×24 + 间距）。实际尺寸在 show 后记住，下一帧按实测定位。
     let nominal = Vec2::new(244.0, 160.0);
-    let size = target_popup_size(state, POPUP_KIND_COLOR, nominal, screen);
+    let size = target_popup_size(state, POPUP_KIND_COLOR, nominal, frame.screen);
     let mut picked = None;
     let area = Area::new(Id::new("cuter-toolbar-popup"))
         .order(Order::Foreground)
-        .fixed_pos(popup_pos(button, size, screen))
-        .show(ctx, |ui| {
-            popup_frame(theme).show(ui, |ui| {
+        .fixed_pos(popup_pos(button, size, frame.screen))
+        .show(frame.ctx, |ui| {
+            popup_frame(frame.theme).show(ui, |ui| {
                 ui.set_width((size.x - POPUP_FRAME_CHROME).max(0.0));
-                let swatch = Vec2::splat(24.0);
-                for row in 0..2 {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::splat(4.0);
-                        for col in 0..8 {
-                            let color = PALETTE[row * 8 + col];
-                            let (rect, response) = ui.allocate_exact_size(swatch, Sense::click());
-                            let selected = state.settings.color == color;
-                            ui.painter().rect_filled(rect, CornerRadius::same(4), color);
-                            ui.painter().rect_stroke(
-                                rect,
-                                CornerRadius::same(4),
-                                Stroke::new(
-                                    if selected { 2.0 } else { 1.0 },
-                                    if selected {
-                                        theme.accent
-                                    } else {
-                                        theme.outline
-                                    },
-                                ),
-                                StrokeKind::Inside,
-                            );
-                            if response.clicked() {
-                                picked = Some(color);
-                            }
-                        }
-                    });
-                }
-                ui.add_space(6.0);
-                // 完整取色器：任意 sRGB 颜色
-                ui.horizontal(|ui| {
-                    let mut rgba = state.settings.color.to_array();
-                    if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
-                        picked = Some(Color32::from_rgba_unmultiplied(
-                            rgba[0], rgba[1], rgba[2], 255,
-                        ));
-                    }
-                    ui.label(
-                        egui::RichText::new(hex_string(state.settings.color))
-                            .color(theme.on_surface_dim)
-                            .monospace()
-                            .size(12.0),
-                    );
-                });
+                color_popup_content(ui, state, frame.theme, &mut picked);
             });
         });
     let actual = area.response.rect;
     remember_popup_size(state, POPUP_KIND_COLOR, actual);
     (picked, actual)
+}
+
+/// 取色弹窗内容：预设色板 + 完整 sRGB 取色器。
+fn color_popup_content(
+    ui: &mut egui::Ui,
+    state: &mut ToolbarState,
+    theme: &Theme,
+    picked: &mut Option<Color32>,
+) {
+    color_palette_grid(ui, theme, state.settings.color, picked);
+    ui.add_space(6.0);
+    // 完整取色器：任意 sRGB 颜色
+    ui.horizontal(|ui| {
+        let mut rgba = state.settings.color.to_array();
+        if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
+            *picked = Some(Color32::from_rgba_unmultiplied(
+                rgba[0], rgba[1], rgba[2], 255,
+            ));
+        }
+        ui.label(
+            egui::RichText::new(hex_string(state.settings.color))
+                .color(theme.on_surface_dim)
+                .monospace()
+                .size(12.0),
+        );
+    });
+}
+
+/// 8×2 预设色板，选中色带强调描边。
+fn color_palette_grid(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    selected_color: Color32,
+    picked: &mut Option<Color32>,
+) {
+    let swatch = Vec2::splat(24.0);
+    for row in 0..2 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+            for col in 0..8 {
+                let color = PALETTE[row * 8 + col];
+                let (rect, response) = ui.allocate_exact_size(swatch, Sense::click());
+                let selected = selected_color == color;
+                ui.painter().rect_filled(rect, CornerRadius::same(4), color);
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(4),
+                    Stroke::new(
+                        if selected { 2.0 } else { 1.0 },
+                        if selected {
+                            theme.accent
+                        } else {
+                            theme.outline
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                if response.clicked() {
+                    *picked = Some(color);
+                }
+            }
+        });
+    }
 }
 
 /// 当前工具的选项弹窗（线宽 / 填充 / 马赛克块 …）。
@@ -892,117 +1060,24 @@ fn color_popup(
 /// 顺带把「改了就丢」修掉：这些改动现在会作为 [`ToolbarAction::SetStyle`] 上报，
 /// 由宿主写回配置——下次打开遮罩还是这套颜色/线宽/块大小。
 fn tool_options_popup(
-    ctx: &egui::Context,
+    frame: &PopupContext<'_>,
     state: &mut ToolbarState,
-    theme: &Theme,
     button: Rect,
-    screen: Rect,
 ) -> (Option<ToolbarAction>, Rect) {
     let tool = state.settings.tool;
     let estimate = tool_options_size(tool);
-    let size = target_popup_size(state, POPUP_KIND_WIDTH, estimate, screen);
+    let size = target_popup_size(state, POPUP_KIND_WIDTH, estimate, frame.screen);
     let mut action = None;
     // 改过的样式在弹窗结束时整包上报一次（避免每拖一下写一次配置）
     let before = state.settings.clone();
 
     let area = Area::new(Id::new("cuter-toolbar-popup"))
         .order(Order::Foreground)
-        .fixed_pos(popup_pos(button, size, screen))
-        .show(ctx, |ui| {
-            popup_frame(theme).show(ui, |ui| {
+        .fixed_pos(popup_pos(button, size, frame.screen))
+        .show(frame.ctx, |ui| {
+            popup_frame(frame.theme).show(ui, |ui| {
                 ui.set_width((size.x - POPUP_FRAME_CHROME).max(0.0));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr(tool.label()))
-                            .color(theme.on_surface)
-                            .size(13.0),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(tool_options_value_text(&state.settings))
-                                .color(theme.on_surface_dim)
-                                .size(11.0),
-                        );
-                    });
-                });
-                ui.add_space(4.0);
-
-                match tool {
-                    ToolKind::Mosaic => {
-                        ui.add(
-                            egui::Slider::new(&mut state.settings.mosaic_block, 2..=64)
-                                .fixed_decimals(0)
-                                .suffix(" px"),
-                        );
-                        mosaic_preview(ui, theme, state.settings.mosaic_block);
-                    }
-                    ToolKind::Blur => {
-                        ui.add(
-                            egui::Slider::new(&mut state.settings.blur_radius, 1..=40)
-                                .fixed_decimals(0)
-                                .suffix(" px"),
-                        );
-                        blur_preview(ui, theme, state.settings.blur_radius);
-                    }
-                    ToolKind::Text => {
-                        ui.add(
-                            egui::Slider::new(&mut state.settings.font_size, 8.0..=96.0)
-                                .fixed_decimals(0)
-                                .suffix(" px"),
-                        );
-                    }
-                    ToolKind::Select => {
-                        ui.label(
-                            egui::RichText::new(tr!("在图上拖出一块选区，之后这里就是标注工具了"))
-                                .color(theme.on_surface_dim)
-                                .size(11.0),
-                        );
-                    }
-                    _ => {
-                        // 线宽：预设圆点 + 滑块 + 预览
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
-                            for preset in WIDTH_PRESETS {
-                                let (rect, response) =
-                                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                                let selected = (state.settings.stroke_width - preset).abs() < 0.5;
-                                let center = rect.center();
-                                let radius = (preset * 0.5 + 2.0).clamp(2.0, 8.0);
-                                ui.painter().circle_filled(
-                                    center,
-                                    radius,
-                                    if selected {
-                                        theme.accent
-                                    } else {
-                                        theme.on_surface_dim
-                                    },
-                                );
-                                if selected {
-                                    ui.painter().circle_stroke(
-                                        center,
-                                        radius + 3.0,
-                                        Stroke::new(1.5, theme.accent),
-                                    );
-                                }
-                                if response.clicked() {
-                                    state.settings.stroke_width = preset;
-                                }
-                                response.on_hover_text(format!("{} px", preset as u32));
-                            }
-                            ui.add(
-                                egui::Slider::new(&mut state.settings.stroke_width, 1.0..=32.0)
-                                    .fixed_decimals(0)
-                                    .suffix(" px"),
-                            );
-                        });
-                        ui.add_space(2.0);
-                        width_preview(ui, theme, &state.settings);
-                        if matches!(tool, ToolKind::Rectangle | ToolKind::Ellipse) {
-                            ui.add_space(2.0);
-                            ui.checkbox(&mut state.settings.fill_shapes, tr!("填充图形"));
-                        }
-                    }
-                }
+                tool_options_content(ui, tool, state, frame.theme);
             });
         });
 
@@ -1016,6 +1091,109 @@ fn tool_options_popup(
     let actual = area.response.rect;
     remember_popup_size(state, POPUP_KIND_WIDTH, actual);
     (action, actual)
+}
+
+/// 当前工具的选项内容：标题栏 + 按工具类型分支的控件。
+fn tool_options_content(
+    ui: &mut egui::Ui,
+    tool: ToolKind,
+    state: &mut ToolbarState,
+    theme: &Theme,
+) {
+    tool_options_header(ui, &state.settings, theme);
+    ui.add_space(4.0);
+    match tool {
+        ToolKind::Mosaic => {
+            ui.add(
+                egui::Slider::new(&mut state.settings.mosaic_block, 2..=64)
+                    .fixed_decimals(0)
+                    .suffix(" px"),
+            );
+            mosaic_preview(ui, theme, state.settings.mosaic_block);
+        }
+        ToolKind::Blur => {
+            ui.add(
+                egui::Slider::new(&mut state.settings.blur_radius, 1..=40)
+                    .fixed_decimals(0)
+                    .suffix(" px"),
+            );
+            blur_preview(ui, theme, state.settings.blur_radius);
+        }
+        ToolKind::Text => {
+            ui.add(
+                egui::Slider::new(&mut state.settings.font_size, 8.0..=96.0)
+                    .fixed_decimals(0)
+                    .suffix(" px"),
+            );
+        }
+        ToolKind::Select => {
+            ui.label(
+                egui::RichText::new(tr!("在图上拖出一块选区，之后这里就是标注工具了"))
+                    .color(theme.on_surface_dim)
+                    .size(11.0),
+            );
+        }
+        _ => stroke_options(ui, state, theme),
+    }
+}
+
+/// 选项弹窗标题行：左侧工具名，右侧当前值。
+fn tool_options_header(ui: &mut egui::Ui, settings: &ToolSettings, theme: &Theme) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(crate::i18n::tr(settings.tool.label()))
+                .color(theme.on_surface)
+                .size(13.0),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(tool_options_value_text(settings))
+                    .color(theme.on_surface_dim)
+                    .size(11.0),
+            );
+        });
+    });
+}
+
+/// 线宽类工具（矩形/椭圆/箭头/画笔/荧光/序号）的选项：预设圆点 + 滑块 + 预览。
+fn stroke_options(ui: &mut egui::Ui, state: &mut ToolbarState, theme: &Theme) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+        for preset in WIDTH_PRESETS {
+            let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+            let selected = (state.settings.stroke_width - preset).abs() < 0.5;
+            let center = rect.center();
+            let radius = (preset * 0.5 + 2.0).clamp(2.0, 8.0);
+            ui.painter().circle_filled(
+                center,
+                radius,
+                if selected {
+                    theme.accent
+                } else {
+                    theme.on_surface_dim
+                },
+            );
+            if selected {
+                ui.painter()
+                    .circle_stroke(center, radius + 3.0, Stroke::new(1.5, theme.accent));
+            }
+            if response.clicked() {
+                state.settings.stroke_width = preset;
+            }
+            response.on_hover_text(format!("{} px", preset as u32));
+        }
+        ui.add(
+            egui::Slider::new(&mut state.settings.stroke_width, 1.0..=32.0)
+                .fixed_decimals(0)
+                .suffix(" px"),
+        );
+    });
+    ui.add_space(2.0);
+    width_preview(ui, &state.settings);
+    if matches!(state.settings.tool, ToolKind::Rectangle | ToolKind::Ellipse) {
+        ui.add_space(2.0);
+        ui.checkbox(&mut state.settings.fill_shapes, tr!("填充图形"));
+    }
 }
 
 /// 线宽预设（点一下就用，不用拖滑块试）。
@@ -1041,7 +1219,7 @@ fn tool_options_value_text(settings: &ToolSettings) -> String {
 }
 
 /// 用当前颜色与线宽画一条预览线——"3 px 到底多粗"不该靠想象。
-fn width_preview(ui: &mut egui::Ui, theme: &Theme, settings: &ToolSettings) {
+fn width_preview(ui: &mut egui::Ui, settings: &ToolSettings) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
     let y = rect.center().y;
     ui.painter().line_segment(
@@ -1060,7 +1238,6 @@ fn width_preview(ui: &mut egui::Ui, theme: &Theme, settings: &ToolSettings) {
             ),
         );
     }
-    let _ = theme;
 }
 
 /// 马赛克效果预览：画一块按块大小分格的色块。
@@ -1108,108 +1285,30 @@ fn blur_preview(ui: &mut egui::Ui, theme: &Theme, radius: u32) {
 
 /// 「更多」弹窗。返回 `(动作, 弹窗矩形)`。
 fn more_popup(
-    ctx: &egui::Context,
+    frame: &PopupContext<'_>,
     state: &mut ToolbarState,
-    theme: &Theme,
     button: Rect,
-    screen: Rect,
 ) -> (Option<ToolbarAction>, Rect) {
     let estimate = Vec2::new(264.0, 560.0);
-    let size = target_popup_size(state, POPUP_KIND_MORE, estimate, screen);
+    let size = target_popup_size(state, POPUP_KIND_MORE, estimate, frame.screen);
     let max_inner_height = (size.y - POPUP_FRAME_CHROME).max(48.0);
     let mut action = None;
     let area = Area::new(Id::new("cuter-toolbar-popup"))
         .order(Order::Foreground)
-        .fixed_pos(popup_pos(button, size, screen))
+        .fixed_pos(popup_pos(button, size, frame.screen))
         // `Area` 未指定时首帧高度会取 egui 的 default_area_size (400pt)。新菜单内容
         // 超过 400 时首帧会被截成 400，之后 measured_size 又把 400 锁死。显式把
         // 首帧可用高度设为设计估计，让 ScrollArea 按真实内容收缩/夹取。
         .default_height(size.y)
-        .show(ctx, |ui| {
-            popup_frame(theme).show(ui, |ui| {
+        .show(frame.ctx, |ui| {
+            popup_frame(frame.theme).show(ui, |ui| {
                 ui.set_width((size.x - POPUP_FRAME_CHROME).max(0.0));
                 // 矮屏时菜单总高可能超过整屏：在弹窗内部滚动，外框始终不超过可用高度。
                 egui::ScrollArea::vertical()
                     .max_height(max_inner_height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-
-                        // 输出：快捷键单独画成右侧胶囊，不和标签挤在同一段文字里。
-                        if menu_row(ui, theme, Icon::Save, tr!("保存"), Some("Ctrl+S")).clicked()
-                        {
-                            action = Some(ToolbarAction::Save);
-                        }
-                        // 显式的复制动作与 Enter 解耦：Enter 在自动保存/OCR/滚动模式下不是复制。
-                        if menu_row(ui, theme, Icon::Copy, tr!("复制"), Some("Ctrl+C")).clicked()
-                        {
-                            action = Some(ToolbarAction::Copy);
-                        }
-                        if menu_row(ui, theme, Icon::Pin, tr!("贴到屏幕上"), Some("Ctrl+T"))
-                            .clicked()
-                        {
-                            action = Some(ToolbarAction::Pin);
-                        }
-                        if menu_row(ui, theme, Icon::Scan, tr!("识别文字"), Some("Ctrl+O"))
-                            .clicked()
-                        {
-                            action = Some(ToolbarAction::Ocr);
-                        }
-                        if menu_row(ui, theme, Icon::Scroll, tr!("滚动截屏"), Some("Alt+S"))
-                            .clicked()
-                        {
-                            action = Some(ToolbarAction::Scroll);
-                        }
-
-                        divider(ui, theme);
-                        if menu_row(ui, theme, Icon::Save, tr!("另存为…"), None).clicked() {
-                            action = Some(ToolbarAction::SaveAs);
-                        }
-                        if menu_row(ui, theme, Icon::Trash, tr!("清空标注"), None).clicked() {
-                            action = Some(ToolbarAction::Clear);
-                        }
-                        if menu_row(ui, theme, Icon::Magnifier, tr!("重新截图"), None).clicked()
-                        {
-                            action = Some(ToolbarAction::Recapture);
-                        }
-                        if menu_row(ui, theme, Icon::Scan, tr!("放大镜/取色开关"), None).clicked()
-                        {
-                            action = Some(ToolbarAction::ToggleMagnifier);
-                        }
-
-                        divider(ui, theme);
-                        // 吸附开关：标题、说明和独立勾选框各占自己的位置，长文案不再压到对勾。
-                        let snap_hint = if state.snap_enabled {
-                            tr!("按住 Alt 临时关闭")
-                        } else {
-                            tr!("已关闭")
-                        };
-                        if menu_row_with_toggle(
-                            ui,
-                            theme,
-                            Icon::Cursor,
-                            tr!("窗口吸附"),
-                            snap_hint,
-                            state.snap_enabled,
-                        )
-                        .clicked()
-                        {
-                            action = Some(ToolbarAction::ToggleSnap);
-                        }
-
-                        // 贴图不透明度：高对比自定义滑轨 + 百分比读数；每帧只改动作，不改变窗口宽度。
-                        if opacity_control(ui, theme, &mut state.opacity) {
-                            action = Some(ToolbarAction::SetOpacity(state.opacity));
-                        }
-
-                        divider(ui, theme);
-                        if menu_row(ui, theme, Icon::Gear, tr!("设置…"), None).clicked() {
-                            action = Some(ToolbarAction::OpenSettings);
-                        }
-                        if menu_row(ui, theme, Icon::Close, tr!("退出截图"), Some("Esc")).clicked()
-                        {
-                            action = Some(ToolbarAction::Close);
-                        }
+                        more_menu_content(ui, state, frame.theme, &mut action);
                     });
             });
         });
@@ -1218,34 +1317,244 @@ fn more_popup(
     (action, actual)
 }
 
-/// 一行“更多”菜单项：图标 + 标签 + 可选的右对齐快捷键胶囊。
-fn menu_row(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    icon: Icon,
-    label: &str,
-    hint: Option<&str>,
-) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click());
-    let hovered = response.hovered();
-    if hovered {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), hover_fill(theme, false));
+/// 把子菜单分组返回的动作写回本帧动作槽。
+fn apply_menu_action(target: &mut Option<ToolbarAction>, picked: Option<ToolbarAction>) {
+    if let Some(action) = picked {
+        *target = Some(action);
     }
-    let icon_color = if hovered {
-        theme.accent
+}
+
+/// 「更多」菜单内容：按视觉分组依次绘制，各组返回的动作写回 `action`。
+fn more_menu_content(
+    ui: &mut egui::Ui,
+    state: &mut ToolbarState,
+    theme: &Theme,
+    action: &mut Option<ToolbarAction>,
+) {
+    ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+    apply_menu_action(action, more_primary_actions(ui, theme));
+    apply_menu_action(action, more_capture_actions(ui, theme));
+    divider(ui, theme);
+    apply_menu_action(action, more_secondary_actions(ui, theme));
+    divider(ui, theme);
+    apply_menu_action(action, more_snap_and_opacity(ui, state, theme));
+    divider(ui, theme);
+    apply_menu_action(action, more_exit_actions(ui, theme));
+}
+
+/// 主操作组：保存 / 复制 / 贴到屏幕。
+fn more_primary_actions(ui: &mut egui::Ui, theme: &Theme) -> Option<ToolbarAction> {
+    let mut action = None;
+    // 输出：快捷键单独画成右侧胶囊，不和标签挤在同一段文字里。
+    if menu_row(
+        ui,
+        theme,
+        menu_row_spec(Icon::Save, tr!("保存"), Some("Ctrl+S")),
+    )
+    .clicked()
+    {
+        action = Some(ToolbarAction::Save);
+    }
+    // 显式的复制动作与 Enter 解耦：Enter 在自动保存/OCR/滚动模式下不是复制。
+    if menu_row(
+        ui,
+        theme,
+        menu_row_spec(Icon::Copy, tr!("复制"), Some("Ctrl+C")),
+    )
+    .clicked()
+    {
+        action = Some(ToolbarAction::Copy);
+    }
+    if menu_row(
+        ui,
+        theme,
+        menu_row_spec(Icon::Pin, tr!("贴到屏幕上"), Some("Ctrl+T")),
+    )
+    .clicked()
+    {
+        action = Some(ToolbarAction::Pin);
+    }
+    action
+}
+
+/// 识别与滚动截屏：识别文字 / 滚动截屏。
+fn more_capture_actions(ui: &mut egui::Ui, theme: &Theme) -> Option<ToolbarAction> {
+    let mut action = None;
+    if menu_row(
+        ui,
+        theme,
+        menu_row_spec(Icon::Scan, tr!("识别文字"), Some("Ctrl+O")),
+    )
+    .clicked()
+    {
+        action = Some(ToolbarAction::Ocr);
+    }
+    if menu_row(
+        ui,
+        theme,
+        menu_row_spec(Icon::Scroll, tr!("滚动截屏"), Some("Alt+S")),
+    )
+    .clicked()
+    {
+        action = Some(ToolbarAction::Scroll);
+    }
+    action
+}
+
+/// 次操作组：另存为 / 清空标注 / 重新截图 / 放大镜开关。
+fn more_secondary_actions(ui: &mut egui::Ui, theme: &Theme) -> Option<ToolbarAction> {
+    let mut action = None;
+    if menu_row(ui, theme, menu_row_spec(Icon::Save, tr!("另存为…"), None)).clicked() {
+        action = Some(ToolbarAction::SaveAs);
+    }
+    if menu_row(ui, theme, menu_row_spec(Icon::Trash, tr!("清空标注"), None)).clicked() {
+        action = Some(ToolbarAction::Clear);
+    }
+    if menu_row(
+        ui,
+        theme,
+        menu_row_spec(Icon::Magnifier, tr!("重新截图"), None),
+    )
+    .clicked()
+    {
+        action = Some(ToolbarAction::Recapture);
+    }
+    if menu_row(
+        ui,
+        theme,
+        menu_row_spec(Icon::Scan, tr!("放大镜/取色开关"), None),
+    )
+    .clicked()
+    {
+        action = Some(ToolbarAction::ToggleMagnifier);
+    }
+    action
+}
+
+/// 吸附开关与贴图不透明度滑轨。
+fn more_snap_and_opacity(
+    ui: &mut egui::Ui,
+    state: &mut ToolbarState,
+    theme: &Theme,
+) -> Option<ToolbarAction> {
+    let mut action = None;
+    // 吸附开关：标题、说明和独立勾选框各占自己的位置，长文案不再压到对勾。
+    let snap_hint = if state.snap_enabled {
+        tr!("按住 Alt 临时关闭")
     } else {
-        theme.on_surface_dim
+        tr!("已关闭")
+    };
+    let row = MenuToggleRow {
+        icon: Icon::Cursor,
+        label: tr!("窗口吸附"),
+        hint: snap_hint,
+        checked: state.snap_enabled,
+    };
+    if menu_row_with_toggle(ui, theme, row).clicked() {
+        action = Some(ToolbarAction::ToggleSnap);
+    }
+    // 贴图不透明度：高对比自定义滑轨 + 百分比读数；每帧只改动作，不改变窗口宽度。
+    if opacity_control(ui, theme, &mut state.opacity) {
+        action = Some(ToolbarAction::SetOpacity(state.opacity));
+    }
+    action
+}
+
+/// 退出组：设置… / 退出截图。
+fn more_exit_actions(ui: &mut egui::Ui, theme: &Theme) -> Option<ToolbarAction> {
+    let mut action = None;
+    if menu_row(ui, theme, menu_row_spec(Icon::Gear, tr!("设置…"), None)).clicked() {
+        action = Some(ToolbarAction::OpenSettings);
+    }
+    if menu_row(
+        ui,
+        theme,
+        menu_row_spec(Icon::Close, tr!("退出截图"), Some("Esc")),
+    )
+    .clicked()
+    {
+        action = Some(ToolbarAction::Close);
+    }
+    action
+}
+
+/// 普通菜单行的内容：图标、标签与可选的右侧快捷键。
+struct MenuRow<'a> {
+    icon: Icon,
+    label: &'a str,
+    hint: Option<&'a str>,
+}
+
+/// 构造普通菜单行的规格。
+fn menu_row_spec<'a>(icon: Icon, label: &'a str, hint: Option<&'a str>) -> MenuRow<'a> {
+    MenuRow { icon, label, hint }
+}
+
+/// 菜单行左侧图标的绘制参数。
+struct RowIcon<'a> {
+    rect: Rect,
+    icon: Icon,
+    theme: &'a Theme,
+    hover: RowHover,
+}
+
+/// 菜单行的悬停状态。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowHover {
+    /// 未悬停。
+    Idle,
+    /// 指针悬停在行上。
+    Hovered,
+}
+
+/// 菜单行悬停时铺一层浅色底。
+fn paint_row_hover(ui: &egui::Ui, theme: &Theme, rect: Rect, hover: RowHover) {
+    if hover == RowHover::Hovered {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(8),
+            hover_fill(theme, MenuIntent::Normal),
+        );
+    }
+}
+
+/// 画菜单行左侧图标（悬停变强调色）。
+fn paint_row_icon(ui: &mut egui::Ui, spec: RowIcon<'_>) {
+    let color = if spec.hover == RowHover::Hovered {
+        spec.theme.accent
+    } else {
+        spec.theme.on_surface_dim
     };
     draw_icon(
         ui.painter(),
         Rect::from_center_size(
-            Pos2::new(rect.left() + 18.0, rect.center().y),
+            Pos2::new(spec.rect.left() + 18.0, spec.rect.center().y),
             Vec2::splat(17.0),
         ),
-        icon,
-        icon_color,
+        spec.icon,
+        color,
+    );
+}
+
+/// 一行“更多”菜单项：图标 + 标签 + 可选的右对齐快捷键胶囊。
+fn menu_row(ui: &mut egui::Ui, theme: &Theme, row: MenuRow<'_>) -> egui::Response {
+    let MenuRow { icon, label, hint } = row;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click());
+    let hover = if response.hovered() {
+        RowHover::Hovered
+    } else {
+        RowHover::Idle
+    };
+    paint_row_hover(ui, theme, rect, hover);
+    paint_row_icon(
+        ui,
+        RowIcon {
+            rect,
+            icon,
+            theme,
+            hover,
+        },
     );
     let hint_rect = hint.map(|text| {
         keycap(
@@ -1271,40 +1580,51 @@ fn menu_row(
     response
 }
 
+/// 两行带勾选框开关项的内容：图标、标题、说明与勾选状态。
+struct MenuToggleRow<'a> {
+    icon: Icon,
+    label: &'a str,
+    hint: &'a str,
+    checked: bool,
+}
+
 /// 两行带勾选框的开关项：标题/说明靠左，方形勾选框固定在右侧。
 fn menu_row_with_toggle(
     ui: &mut egui::Ui,
     theme: &Theme,
-    icon: Icon,
-    label: &str,
-    hint: &str,
-    checked: bool,
+    row: MenuToggleRow<'_>,
 ) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
-    let hovered = response.hovered();
-    if hovered {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), hover_fill(theme, false));
-    }
-    draw_icon(
-        ui.painter(),
-        Rect::from_center_size(
-            Pos2::new(rect.left() + 18.0, rect.center().y),
-            Vec2::splat(17.0),
-        ),
-        icon,
-        if hovered {
-            theme.accent
-        } else {
-            theme.on_surface_dim
+    let hover = if response.hovered() {
+        RowHover::Hovered
+    } else {
+        RowHover::Idle
+    };
+    paint_row_hover(ui, theme, rect, hover);
+    paint_row_icon(
+        ui,
+        RowIcon {
+            rect,
+            icon: row.icon,
+            theme,
+            hover,
         },
     );
     let box_rect = Rect::from_center_size(
         Pos2::new(rect.right() - 20.0, rect.center().y),
         Vec2::splat(18.0),
     );
-    checkbox(ui.painter(), theme, box_rect, checked);
+    checkbox(
+        ui.painter(),
+        theme,
+        box_rect,
+        if row.checked {
+            CheckState::Checked
+        } else {
+            CheckState::Unchecked
+        },
+    );
     let clip = Rect::from_min_max(
         Pos2::new(rect.left() + TEXT_LEFT, rect.top()),
         Pos2::new(box_rect.left() - 10.0, rect.bottom()),
@@ -1313,14 +1633,14 @@ fn menu_row_with_toggle(
     text.text(
         Pos2::new(rect.left() + TEXT_LEFT, rect.center().y - 7.0),
         Align2::LEFT_CENTER,
-        label,
+        row.label,
         FontId::proportional(13.0),
         theme.on_surface,
     );
     text.text(
         Pos2::new(rect.left() + TEXT_LEFT, rect.center().y + 9.0),
         Align2::LEFT_CENTER,
-        hint,
+        row.hint,
         FontId::proportional(10.5),
         theme.on_surface_dim,
     );
@@ -1336,30 +1656,17 @@ fn opacity_control(ui: &mut egui::Ui, theme: &Theme, value: &mut f32) -> bool {
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = response.hovered() || response.dragged();
     if hovered {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), hover_fill(theme, false));
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(8),
+            hover_fill(theme, MenuIntent::Normal),
+        );
     }
-    let title_y = rect.top() + 14.0;
-    let title = tr!("贴图不透明度");
-    ui.painter().text(
-        Pos2::new(rect.left() + 10.0, title_y),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(12.5),
-        theme.on_surface,
-    );
-    ui.painter().text(
-        Pos2::new(rect.right() - 10.0, title_y),
-        Align2::RIGHT_CENTER,
-        format!("{:.0}%", (*value * 100.0).round()),
-        FontId::monospace(12.0),
-        theme.accent,
-    );
-
     let track = Rect::from_min_max(
         Pos2::new(rect.left() + 10.0, rect.top() + 30.0),
         Pos2::new(rect.right() - 10.0, rect.top() + 34.0),
     );
+    paint_opacity_labels(ui.painter(), theme, rect, *value);
     let mut changed = false;
     if (response.clicked() || response.dragged())
         && let Some(pointer) = response.interact_pointer_pos()
@@ -1370,24 +1677,66 @@ fn opacity_control(ui: &mut egui::Ui, theme: &Theme, value: &mut f32) -> bool {
             changed = true;
         }
     }
+    paint_opacity_track(
+        ui.painter(),
+        theme,
+        OpacityTrack {
+            track,
+            value: *value,
+            hovered,
+        },
+    );
+    changed
+}
 
-    ui.painter()
-        .rect_filled(track, CornerRadius::same(2), theme.outline_strong);
-    let t = ((*value - 0.1) / 0.9).clamp(0.0, 1.0);
+/// 不透明度滑轨的绘制参数。
+struct OpacityTrack {
+    /// 滑轨矩形。
+    track: Rect,
+    /// 当前不透明度（0.0–1.0）。
+    value: f32,
+    /// 是否悬停/拖动（决定圆点大小）。
+    hovered: bool,
+}
+
+/// 标题与百分比读数。
+fn paint_opacity_labels(painter: &egui::Painter, theme: &Theme, rect: Rect, value: f32) {
+    let title_y = rect.top() + 14.0;
+    let title = tr!("贴图不透明度");
+    painter.text(
+        Pos2::new(rect.left() + 10.0, title_y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.5),
+        theme.on_surface,
+    );
+    painter.text(
+        Pos2::new(rect.right() - 10.0, title_y),
+        Align2::RIGHT_CENTER,
+        format!("{:.0}%", (value * 100.0).round()),
+        FontId::monospace(12.0),
+        theme.accent,
+    );
+}
+
+/// 当前值对应的轨道填充段与圆点。
+fn paint_opacity_track(painter: &egui::Painter, theme: &Theme, spec: OpacityTrack) {
+    painter.rect_filled(spec.track, CornerRadius::same(2), theme.outline_strong);
+    let t = ((spec.value - 0.1) / 0.9).clamp(0.0, 1.0);
     if t > 0.0 {
         let filled = Rect::from_min_max(
-            track.min,
-            Pos2::new(track.left() + track.width() * t, track.max.y),
+            spec.track.min,
+            Pos2::new(spec.track.left() + spec.track.width() * t, spec.track.max.y),
         );
-        ui.painter()
-            .rect_filled(filled, CornerRadius::same(2), theme.accent);
+        painter.rect_filled(filled, CornerRadius::same(2), theme.accent);
     }
-    let center = Pos2::new(track.left() + track.width() * t, track.center().y);
-    let radius = if hovered { 8.0 } else { 7.0 };
-    ui.painter().circle_filled(center, radius, theme.accent);
-    ui.painter()
-        .circle_stroke(center, radius, Stroke::new(2.0, theme.surface));
-    changed
+    let center = Pos2::new(
+        spec.track.left() + spec.track.width() * t,
+        spec.track.center().y,
+    );
+    let radius = if spec.hovered { 8.0 } else { 7.0 };
+    painter.circle_filled(center, radius, theme.accent);
+    painter.circle_stroke(center, radius, Stroke::new(2.0, theme.surface));
 }
 
 fn opacity_from_track(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
@@ -1429,16 +1778,58 @@ fn at(rect: Rect, x: f32, y: f32) -> Pos2 {
     )
 }
 
-pub(crate) fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
-    let stroke = Stroke::new(1.6, color);
-    let thin = Stroke::new(1.3, color);
+/// 图标绘制共享状态：画布、图标矩形、主色与粗/细两档笔宽。
+struct IconPaint<'a> {
+    painter: &'a egui::Painter,
+    rect: Rect,
+    color: Color32,
+    stroke: Stroke,
+    thin: Stroke,
+}
 
+impl IconPaint<'_> {
+    /// 单位坐标映射（沿用 [`at`] 的换算，几何与像素结果不变）。
+    fn at(&self, x: f32, y: f32) -> Pos2 {
+        at(self.rect, x, y)
+    }
+}
+
+/// 按图标族绘制矢量图标（`rect` 为图标外框）。
+pub(crate) fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    let paint = IconPaint {
+        painter,
+        rect,
+        color,
+        stroke: Stroke::new(1.6, color),
+        thin: Stroke::new(1.3, color),
+    };
+    match icon {
+        Icon::Done | Icon::Cursor | Icon::Rectangle | Icon::Ellipse => {
+            paint_basic_icons(&paint, icon);
+        }
+        Icon::Arrow | Icon::Scroll => paint_direction_icons(&paint, icon),
+        Icon::Pen | Icon::Highlighter | Icon::Blur => paint_brush_icons(&paint, icon),
+        Icon::Mosaic | Icon::Text | Icon::Counter => paint_pixel_text_icons(&paint, icon),
+        Icon::Undo | Icon::Redo => paint_history_icons(&paint, icon),
+        Icon::Save | Icon::Copy | Icon::Pin => paint_output_icons(&paint, icon),
+        Icon::Scan | Icon::Magnifier | Icon::Monitor => paint_view_icons(&paint, icon),
+        Icon::Eye | Icon::Layers | Icon::History => paint_layer_icons(&paint, icon),
+        Icon::Gear | Icon::Close => paint_utility_icons(&paint, icon),
+        Icon::Trash | Icon::Folder => paint_file_icons(&paint, icon),
+    }
+}
+
+/// 选择与基础形状：完成、指针、矩形、椭圆。
+fn paint_basic_icons(paint: &IconPaint<'_>, icon: Icon) {
+    let p = paint;
     match icon {
         Icon::Done => {
             // 完成：一条勾，比普通图标粗一点
-            let check = Stroke::new(2.2, color);
-            painter.line_segment([at(rect, 0.20, 0.54), at(rect, 0.42, 0.76)], check);
-            painter.line_segment([at(rect, 0.42, 0.76), at(rect, 0.80, 0.26)], check);
+            let check = Stroke::new(2.2, p.color);
+            p.painter
+                .line_segment([p.at(0.20, 0.54), p.at(0.42, 0.76)], check);
+            p.painter
+                .line_segment([p.at(0.42, 0.76), p.at(0.80, 0.26)], check);
         }
         Icon::Cursor => {
             // 鼠标指针：经典箭头轮廓
@@ -1452,330 +1843,408 @@ pub(crate) fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: 
                 (0.76, 0.56),
             ]
             .iter()
-            .map(|(x, y)| at(rect, *x, *y))
+            .map(|(x, y)| p.at(*x, *y))
             .collect();
-            painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+            p.painter
+                .add(egui::Shape::convex_polygon(points, p.color, Stroke::NONE));
         }
         Icon::Rectangle => {
-            painter.rect_stroke(
-                Rect::from_min_max(at(rect, 0.18, 0.22), at(rect, 0.82, 0.78)),
+            p.painter.rect_stroke(
+                Rect::from_min_max(p.at(0.18, 0.22), p.at(0.82, 0.78)),
                 CornerRadius::same(2),
-                stroke,
+                p.stroke,
                 StrokeKind::Middle,
             );
         }
         Icon::Ellipse => {
-            let center = rect.center();
-            painter.add(egui::Shape::ellipse_stroke(
+            let center = p.rect.center();
+            p.painter.add(egui::Shape::ellipse_stroke(
                 center,
-                Vec2::new(rect.width() * 0.32, rect.height() * 0.28),
-                stroke,
+                Vec2::new(p.rect.width() * 0.32, p.rect.height() * 0.28),
+                p.stroke,
             ));
         }
+        _ => {}
+    }
+}
+
+/// 方向类：箭头与向下延伸的滚动截屏。
+fn paint_direction_icons(paint: &IconPaint<'_>, icon: Icon) {
+    let p = paint;
+    match icon {
         Icon::Arrow => {
-            let from = at(rect, 0.18, 0.82);
-            let to = at(rect, 0.82, 0.18);
-            painter.line_segment([from, to], stroke);
-            painter.line_segment([to, at(rect, 0.82 - 0.26, 0.18 + 0.04)], stroke);
-            painter.line_segment([to, at(rect, 0.82 - 0.04, 0.18 + 0.26)], stroke);
+            let from = p.at(0.18, 0.82);
+            let to = p.at(0.82, 0.18);
+            p.painter.line_segment([from, to], p.stroke);
+            p.painter
+                .line_segment([to, p.at(0.82 - 0.26, 0.18 + 0.04)], p.stroke);
+            p.painter
+                .line_segment([to, p.at(0.82 - 0.04, 0.18 + 0.26)], p.stroke);
         }
-        Icon::Pen => {
-            // 斜置的铅笔：笔身 + 笔尖
-            painter.line_segment([at(rect, 0.22, 0.78), at(rect, 0.70, 0.30)], stroke);
-            painter.line_segment([at(rect, 0.30, 0.86), at(rect, 0.78, 0.38)], stroke);
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    at(rect, 0.18, 0.90),
-                    at(rect, 0.30, 0.86),
-                    at(rect, 0.22, 0.78),
-                ],
-                color,
+        Icon::Scroll => {
+            // 一张向下延伸的长纸 + 底部续接箭头：直观表达「一直往下拼」
+            p.painter.rect_stroke(
+                Rect::from_min_max(p.at(0.30, 0.12), p.at(0.70, 0.58)),
+                CornerRadius::same(2),
+                p.stroke,
+                StrokeKind::Middle,
+            );
+            p.painter
+                .line_segment([p.at(0.30, 0.72), p.at(0.70, 0.72)], p.thin);
+            p.painter
+                .line_segment([p.at(0.30, 0.82), p.at(0.70, 0.82)], p.thin);
+            p.painter.add(egui::Shape::convex_polygon(
+                vec![p.at(0.42, 0.62), p.at(0.58, 0.62), p.at(0.50, 0.78)],
+                p.color,
                 Stroke::NONE,
             ));
-            painter.line_segment([at(rect, 0.66, 0.22), at(rect, 0.80, 0.36)], stroke);
+        }
+        _ => {}
+    }
+}
+
+/// 画笔类：铅笔、荧光笔、水滴（模糊）。
+fn paint_brush_icons(paint: &IconPaint<'_>, icon: Icon) {
+    let p = paint;
+    match icon {
+        Icon::Pen => {
+            // 斜置的铅笔：笔身 + 笔尖
+            p.painter
+                .line_segment([p.at(0.22, 0.78), p.at(0.70, 0.30)], p.stroke);
+            p.painter
+                .line_segment([p.at(0.30, 0.86), p.at(0.78, 0.38)], p.stroke);
+            p.painter.add(egui::Shape::convex_polygon(
+                vec![p.at(0.18, 0.90), p.at(0.30, 0.86), p.at(0.22, 0.78)],
+                p.color,
+                Stroke::NONE,
+            ));
+            p.painter
+                .line_segment([p.at(0.66, 0.22), p.at(0.80, 0.36)], p.stroke);
         }
         Icon::Highlighter => {
             // 荧光笔：粗笔身 + 下方涂抹带
-            painter.line_segment(
-                [at(rect, 0.28, 0.62), at(rect, 0.66, 0.24)],
-                Stroke::new(5.0, color),
+            p.painter.line_segment(
+                [p.at(0.28, 0.62), p.at(0.66, 0.24)],
+                Stroke::new(5.0, p.color),
             );
-            painter.line_segment([at(rect, 0.34, 0.70), at(rect, 0.72, 0.32)], stroke);
-            painter.rect_filled(
-                Rect::from_min_max(at(rect, 0.16, 0.82), at(rect, 0.84, 0.90)),
+            p.painter
+                .line_segment([p.at(0.34, 0.70), p.at(0.72, 0.32)], p.stroke);
+            p.painter.rect_filled(
+                Rect::from_min_max(p.at(0.16, 0.82), p.at(0.84, 0.90)),
                 CornerRadius::same(1),
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 130),
+                Color32::from_rgba_unmultiplied(p.color.r(), p.color.g(), p.color.b(), 130),
             );
         }
+        Icon::Blur => {
+            // 水滴
+            let center = Pos2::new(p.rect.center().x, p.rect.min.y + p.rect.height() * 0.62);
+            p.painter.add(egui::Shape::convex_polygon(
+                vec![p.at(0.5, 0.14), p.at(0.78, 0.58), p.at(0.22, 0.58)],
+                p.color,
+                Stroke::NONE,
+            ));
+            p.painter
+                .circle_filled(center, p.rect.width() * 0.28, p.color);
+        }
+        _ => {}
+    }
+}
+
+/// 像素与文字类：马赛克、文字、序号。
+fn paint_pixel_text_icons(paint: &IconPaint<'_>, icon: Icon) {
+    let p = paint;
+    match icon {
         Icon::Mosaic => {
             // 3x3 棋盘，暗示像素化
-            let cell = rect.width() / 3.0 - 1.0;
+            let cell = p.rect.width() / 3.0 - 1.0;
             for row in 0..3 {
                 for col in 0..3 {
                     if (row + col) % 2 == 0 {
                         continue;
                     }
                     let min = Pos2::new(
-                        rect.min.x + col as f32 * (cell + 1.5) + 0.5,
-                        rect.min.y + row as f32 * (cell + 1.5) + 0.5,
+                        p.rect.min.x + col as f32 * (cell + 1.5) + 0.5,
+                        p.rect.min.y + row as f32 * (cell + 1.5) + 0.5,
                     );
-                    painter.rect_filled(
+                    p.painter.rect_filled(
                         Rect::from_min_size(min, Vec2::splat(cell)),
                         CornerRadius::ZERO,
-                        color,
+                        p.color,
                     );
                 }
             }
-            painter.rect_stroke(rect, CornerRadius::same(2), thin, StrokeKind::Inside);
-        }
-        Icon::Blur => {
-            // 水滴
-            let center = Pos2::new(rect.center().x, rect.min.y + rect.height() * 0.62);
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    at(rect, 0.5, 0.14),
-                    at(rect, 0.78, 0.58),
-                    at(rect, 0.22, 0.58),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-            painter.circle_filled(center, rect.width() * 0.28, color);
+            p.painter
+                .rect_stroke(p.rect, CornerRadius::same(2), p.thin, StrokeKind::Inside);
         }
         Icon::Text => {
-            painter.line_segment([at(rect, 0.22, 0.24), at(rect, 0.78, 0.24)], stroke);
-            painter.line_segment([at(rect, 0.5, 0.24), at(rect, 0.5, 0.80)], stroke);
-            painter.line_segment([at(rect, 0.34, 0.80), at(rect, 0.66, 0.80)], stroke);
+            p.painter
+                .line_segment([p.at(0.22, 0.24), p.at(0.78, 0.24)], p.stroke);
+            p.painter
+                .line_segment([p.at(0.5, 0.24), p.at(0.5, 0.80)], p.stroke);
+            p.painter
+                .line_segment([p.at(0.34, 0.80), p.at(0.66, 0.80)], p.stroke);
         }
         Icon::Counter => {
-            painter.add(egui::Shape::ellipse_stroke(
-                rect.center(),
-                Vec2::new(rect.width() * 0.32, rect.height() * 0.32),
-                stroke,
+            p.painter.add(egui::Shape::ellipse_stroke(
+                p.rect.center(),
+                Vec2::new(p.rect.width() * 0.32, p.rect.height() * 0.32),
+                p.stroke,
             ));
             // 数字「1」
-            painter.line_segment([at(rect, 0.44, 0.38), at(rect, 0.54, 0.30)], thin);
-            painter.line_segment([at(rect, 0.54, 0.30), at(rect, 0.54, 0.70)], thin);
+            p.painter
+                .line_segment([p.at(0.44, 0.38), p.at(0.54, 0.30)], p.thin);
+            p.painter
+                .line_segment([p.at(0.54, 0.30), p.at(0.54, 0.70)], p.thin);
         }
+        _ => {}
+    }
+}
+
+/// 历史：撤销、重做。
+fn paint_history_icons(paint: &IconPaint<'_>, icon: Icon) {
+    let p = paint;
+    match icon {
         Icon::Undo => {
-            painter.add(egui::Shape::line(
+            p.painter.add(egui::Shape::line(
                 vec![
-                    at(rect, 0.24, 0.62),
-                    at(rect, 0.34, 0.34),
-                    at(rect, 0.62, 0.34),
-                    at(rect, 0.72, 0.56),
+                    p.at(0.24, 0.62),
+                    p.at(0.34, 0.34),
+                    p.at(0.62, 0.34),
+                    p.at(0.72, 0.56),
                 ],
-                stroke,
+                p.stroke,
             ));
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    at(rect, 0.14, 0.52),
-                    at(rect, 0.38, 0.52),
-                    at(rect, 0.26, 0.74),
-                ],
-                color,
+            p.painter.add(egui::Shape::convex_polygon(
+                vec![p.at(0.14, 0.52), p.at(0.38, 0.52), p.at(0.26, 0.74)],
+                p.color,
                 Stroke::NONE,
             ));
         }
         Icon::Redo => {
-            painter.add(egui::Shape::line(
+            p.painter.add(egui::Shape::line(
                 vec![
-                    at(rect, 0.76, 0.62),
-                    at(rect, 0.66, 0.34),
-                    at(rect, 0.38, 0.34),
-                    at(rect, 0.28, 0.56),
+                    p.at(0.76, 0.62),
+                    p.at(0.66, 0.34),
+                    p.at(0.38, 0.34),
+                    p.at(0.28, 0.56),
                 ],
-                stroke,
+                p.stroke,
             ));
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    at(rect, 0.86, 0.52),
-                    at(rect, 0.62, 0.52),
-                    at(rect, 0.74, 0.74),
-                ],
-                color,
+            p.painter.add(egui::Shape::convex_polygon(
+                vec![p.at(0.86, 0.52), p.at(0.62, 0.52), p.at(0.74, 0.74)],
+                p.color,
                 Stroke::NONE,
             ));
         }
+        _ => {}
+    }
+}
+
+/// 输出类：保存、复制、图钉。
+fn paint_output_icons(paint: &IconPaint<'_>, icon: Icon) {
+    let p = paint;
+    match icon {
         Icon::Save => {
             // 向下的箭头 + 托盘
-            painter.line_segment([at(rect, 0.5, 0.16), at(rect, 0.5, 0.62)], stroke);
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    at(rect, 0.30, 0.50),
-                    at(rect, 0.70, 0.50),
-                    at(rect, 0.5, 0.76),
-                ],
-                color,
+            p.painter
+                .line_segment([p.at(0.5, 0.16), p.at(0.5, 0.62)], p.stroke);
+            p.painter.add(egui::Shape::convex_polygon(
+                vec![p.at(0.30, 0.50), p.at(0.70, 0.50), p.at(0.5, 0.76)],
+                p.color,
                 Stroke::NONE,
             ));
-            painter.line_segment([at(rect, 0.20, 0.86), at(rect, 0.80, 0.86)], stroke);
+            p.painter
+                .line_segment([p.at(0.20, 0.86), p.at(0.80, 0.86)], p.stroke);
         }
         Icon::Copy => {
-            painter.rect_stroke(
-                Rect::from_min_max(at(rect, 0.16, 0.16), at(rect, 0.62, 0.62)),
+            p.painter.rect_stroke(
+                Rect::from_min_max(p.at(0.16, 0.16), p.at(0.62, 0.62)),
                 CornerRadius::same(2),
-                thin,
+                p.thin,
                 StrokeKind::Middle,
             );
-            painter.rect_stroke(
-                Rect::from_min_max(at(rect, 0.38, 0.38), at(rect, 0.84, 0.84)),
+            p.painter.rect_stroke(
+                Rect::from_min_max(p.at(0.38, 0.38), p.at(0.84, 0.84)),
                 CornerRadius::same(2),
-                stroke,
+                p.stroke,
                 StrokeKind::Middle,
             );
         }
         Icon::Pin => {
             // 图钉：针杆 + 圆头
-            painter.circle_filled(
-                Pos2::new(rect.center().x, rect.min.y + rect.height() * 0.32),
-                rect.width() * 0.22,
-                color,
+            p.painter.circle_filled(
+                Pos2::new(p.rect.center().x, p.rect.min.y + p.rect.height() * 0.32),
+                p.rect.width() * 0.22,
+                p.color,
             );
-            painter.line_segment([at(rect, 0.5, 0.50), at(rect, 0.5, 0.86)], stroke);
-            painter.line_segment([at(rect, 0.26, 0.50), at(rect, 0.74, 0.50)], stroke);
+            p.painter
+                .line_segment([p.at(0.5, 0.50), p.at(0.5, 0.86)], p.stroke);
+            p.painter
+                .line_segment([p.at(0.26, 0.50), p.at(0.74, 0.50)], p.stroke);
         }
+        _ => {}
+    }
+}
+
+/// 视图类：扫描取景框、放大镜、显示器。
+fn paint_view_icons(paint: &IconPaint<'_>, icon: Icon) {
+    let p = paint;
+    match icon {
         Icon::Scan => {
             // 四角取景框 + 文字线
             let len = 0.26;
             for (cx, cy) in [(0.14, 0.14), (0.86, 0.14), (0.14, 0.86), (0.86, 0.86)] {
                 let sx = if cx < 0.5 { 1.0 } else { -1.0 };
                 let sy = if cy < 0.5 { 1.0 } else { -1.0 };
-                painter.line_segment([at(rect, cx, cy), at(rect, cx + len * sx, cy)], stroke);
-                painter.line_segment([at(rect, cx, cy), at(rect, cx, cy + len * sy)], stroke);
+                p.painter
+                    .line_segment([p.at(cx, cy), p.at(cx + len * sx, cy)], p.stroke);
+                p.painter
+                    .line_segment([p.at(cx, cy), p.at(cx, cy + len * sy)], p.stroke);
             }
-            painter.line_segment([at(rect, 0.34, 0.44), at(rect, 0.66, 0.44)], thin);
-            painter.line_segment([at(rect, 0.34, 0.58), at(rect, 0.56, 0.58)], thin);
-        }
-        Icon::Gear => {
-            let center = rect.center();
-            let outer = rect.width() * 0.34;
-            let inner = rect.width() * 0.14;
-            for i in 0..8 {
-                let angle = i as f32 * std::f32::consts::TAU / 8.0;
-                let dir = Vec2::new(angle.cos(), angle.sin());
-                painter.line_segment(
-                    [center + dir * inner, center + dir * outer],
-                    Stroke::new(2.2, color),
-                );
-            }
-            painter.circle_stroke(center, inner, thin);
-        }
-        Icon::Close => {
-            painter.line_segment([at(rect, 0.24, 0.24), at(rect, 0.76, 0.76)], stroke);
-            painter.line_segment([at(rect, 0.76, 0.24), at(rect, 0.24, 0.76)], stroke);
-        }
-        Icon::Trash => {
-            painter.line_segment([at(rect, 0.18, 0.28), at(rect, 0.82, 0.28)], stroke);
-            painter.rect_stroke(
-                Rect::from_min_max(at(rect, 0.26, 0.28), at(rect, 0.74, 0.86)),
-                CornerRadius::same(2),
-                thin,
-                StrokeKind::Middle,
-            );
-            painter.line_segment([at(rect, 0.42, 0.18), at(rect, 0.58, 0.18)], thin);
-        }
-        Icon::Scroll => {
-            // 一张向下延伸的长纸 + 底部续接箭头：直观表达「一直往下拼」
-            painter.rect_stroke(
-                Rect::from_min_max(at(rect, 0.30, 0.12), at(rect, 0.70, 0.58)),
-                CornerRadius::same(2),
-                stroke,
-                StrokeKind::Middle,
-            );
-            painter.line_segment([at(rect, 0.30, 0.72), at(rect, 0.70, 0.72)], thin);
-            painter.line_segment([at(rect, 0.30, 0.82), at(rect, 0.70, 0.82)], thin);
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    at(rect, 0.42, 0.62),
-                    at(rect, 0.58, 0.62),
-                    at(rect, 0.50, 0.78),
-                ],
-                color,
-                Stroke::NONE,
-            ));
+            p.painter
+                .line_segment([p.at(0.34, 0.44), p.at(0.66, 0.44)], p.thin);
+            p.painter
+                .line_segment([p.at(0.34, 0.58), p.at(0.56, 0.58)], p.thin);
         }
         Icon::Magnifier => {
-            painter.circle_stroke(
+            p.painter.circle_stroke(
                 Pos2::new(
-                    rect.min.x + rect.width() * 0.42,
-                    rect.min.y + rect.height() * 0.42,
+                    p.rect.min.x + p.rect.width() * 0.42,
+                    p.rect.min.y + p.rect.height() * 0.42,
                 ),
-                rect.width() * 0.24,
-                stroke,
+                p.rect.width() * 0.24,
+                p.stroke,
             );
-            painter.line_segment([at(rect, 0.60, 0.60), at(rect, 0.84, 0.84)], stroke);
+            p.painter
+                .line_segment([p.at(0.60, 0.60), p.at(0.84, 0.84)], p.stroke);
         }
         Icon::Monitor => {
-            painter.rect_stroke(
-                Rect::from_min_max(at(rect, 0.12, 0.16), at(rect, 0.88, 0.70)),
+            p.painter.rect_stroke(
+                Rect::from_min_max(p.at(0.12, 0.16), p.at(0.88, 0.70)),
                 CornerRadius::same(2),
-                stroke,
+                p.stroke,
                 StrokeKind::Middle,
             );
-            painter.line_segment([at(rect, 0.50, 0.70), at(rect, 0.50, 0.86)], stroke);
-            painter.line_segment([at(rect, 0.30, 0.86), at(rect, 0.70, 0.86)], stroke);
+            p.painter
+                .line_segment([p.at(0.50, 0.70), p.at(0.50, 0.86)], p.stroke);
+            p.painter
+                .line_segment([p.at(0.30, 0.86), p.at(0.70, 0.86)], p.stroke);
         }
+        _ => {}
+    }
+}
+
+/// 图层与历史：眼睛、图层、时钟。
+fn paint_layer_icons(paint: &IconPaint<'_>, icon: Icon) {
+    let p = paint;
+    match icon {
         Icon::Eye => {
-            painter.add(egui::Shape::line(
+            p.painter.add(egui::Shape::line(
                 vec![
-                    at(rect, 0.12, 0.50),
-                    at(rect, 0.34, 0.26),
-                    at(rect, 0.66, 0.26),
-                    at(rect, 0.88, 0.50),
-                    at(rect, 0.66, 0.74),
-                    at(rect, 0.34, 0.74),
-                    at(rect, 0.12, 0.50),
+                    p.at(0.12, 0.50),
+                    p.at(0.34, 0.26),
+                    p.at(0.66, 0.26),
+                    p.at(0.88, 0.50),
+                    p.at(0.66, 0.74),
+                    p.at(0.34, 0.74),
+                    p.at(0.12, 0.50),
                 ],
-                stroke,
+                p.stroke,
             ));
-            painter.circle_stroke(rect.center(), rect.width() * 0.16, thin);
+            p.painter
+                .circle_stroke(p.rect.center(), p.rect.width() * 0.16, p.thin);
         }
         Icon::Layers => {
             let top = [
-                at(rect, 0.50, 0.14),
-                at(rect, 0.88, 0.34),
-                at(rect, 0.50, 0.54),
-                at(rect, 0.12, 0.34),
+                p.at(0.50, 0.14),
+                p.at(0.88, 0.34),
+                p.at(0.50, 0.54),
+                p.at(0.12, 0.34),
             ];
-            painter.add(egui::Shape::closed_line(top.to_vec(), stroke));
-            painter.add(egui::Shape::line(
-                vec![
-                    at(rect, 0.12, 0.52),
-                    at(rect, 0.50, 0.72),
-                    at(rect, 0.88, 0.52),
-                ],
-                thin,
+            p.painter
+                .add(egui::Shape::closed_line(top.to_vec(), p.stroke));
+            p.painter.add(egui::Shape::line(
+                vec![p.at(0.12, 0.52), p.at(0.50, 0.72), p.at(0.88, 0.52)],
+                p.thin,
             ));
-            painter.add(egui::Shape::line(
-                vec![
-                    at(rect, 0.12, 0.70),
-                    at(rect, 0.50, 0.90),
-                    at(rect, 0.88, 0.70),
-                ],
-                thin,
+            p.painter.add(egui::Shape::line(
+                vec![p.at(0.12, 0.70), p.at(0.50, 0.90), p.at(0.88, 0.70)],
+                p.thin,
             ));
         }
         Icon::History => {
-            painter.circle_stroke(rect.center(), rect.width() * 0.34, stroke);
-            painter.line_segment([rect.center(), at(rect, 0.50, 0.26)], thin);
-            painter.line_segment([rect.center(), at(rect, 0.70, 0.56)], thin);
-            painter.line_segment([at(rect, 0.22, 0.26), at(rect, 0.38, 0.26)], thin);
+            p.painter
+                .circle_stroke(p.rect.center(), p.rect.width() * 0.34, p.stroke);
+            p.painter
+                .line_segment([p.rect.center(), p.at(0.50, 0.26)], p.thin);
+            p.painter
+                .line_segment([p.rect.center(), p.at(0.70, 0.56)], p.thin);
+            p.painter
+                .line_segment([p.at(0.22, 0.26), p.at(0.38, 0.26)], p.thin);
+        }
+        _ => {}
+    }
+}
+
+/// 工具类：齿轮、关闭。
+fn paint_utility_icons(paint: &IconPaint<'_>, icon: Icon) {
+    let p = paint;
+    match icon {
+        Icon::Gear => {
+            let center = p.rect.center();
+            let outer = p.rect.width() * 0.34;
+            let inner = p.rect.width() * 0.14;
+            for i in 0..8 {
+                let angle = i as f32 * std::f32::consts::TAU / 8.0;
+                let dir = Vec2::new(angle.cos(), angle.sin());
+                p.painter.line_segment(
+                    [center + dir * inner, center + dir * outer],
+                    Stroke::new(2.2, p.color),
+                );
+            }
+            p.painter.circle_stroke(center, inner, p.thin);
+        }
+        Icon::Close => {
+            p.painter
+                .line_segment([p.at(0.24, 0.24), p.at(0.76, 0.76)], p.stroke);
+            p.painter
+                .line_segment([p.at(0.76, 0.24), p.at(0.24, 0.76)], p.stroke);
+        }
+        _ => {}
+    }
+}
+
+/// 文件类：垃圾桶、文件夹。
+fn paint_file_icons(paint: &IconPaint<'_>, icon: Icon) {
+    let p = paint;
+    match icon {
+        Icon::Trash => {
+            p.painter
+                .line_segment([p.at(0.18, 0.28), p.at(0.82, 0.28)], p.stroke);
+            p.painter.rect_stroke(
+                Rect::from_min_max(p.at(0.26, 0.28), p.at(0.74, 0.86)),
+                CornerRadius::same(2),
+                p.thin,
+                StrokeKind::Middle,
+            );
+            p.painter
+                .line_segment([p.at(0.42, 0.18), p.at(0.58, 0.18)], p.thin);
         }
         Icon::Folder => {
-            painter.add(egui::Shape::line(
+            p.painter.add(egui::Shape::line(
                 vec![
-                    at(rect, 0.14, 0.30),
-                    at(rect, 0.40, 0.30),
-                    at(rect, 0.48, 0.40),
-                    at(rect, 0.86, 0.40),
-                    at(rect, 0.86, 0.80),
-                    at(rect, 0.14, 0.80),
-                    at(rect, 0.14, 0.30),
+                    p.at(0.14, 0.30),
+                    p.at(0.40, 0.30),
+                    p.at(0.48, 0.40),
+                    p.at(0.86, 0.40),
+                    p.at(0.86, 0.80),
+                    p.at(0.14, 0.80),
+                    p.at(0.14, 0.30),
                 ],
-                stroke,
+                p.stroke,
             ));
         }
+        _ => {}
     }
 }
 
@@ -1887,7 +2356,7 @@ mod tests {
             Some(on_picker),
             &buttons,
             Some(outer),
-            true
+            ClickLayer::Foreground
         ));
 
         // 真正点画布：既不在任何按钮/外层弹窗里，也不在 Foreground 弹层上。
@@ -1896,7 +2365,7 @@ mod tests {
             Some(canvas),
             &buttons,
             Some(outer),
-            false
+            ClickLayer::Other
         ));
 
         // 原路径不回归：按钮与外层弹窗内的点击仍算内部；指针离开则算外部。
@@ -1904,15 +2373,20 @@ mod tests {
             Some(toggle.center()),
             &buttons,
             None,
-            false
+            ClickLayer::Other
         ));
         assert!(popup_click_belongs_to_toolbar(
             Some(outer.center()),
             &buttons,
             Some(outer),
-            false
+            ClickLayer::Other
         ));
-        assert!(!popup_click_belongs_to_toolbar(None, &buttons, None, false));
+        assert!(!popup_click_belongs_to_toolbar(
+            None,
+            &buttons,
+            None,
+            ClickLayer::Other
+        ));
     }
 
     fn render_toolbar_twice(
@@ -1928,7 +2402,15 @@ mod tests {
                 ..Default::default()
             };
             ctx.run_ui(raw, |ui| {
-                last_action = show(ui.ctx(), state, &Theme::dark(), anchor, screen);
+                last_action = show(
+                    ToolbarInput {
+                        ctx: ui.ctx(),
+                        theme: &Theme::dark(),
+                        anchor,
+                        screen,
+                    },
+                    state,
+                );
             })
             .drop_without_applying_deltas();
         }
@@ -2048,7 +2530,15 @@ mod tests {
                 ..Default::default()
             };
             ctx.run_ui(raw, |ui| {
-                let _ = show(ui.ctx(), &mut state, &Theme::dark(), anchor, screen);
+                let _ = show(
+                    ToolbarInput {
+                        ctx: ui.ctx(),
+                        theme: &Theme::dark(),
+                        anchor,
+                        screen,
+                    },
+                    &mut state,
+                );
             })
             .drop_without_applying_deltas();
             widths.push(state.popup_measured_size.x);
@@ -2103,7 +2593,15 @@ mod tests {
                 ..Default::default()
             };
             let frame_out = ctx.run_ui(raw, |ui| {
-                let _ = show(ui.ctx(), &mut state, &theme, anchor, screen);
+                let _ = show(
+                    ToolbarInput {
+                        ctx: ui.ctx(),
+                        theme: &theme,
+                        anchor,
+                        screen,
+                    },
+                    &mut state,
+                );
             });
             if frame == 0 {
                 frame_out.drop_without_applying_deltas();

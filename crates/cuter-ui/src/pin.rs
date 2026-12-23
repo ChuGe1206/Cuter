@@ -95,6 +95,24 @@ pub enum PinAction {
     DragOut,
 }
 
+/// 贴图鼠标穿透开关（替代 bool 位置参数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickThroughState {
+    /// 关闭鼠标穿透，贴图可接收点击。
+    Disabled,
+    /// 开启鼠标穿透，点击落到下方窗口。
+    Enabled,
+}
+
+/// 贴图圆角开关（替代 bool 位置参数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundedState {
+    /// 关闭圆角。
+    Off,
+    /// 开启圆角。
+    On,
+}
+
 /// 贴图窗口的哪条边（或哪个角）被按住了。
 ///
 /// 存在的理由：贴图窗口只有一个"整窗拖动"手感时，鼠标贴到图边是普通箭头，
@@ -399,6 +417,80 @@ pub struct Pin {
     status_until: Option<f64>,
 }
 
+/// 贴图一帧内用到的输入快照。
+struct PinInput {
+    hover: Option<Pos2>,
+    scroll: f32,
+    secondary: bool,
+    middle: bool,
+    ctrl: bool,
+    primary_pressed: bool,
+    primary_down: bool,
+    primary_released: bool,
+    middle_down: bool,
+    middle_released: bool,
+    pointer: Option<Pos2>,
+    opacity_wheel: f32,
+}
+
+impl PinInput {
+    /// 一次读取本帧的指针、键盘与滚轮输入。
+    fn read(ctx: &egui::Context) -> Self {
+        let mut input = ctx.input(|i| Self {
+            hover: i.pointer.hover_pos(),
+            scroll: i.smooth_scroll_delta.y,
+            secondary: i.pointer.button_pressed(PointerButton::Secondary),
+            middle: i.pointer.button_pressed(PointerButton::Middle),
+            ctrl: i.modifiers.ctrl,
+            primary_pressed: i.pointer.button_pressed(PointerButton::Primary),
+            primary_down: i.pointer.button_down(PointerButton::Primary),
+            primary_released: i.pointer.button_released(PointerButton::Primary),
+            middle_down: i.pointer.button_down(PointerButton::Middle),
+            middle_released: i.pointer.button_released(PointerButton::Middle),
+            pointer: i.pointer.latest_pos(),
+            opacity_wheel: 0.0,
+        });
+        // egui 默认把 Ctrl+滚轮消费成 zoom（`smooth_scroll_delta` 会保持 0），
+        // 所以要调不透明度必须直接看本帧的原始滚轮事件。
+        if input.ctrl {
+            input.opacity_wheel = ctx.input(|i| ctrl_wheel_scroll(&i.events));
+        }
+        input
+    }
+}
+
+/// 一帧贴图的屏幕范围与内容矩形。
+#[derive(Clone, Copy)]
+struct PinView {
+    screen: Rect,
+    content: Rect,
+}
+
+/// 键盘快捷键：Esc 关闭、Ctrl+C/S/O 分别复制/保存/识别文字。
+fn handle_shortcuts(ctx: &egui::Context) -> Option<PinAction> {
+    let (escape, ctrl_c, ctrl_s, ctrl_o) = ctx.input(|i| {
+        (
+            i.key_pressed(Key::Escape),
+            i.modifiers.ctrl && i.key_pressed(Key::C),
+            i.modifiers.ctrl && i.key_pressed(Key::S),
+            i.modifiers.ctrl && i.key_pressed(Key::O),
+        )
+    });
+    if escape {
+        return Some(PinAction::Close);
+    }
+    if ctrl_c {
+        return Some(PinAction::Copy);
+    }
+    if ctrl_s {
+        return Some(PinAction::Save);
+    }
+    if ctrl_o {
+        return Some(PinAction::Ocr);
+    }
+    None
+}
+
 impl Pin {
     /// 创建贴图内容。`window_size` 为宿主实际创建的窗口尺寸（物理像素）。
     #[must_use]
@@ -582,8 +674,8 @@ impl Pin {
     ///
     /// 穿透开着的时候窗口收不到任何鼠标事件，「在菜单里关掉」这条路根本走不通——
     /// 用户点不到那颗开关。所以必须有一条窗口外的路：托盘菜单调这里。
-    pub fn set_click_through(&mut self, enabled: bool) {
-        self.click_through = enabled;
+    pub fn set_click_through(&mut self, state: ClickThroughState) {
+        self.click_through = state == ClickThroughState::Enabled;
     }
 
     /// 更新当前显示器/工作区的绝对矩形（egui 点），供右键菜单贴边时使用。
@@ -670,7 +762,60 @@ impl Pin {
 
         let screen = ctx.viewport_rect();
         self.window_size = screen.size();
+        let content = self.paint_image(ctx);
+        let view = PinView { screen, content };
+        let input = PinInput::read(ctx);
 
+        if let Some(a) = self.handle_edge_resize(ctx, view, &input) {
+            action = Some(a);
+        }
+        if let Some(a) = handle_shortcuts(ctx) {
+            return Some(a);
+        }
+
+        // 中键单击候选必须跨帧存在：按下和松开通常落在不同 pass。
+        self.clear_stale_middle_click(&input);
+
+        // ---- 滚轮：单独滚 = 缩放，Ctrl + 滚 = 不透明度（常见手感）----
+        // `zoom_within_window` 时不发任何动作：内容已经在本帧按新缩放重绘，
+        // 窗口尺寸保持原样，正是「只放大内容」的含义。
+        if let Some(a) = self.handle_wheel(ctx, &input) {
+            action = Some(a);
+        }
+        if let Some(a) = self.handle_pointer_buttons(ctx, view.screen, &input) {
+            action = Some(a);
+        }
+        if let Some(a) = self.update_drag_out(&input) {
+            action = Some(a);
+        }
+        if let Some(a) = self.handle_middle_release(&input) {
+            action = Some(a);
+        }
+
+        self.paint_overlays(ctx, screen, &input);
+
+        action
+    }
+
+    /// 拖出提示、一次性提示到期与底部状态文字。
+    fn paint_overlays(&mut self, ctx: &egui::Context, screen: Rect, input: &PinInput) {
+        // 按住 Ctrl 悬停时给一句提示：这个手势不看文档是猜不到的
+        if input.ctrl && input.hover.is_some() && self.drag_out_armed.is_none() {
+            self.paint_drag_hint(ctx, screen);
+        }
+        // 一次性提示到点就撤：它是"回应刚才那一下"，看完就该走味，
+        // 留在窗口底边会一直挡着图。
+        self.update_toast(ctx);
+        // 菜单开着时不画提示：菜单展开后窗口底边落到菜单行里头，照旧画在底边会压在
+        // 「关闭贴图」那一行上（实测提示糊在最后一行）。菜单本身就自带状态：
+        // 开关的开/关、不透明度的百分比都在行里写着。
+        if !self.menu_open {
+            self.paint_status(ctx, screen);
+        }
+    }
+
+    /// 绘制投影、图片与边框，返回本帧内容矩形。
+    fn paint_image(&mut self, ctx: &egui::Context) -> Rect {
         // 先算好绘制矩形，再借 texture（`texture()` 需要 &mut self）
         let content = self.content_rect();
         let texture = self.texture(ctx).id();
@@ -701,44 +846,46 @@ impl Pin {
                 StrokeKind::Inside,
             );
         }
+        content
+    }
 
-        // ---- 键鼠输入 ----
-        #[allow(clippy::type_complexity)]
-        let (
-            hover,
-            scroll,
-            secondary,
-            middle,
-            ctrl,
-            primary_pressed,
-            primary_down,
-            primary_released,
-            middle_down,
-            middle_released,
-            pointer,
-        ) = ctx.input(|i| {
-            (
-                i.pointer.hover_pos(),
-                i.smooth_scroll_delta.y,
-                i.pointer.button_pressed(PointerButton::Secondary),
-                i.pointer.button_pressed(PointerButton::Middle),
-                i.modifiers.ctrl,
-                i.pointer.button_pressed(PointerButton::Primary),
-                i.pointer.button_down(PointerButton::Primary),
-                i.pointer.button_released(PointerButton::Primary),
-                i.pointer.button_down(PointerButton::Middle),
-                i.pointer.button_released(PointerButton::Middle),
-                i.pointer.latest_pos(),
-            )
-        });
-        // egui 默认把 Ctrl+滚轮消费成 zoom（`smooth_scroll_delta` 会保持 0），
-        // 所以要调不透明度必须直接看本帧的原始滚轮事件。
-        let opacity_wheel = if ctrl {
-            ctx.input(|i| ctrl_wheel_scroll(&i.events))
-        } else {
-            0.0
-        };
+    /// 取消已经失效的中键单击候选。
+    fn clear_stale_middle_click(&mut self, input: &PinInput) {
+        if input.primary_pressed
+            || input.primary_released
+            || input.secondary
+            || (self.middle_click_pending && !input.middle_down && !input.middle_released)
+        {
+            self.middle_click_pending = false;
+        }
+    }
 
+    /// 处理滚轮：单独滚缩放，Ctrl+滚改不透明度。
+    fn handle_wheel(&mut self, ctx: &egui::Context, input: &PinInput) -> Option<PinAction> {
+        if input.ctrl {
+            if input.opacity_wheel.abs() > 0.1 && self.adjust_opacity(input.opacity_wheel) {
+                let text = fill!(tr!("不透明度 {}%"), format!("{:.0}", self.opacity * 100.0));
+                self.toast(ctx, text);
+                return Some(PinAction::SetOpacity(self.opacity));
+            }
+            return None;
+        }
+        if self.zoom_by(input.scroll) && !self.zoom_within_window {
+            return Some(PinAction::Resize {
+                size: self.desired_window_size(),
+                at: None,
+            });
+        }
+        None
+    }
+
+    /// 边缘/角拖拽缩放：按下时记录起点，拖动时按相对位移改缩放。
+    fn handle_edge_resize(
+        &mut self,
+        ctx: &egui::Context,
+        view: PinView,
+        input: &PinInput,
+    ) -> Option<PinAction> {
         // ---- 边缘缩放：贴着图边/图角按下时改尺寸，图中间按下才是移动窗口 ----
         //
         // 「只放大内容」模式下窗口尺寸是钉死的，拖边没有意义，所以直接不给缩放区，
@@ -746,21 +893,25 @@ impl Pin {
         let resize_edge = if self.zoom_within_window {
             None
         } else {
-            hover.and_then(|p| edge_at_window(content, screen, p))
+            input
+                .hover
+                .and_then(|p| edge_at_window(view.content, view.screen, p))
         };
-        if primary_pressed && let Some(edge) = resize_edge {
+        if input.primary_pressed
+            && let Some(edge) = resize_edge
+        {
             log::debug!(
                 "贴图拉边开始：{:?} 起点={:?} 内容={:?} 窗口={:?}",
                 edge,
-                hover.unwrap_or_default(),
-                content,
-                screen
+                input.hover.unwrap_or_default(),
+                view.content,
+                view.screen
             );
             self.resize = Some(PinResize {
                 edge,
-                start: hover.unwrap_or_default(),
+                start: input.hover.unwrap_or_default(),
                 start_scale: self.scale,
-                start_content: content.size(),
+                start_content: view.content.size(),
             });
         }
         if let Some(edge) = resize_edge
@@ -769,110 +920,89 @@ impl Pin {
             ctx.set_cursor_icon(edge.cursor());
         }
         if let Some(drag) = self.resize {
-            if primary_down {
-                if let Some(now) = pointer {
-                    let next = scale_after_drag(
-                        drag.start_scale,
-                        drag.edge,
-                        now - drag.start,
-                        drag.start_content,
-                    );
-                    log::debug!(
-                        "贴图拉边：{:?} 位移={:?} 下一缩放={:.4} 当前={:.4}",
-                        drag.edge,
-                        now - drag.start,
-                        next,
-                        self.scale
-                    );
-                    if (next - self.scale).abs() > f32::EPSILON {
-                        self.scale = next;
-                        let want = self.desired_window_size();
-                        // 往左/往上长时要连带把窗口挪过去，否则抓在手里的那条边会被甩开
-                        // （窗口默认钉住左上角，往左拉就变成"右边缘在动"）。
-                        let mut at = None;
-                        let grows_left = drag.edge.horizontal() && drag.edge.x_sign() < 0.0;
-                        let grows_up = drag.edge.vertical() && drag.edge.y_sign() < 0.0;
-                        if grows_left || grows_up {
-                            // 单位和窗口一致：`desired_window_size` 是图片像素，
-                            // `viewport_rect`/`outer_rect` 是 egui 点，换算一次再相减。
-                            let ppp = ctx.pixels_per_point().max(0.1);
-                            let now_size = ctx.viewport_rect().size();
-                            let target = egui::vec2(want.w as f32, want.h as f32) / ppp;
-                            let delta = target - now_size;
-                            let mut shift = egui::Vec2::ZERO;
-                            if grows_left {
-                                shift.x = -delta.x;
-                            }
-                            if grows_up {
-                                shift.y = -delta.y;
-                            }
-                            if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
-                                at = Some(outer.min + shift);
-                            }
-                        }
-                        action = Some(PinAction::Resize { size: want, at });
-                    }
-                }
-            } else {
-                self.resize = None;
+            if input.primary_down {
+                return self.drag_resize(ctx, drag, input.pointer);
             }
+            self.resize = None;
         }
+        None
+    }
 
-        // ---- 键盘 ----
-        let (escape, ctrl_c, ctrl_s, ctrl_o) = ctx.input(|i| {
-            (
-                i.key_pressed(Key::Escape),
-                i.modifiers.ctrl && i.key_pressed(Key::C),
-                i.modifiers.ctrl && i.key_pressed(Key::S),
-                i.modifiers.ctrl && i.key_pressed(Key::O),
-            )
-        });
-        if escape {
-            return Some(PinAction::Close);
+    /// 按当前拖拽位移计算新缩放，必要时同时移动窗口保持抓边跟手。
+    fn drag_resize(
+        &mut self,
+        ctx: &egui::Context,
+        drag: PinResize,
+        pointer: Option<Pos2>,
+    ) -> Option<PinAction> {
+        let now = pointer?;
+        let next = scale_after_drag(
+            drag.start_scale,
+            drag.edge,
+            now - drag.start,
+            drag.start_content,
+        );
+        log::debug!(
+            "贴图拉边：{:?} 位移={:?} 下一缩放={:.4} 当前={:.4}",
+            drag.edge,
+            now - drag.start,
+            next,
+            self.scale
+        );
+        if (next - self.scale).abs() <= f32::EPSILON {
+            return None;
         }
-        if ctrl_c {
-            return Some(PinAction::Copy);
-        }
-        if ctrl_s {
-            return Some(PinAction::Save);
-        }
-        if ctrl_o {
-            return Some(PinAction::Ocr);
-        }
+        self.scale = next;
+        let want = self.desired_window_size();
+        let at = Self::resize_anchor_at(ctx, drag.edge, want);
+        Some(PinAction::Resize { size: want, at })
+    }
 
-        // 中键单击候选必须跨帧存在：按下和松开通常落在不同 pass。主键按下/松开、
-        // 右键、或中键状态已经丢失（失焦后没有 release 事件）都取消候选；拖动成时
-        // 会在下面单独清除。
-        if primary_pressed
-            || primary_released
-            || secondary
-            || (self.middle_click_pending && !middle_down && !middle_released)
-        {
-            self.middle_click_pending = false;
+    /// 往左/往上增长时计算窗口左上角的新位置，保证抓边不甩开。
+    fn resize_anchor_at(ctx: &egui::Context, edge: PinEdge, want: Size) -> Option<Pos2> {
+        let grows_left = edge.horizontal() && edge.x_sign() < 0.0;
+        let grows_up = edge.vertical() && edge.y_sign() < 0.0;
+        if !grows_left && !grows_up {
+            return None;
         }
-
-        // ---- 滚轮：单独滚 = 缩放，Ctrl + 滚 = 不透明度（常见手感）----
-        // `zoom_within_window` 时不发任何动作：内容已经在本帧按新缩放重绘，
-        // 窗口尺寸保持原样，正是「只放大内容」的含义。
-        if ctrl {
-            if opacity_wheel.abs() > 0.1 && self.adjust_opacity(opacity_wheel) {
-                let text = fill!(tr!("不透明度 {}%"), format!("{:.0}", self.opacity * 100.0));
-                self.toast(ctx, text);
-                action = Some(PinAction::SetOpacity(self.opacity));
-            }
-        } else if self.zoom_by(scroll) && !self.zoom_within_window {
-            action = Some(PinAction::Resize {
-                size: self.desired_window_size(),
-                at: None,
-            });
+        // 往左/往上长时要连带把窗口挪过去，否则抓在手里的那条边会被甩开
+        // （窗口默认钉住左上角，往左拉就变成"右边缘在动"）。
+        // 单位和窗口一致：`desired_window_size` 是图片像素，
+        // `viewport_rect`/`outer_rect` 是 egui 点，换算一次再相减。
+        let ppp = ctx.pixels_per_point().max(0.1);
+        let now_size = ctx.viewport_rect().size();
+        let target = egui::vec2(want.w as f32, want.h as f32) / ppp;
+        let delta = target - now_size;
+        let mut shift = egui::Vec2::ZERO;
+        if grows_left {
+            shift.x = -delta.x;
         }
+        if grows_up {
+            shift.y = -delta.y;
+        }
+        let outer = ctx.input(|i| i.viewport().outer_rect)?;
+        Some(outer.min + shift)
+    }
 
+    /// 右键菜单、拖出手势的起点与窗口拖动。
+    ///
+    /// **Ctrl + 左键拖动**、或**中键拖动** = 把这张图拖到别的程序里（OLE 拖放，宿主负责）。
+    /// 两个手势都给：`Ctrl+左键` 是顺手的，但它依赖窗口有键盘焦点（egui 的 `modifiers`
+    /// 来自焦点窗口的按键事件）；中键不依赖任何修饰键，所以在"贴图没被激活"的情况下
+    /// 也一定能用。先只记下起点：一按下就起拖会把手抖当拖拽，必须先移动超过阈值。
+    fn handle_pointer_buttons(
+        &mut self,
+        ctx: &egui::Context,
+        screen: Rect,
+        input: &PinInput,
+    ) -> Option<PinAction> {
+        let mut action = None;
         // ---- 右键菜单 ----
-        if secondary {
+        if input.secondary {
             self.menu_open = !self.menu_open;
             if self.menu_open {
                 // 菜单比贴图窗口大：先撑窗口，否则下半截会被窗口边界裁掉
-                self.grow_for_menu(ctx, hover.unwrap_or(screen.center()));
+                self.grow_for_menu(ctx, input.hover.unwrap_or(screen.center()));
                 action = Some(PinAction::Resize {
                     size: self.desired_window_size(),
                     at: None,
@@ -880,92 +1010,99 @@ impl Pin {
             }
         }
         if self.menu_open {
-            if let Some(a) = self.menu_ui(ctx, hover.unwrap_or(screen.center())) {
+            if let Some(a) = self.menu_ui(ctx, input.hover.unwrap_or(screen.center())) {
                 action = Some(a);
             }
             self.debug_draw_state(ctx);
             // 点击菜单之外关闭
             if ctx.input(|i| i.pointer.any_click())
-                && hover.is_some_and(|p| !self.menu_rect(screen, hover.unwrap_or(p)).contains(p))
-                && !secondary
+                && input
+                    .hover
+                    .is_some_and(|p| !self.menu_rect(screen, input.hover.unwrap_or(p)).contains(p))
+                && !input.secondary
             {
                 self.menu_open = false;
             }
-        } else if hover.is_some() && ((ctrl && primary_pressed) || middle) {
-            // **Ctrl + 左键拖动**、或**中键拖动** = 把这张图拖到别的程序里（OLE 拖放，宿主负责）。
-            //
-            // 两个手势都给：`Ctrl+左键` 是顺手的，但它依赖窗口有键盘焦点
-            // （egui 的 `modifiers` 来自焦点窗口的按键事件）；中键不依赖任何修饰键，
-            // 所以在"贴图没被激活"的情况下也一定能用。
-            //
-            // 先只记下起点：一按下就起拖会把手抖当拖拽，必须先移动超过阈值。
-            self.drag_out_armed = pointer.or(hover);
-            self.drag_out_middle = middle;
+        } else if input.hover.is_some() && ((input.ctrl && input.primary_pressed) || input.middle) {
+            self.drag_out_armed = input.pointer.or(input.hover);
+            self.drag_out_middle = input.middle;
             // 仅中键、且没有别的键同时按下才算中键单击候选；Ctrl+左键拖出不是单击。
-            self.middle_click_pending = middle && !primary_down && !primary_pressed;
-        } else if hover.is_some() && primary_pressed && self.resize.is_none() {
+            self.middle_click_pending =
+                input.middle && !input.primary_down && !input.primary_pressed;
+        } else if input.hover.is_some() && input.primary_pressed && self.resize.is_none() {
             // 用系统的窗口拖拽，避免自己实现与 DPI 相关的位移换算
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
+        action
+    }
 
-        // 已经按下：移动超过阈值就起拖（只发一次）
-        if let Some(origin) = self.drag_out_armed {
-            let still_held = if self.drag_out_middle {
-                middle_down
+    /// 已经按下：移动超过阈值就起拖（只发一次）。
+    fn update_drag_out(&mut self, input: &PinInput) -> Option<PinAction> {
+        let origin = self.drag_out_armed?;
+        let still_held = if self.drag_out_middle {
+            input.middle_down
+        } else {
+            input.ctrl && input.primary_down
+        };
+        if !still_held {
+            // 松手了但没超过阈值：当成普通点击
+            self.drag_out_armed = None;
+            self.drag_out_middle = false;
+            return None;
+        }
+        let now = input.pointer?;
+        if (now - origin).length() <= DRAG_OUT_THRESHOLD {
+            return None;
+        }
+        log::debug!(
+            "贴图起拖：距离 {:.1}（{}-drag）",
+            (now - origin).length(),
+            if self.drag_out_middle {
+                "middle"
             } else {
-                ctrl && primary_down
-            };
-            if !still_held {
-                // 松手了但没超过阈值：当成普通点击
-                self.drag_out_armed = None;
-                self.drag_out_middle = false;
-            } else if let Some(now) = pointer
-                && (now - origin).length() > DRAG_OUT_THRESHOLD
-            {
-                log::debug!(
-                    "贴图起拖：距离 {:.1}（{}-drag）",
-                    (now - origin).length(),
-                    if self.drag_out_middle {
-                        "middle"
-                    } else {
-                        "ctrl+left"
-                    }
-                );
-                // 拖成了：这一下就不是"中键单击"，不该再恢复缩放
-                self.drag_out_armed = None;
-                self.drag_out_middle = false;
-                self.middle_click_pending = false;
-                action = Some(PinAction::DragOut);
+                "ctrl+left"
             }
-        }
-        // 中键单击（没拖成）→ 恢复 100%
-        if middle_released {
-            let was_middle_click = self.middle_click_pending;
-            self.middle_click_pending = false;
-            if was_middle_click && self.reset_zoom() && !self.zoom_within_window {
-                action = Some(PinAction::Resize {
-                    size: self.desired_window_size(),
-                    at: None,
-                });
-            }
-        }
+        );
+        // 拖成了：这一下就不是"中键单击"，不该再恢复缩放
+        self.drag_out_armed = None;
+        self.drag_out_middle = false;
+        self.middle_click_pending = false;
+        Some(PinAction::DragOut)
+    }
 
-        // 按住 Ctrl 悬停时给一句提示：这个手势不看文档是猜不到的
-        if ctrl && hover.is_some() && self.drag_out_armed.is_none() {
-            ctx.layer_painter(egui::LayerId::new(
-                Order::Tooltip,
-                Id::new("cuter-pin-drag-hint"),
-            ))
-            .text(
-                screen.center_top() + Vec2::new(0.0, 6.0),
-                Align2::CENTER_TOP,
-                tr!("拖动可以把这张图拖到别的程序里"),
-                egui::FontId::proportional(12.0),
-                self.theme.accent,
-            );
+    /// 中键单击（没拖成）→ 恢复 100%。
+    fn handle_middle_release(&mut self, input: &PinInput) -> Option<PinAction> {
+        if !input.middle_released {
+            return None;
         }
-        // 一次性提示到点就撤：它是"回应刚才那一下"，看完就该走味，
-        // 留在窗口底边会一直挡着图。
+        let was_middle_click = self.middle_click_pending;
+        self.middle_click_pending = false;
+        if was_middle_click && self.reset_zoom() && !self.zoom_within_window {
+            return Some(PinAction::Resize {
+                size: self.desired_window_size(),
+                at: None,
+            });
+        }
+        None
+    }
+
+    /// 按住 Ctrl 悬停时的拖出提示。
+    fn paint_drag_hint(&self, ctx: &egui::Context, screen: Rect) {
+        ctx.layer_painter(egui::LayerId::new(
+            Order::Tooltip,
+            Id::new("cuter-pin-drag-hint"),
+        ))
+        .text(
+            screen.center_top() + Vec2::new(0.0, 6.0),
+            Align2::CENTER_TOP,
+            tr!("拖动可以把这张图拖到别的程序里"),
+            egui::FontId::proportional(12.0),
+            self.theme.accent,
+        );
+    }
+
+    /// 一次性提示到期即撤。
+    fn update_toast(&mut self, ctx: &egui::Context) {
         if let Some(until) = self.status_until {
             let now = ctx.input(|i| i.time);
             if now >= until {
@@ -975,26 +1112,24 @@ impl Pin {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
             }
         }
-        // 菜单开着时不画提示：菜单展开后窗口底边落到菜单行里头，照旧画在底边会压在
-        // 「关闭贴图」那一行上（实测提示糊在最后一行）。菜单本身就自带状态：
-        // 开关的开/关、不透明度的百分比都在行里写着。
-        if let Some(status) = &self.status
-            && !self.menu_open
-        {
-            ctx.layer_painter(egui::LayerId::new(
-                Order::Tooltip,
-                Id::new("cuter-pin-status"),
-            ))
-            .text(
-                screen.center_bottom() - Vec2::new(0.0, 18.0),
-                Align2::CENTER_BOTTOM,
-                status,
-                egui::FontId::proportional(13.0),
-                Color32::WHITE,
-            );
-        }
+    }
 
-        action
+    /// 在窗口底边画一次性提示（菜单打开时不画）。
+    fn paint_status(&self, ctx: &egui::Context, screen: Rect) {
+        let Some(status) = &self.status else {
+            return;
+        };
+        ctx.layer_painter(egui::LayerId::new(
+            Order::Tooltip,
+            Id::new("cuter-pin-status"),
+        ))
+        .text(
+            screen.center_bottom() - Vec2::new(0.0, 18.0),
+            Align2::CENTER_BOTTOM,
+            status,
+            egui::FontId::proportional(13.0),
+            Color32::WHITE,
+        );
     }
 
     /// 一句过几秒自己消失的提示（滚轮调了不透明度、开关了穿透/置顶）。
@@ -1036,7 +1171,8 @@ impl Pin {
     }
 
     /// 改圆角开关（设置里改了立即生效）：纹理要重建，所以直接丢掉。
-    pub fn set_rounded(&mut self, rounded: bool) {
+    pub fn set_rounded(&mut self, state: RoundedState) {
+        let rounded = state == RoundedState::On;
         if self.rounded != rounded {
             self.rounded = rounded;
             self.texture = None;
@@ -1102,6 +1238,12 @@ impl Pin {
         self.menu_extra
     }
 
+    /// 菜单比贴图窗口大时先把窗口撑到装得下菜单（必要时同时挪窗）。
+    ///
+    /// ⚠️ 把点击点在**挪动之前**的视口坐标冻结下来（`menu_at`）：
+    /// 窗口会被贴图与宿主各挪一次，而 `at` 是「相对当前窗口」量的，窗口一挪它就跟着变。
+    /// 每帧拿新的 `at` 当输入去算摆放，等于把已经挪过的位移又算一遍，窗口会一路
+    /// 挪过头（实测挪了 2 倍，菜单只剩第一行）。
     fn grow_for_menu(&mut self, ctx: &egui::Context, at: Pos2) {
         if self.menu_restore.is_some() {
             return; // 这一次菜单已经撑过了
@@ -1109,25 +1251,52 @@ impl Pin {
         let current = Vec2::new(self.window_size.x.max(1.0), self.window_size.y.max(1.0));
         let outer_now = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
         let monitor_size = ctx.input(|i| i.viewport().monitor_size);
-
-        // 摆放计算一律用 **egui 点**：`at`（视口内偏移）、`outer`（`outer_rect.min`）、
-        // `monitor`（`monitor_size`）、`current`（`window_size`）全都已经是点，
-        // 而 `MENU_WIDTH`/`MENU_HEIGHT`/`MENU_PAD` 也是点。
-        //
-        // ⚠️ 把点击点在**挪动之前**的视口坐标冻结下来（`menu_at`）：
-        // 窗口会被贴图与宿主各挪一次，而 `at` 是「相对当前窗口」量的，窗口一挪它就跟着变。
-        // 每帧拿新的 `at` 当输入去算摆放，等于把已经挪过的位移又算一遍，窗口会一路
-        // 挪过头（实测挪了 2 倍，菜单只剩第一行）。
         if self.menu_at.is_none() {
             self.menu_at = Some(at - ctx.viewport_rect().min);
         }
         let at = self.menu_at.unwrap_or_else(|| at - ctx.viewport_rect().min);
-        let (shift, need, anchor) = match (outer_now, monitor_size) {
+        let growth = MenuGrowth {
+            current,
+            outer_now,
+            monitor_size,
+            at,
+        };
+        let (shift, need, anchor) = self.plan_menu_growth(ctx, growth);
+        // 记下撑大前的窗口尺寸：`content_rect` 要按它摆贴图，才不会把菜单撑出来那块
+        // 算进贴图里（贴图既不能挪位、也不能被拉长）。
+        self.menu_window = current;
+        if need.x <= current.x && need.y <= current.y {
+            // 装得下：窗口原地不动，菜单还画在点击点，`content_rect` 走原路。
+            self.menu_anchor = Some(at.to_pos2());
+            return;
+        }
+        // 保存**完整目标**，不是 `need - current` 增量：常规模式没有
+        // `base_window_size` 下限，`desired_window_size` 直接拿它与内容尺寸取大。
+        // 保存增量会让结果永远小于真正需要的 `need`（菜单仍被窗口裁掉）。
+        self.menu_extra = need;
+        // 菜单是**贴着点击点 `at`** 画的，可窗口一挪，屏幕上同一处点在视口里的坐标就变了。
+        // 把挪完之后的坐标记下来交给 `menu_rect`，免得菜单跑到窗口外被裁掉。
+        self.menu_anchor = Some(anchor);
+        // `menu_shift` 与 `window_size` 同为 egui 点：`content_rect` 要在同一坐标里补偿绘制。
+        self.menu_shift = shift;
+        self.menu_restore = Some(self.base_window_size);
+        // 固定窗口模式（`zoom_within_window`）直接返回 `base_window_size`；常规模式
+        // 由 `desired_window_size` 把上面的完整 `menu_extra` 与内容尺寸取大。
+        self.base_window_size = need;
+    }
+
+    /// 求解撑窗方案（挪窗量、目标尺寸、菜单窗口内落点），不改动窗口状态。
+    ///
+    /// 摆放计算一律用 **egui 点**：`at`（视口内偏移）、`outer`（`outer_rect.min`）、
+    /// `monitor`（`monitor_size`）、`current`（`window_size`）全都已经是点，
+    /// 而 `MENU_WIDTH`/`MENU_HEIGHT`/`MENU_PAD` 也是点。
+    fn plan_menu_growth(&mut self, ctx: &egui::Context, growth: MenuGrowth) -> (Vec2, Vec2, Pos2) {
+        match (growth.outer_now, growth.monitor_size) {
             (Some(outer), Some(monitor)) if monitor.x > 0.0 && monitor.y > 0.0 => {
                 let monitor_rect = self
                     .monitor_rect
-                    .unwrap_or_else(|| infer_monitor_rect(outer, current, monitor));
-                let placed = menu_placement(at, outer, current, monitor_rect);
+                    .unwrap_or_else(|| infer_monitor_rect(outer, growth.current, monitor));
+                let placed = menu_placement(growth.at, outer, growth.current, monitor_rect);
                 // 必须先记下“挪动前”的真实位置，关闭菜单时才能回去；不能记新目标 origin。
                 if placed.shift_physical != Vec2::ZERO && self.menu_pos_restore.is_none() {
                     self.menu_pos_restore = Some(outer);
@@ -1143,33 +1312,11 @@ impl Pin {
                 )
             }
             _ => {
-                let need = self.need_for_menu(at.to_pos2());
+                let need = self.need_for_menu(growth.at.to_pos2());
                 self.send_menu_shift(ctx, Pos2::new(0.0, 0.0), Vec2::ZERO);
-                (Vec2::ZERO, need, at.to_pos2())
+                (Vec2::ZERO, need, growth.at.to_pos2())
             }
-        };
-        if need.x <= current.x && need.y <= current.y {
-            // 装得下：窗口原地不动，菜单还画在点击点，`content_rect` 走原路。
-            self.menu_anchor = Some(at.to_pos2());
-            self.menu_window = current;
-            return;
         }
-        // 记下撑大前的窗口尺寸：`content_rect` 要按它摆贴图，才不会把菜单撑出来那块
-        // 算进贴图里（贴图既不能挪位、也不能被拉长）。
-        self.menu_window = current;
-        // 保存**完整目标**，不是 `need - current` 增量：常规模式没有
-        // `base_window_size` 下限，`desired_window_size` 直接拿它与内容尺寸取大。
-        // 保存增量会让结果永远小于真正需要的 `need`（菜单仍被窗口裁掉）。
-        self.menu_extra = need;
-        // 菜单是**贴着点击点 `at`** 画的，可窗口一挪，屏幕上同一处点在视口里的坐标就变了。
-        // 把挪完之后的坐标记下来交给 `menu_rect`，免得菜单跑到窗口外被裁掉。
-        self.menu_anchor = Some(anchor);
-        // `menu_shift` 与 `window_size` 同为 egui 点：`content_rect` 要在同一坐标里补偿绘制。
-        self.menu_shift = shift;
-        self.menu_restore = Some(self.base_window_size);
-        // 固定窗口模式（`zoom_within_window`）直接返回 `base_window_size`；常规模式
-        // 由 `desired_window_size` 把上面的完整 `menu_extra` 与内容尺寸取大。
-        self.base_window_size = need;
     }
 
     /// 菜单画在 `at` 处时要多大窗口才装得下（`at` 是视口坐标）。
@@ -1237,8 +1384,7 @@ impl Pin {
         let screen = ctx.viewport_rect();
         let rect = self.menu_rect(screen, at);
         let theme = self.theme;
-        let mut action = None;
-        let mut close = false;
+        let mut outcome = PinMenuOutcome::default();
 
         Area::new(Id::new("cuter-pin-menu"))
             .order(Order::Foreground)
@@ -1253,102 +1399,213 @@ impl Pin {
                         ui.set_width(rect.width() - f32::from(MENU_PADDING) * 2.0);
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                        let (_, response) =
-                            menu_row(ui, &theme, tr!("复制"), Some("Ctrl+C"), false);
-                        if response.clicked() {
-                            action = Some(PinAction::Copy);
-                            close = true;
-                        }
-                        let (_, response) =
-                            menu_row(ui, &theme, tr!("保存为…"), Some("Ctrl+S"), false);
-                        if response.clicked() {
-                            action = Some(PinAction::Save);
-                            close = true;
-                        }
-                        let (_, response) =
-                            menu_row(ui, &theme, tr!("识别文字"), Some("Ctrl+O"), false);
-                        if response.clicked() {
-                            action = Some(PinAction::Ocr);
-                            close = true;
-                        }
-
+                        menu_action_rows(ui, &theme, &mut outcome);
                         menu_separator(ui, &theme);
-
-                        let (row, _) = menu_row(
-                            ui,
-                            &theme,
-                            tr!("不透明度"),
-                            Some(&format!("{:.0}%", self.opacity * 100.0)),
-                            false,
-                        );
-                        let slider = Rect::from_min_size(
-                            Pos2::new(
-                                row.right() - MENU_PAD_X - SLIDER_HINT_GAP - SLIDER_WIDTH,
-                                row.center().y - 9.0,
-                            ),
-                            Vec2::new(SLIDER_WIDTH, 18.0),
-                        );
-                        if ui
-                            .put(
-                                slider,
-                                egui::Slider::new(&mut self.opacity, MIN_OPACITY..=1.0)
-                                    .show_value(false),
-                            )
-                            .changed()
-                        {
-                            action = Some(PinAction::SetOpacity(self.opacity));
-                        }
-
-                        // 开关行**整行**都能点：只让右端那颗小胶囊可点的话，用户点行里的
-                        // 文字（「始终置顶」）什么也不会发生，看起来就是"点了没反应"。
-                        let (row, response) = menu_row(ui, &theme, tr!("鼠标穿透"), None, false);
-                        if menu_toggle(ui, &theme, row, &response, &mut self.click_through) {
-                            action = Some(PinAction::ToggleClickThrough(self.click_through));
-                        }
-                        let (row, response) = menu_row(ui, &theme, tr!("始终置顶"), None, false);
-                        if menu_toggle(ui, &theme, row, &response, &mut self.always_on_top) {
-                            self.toast(
-                                ui.ctx(),
-                                if self.always_on_top {
-                                    tr!("已置顶：这张图会浮在别的窗口上面")
-                                } else {
-                                    tr!("已取消置顶：别的窗口会盖住这张图，右键菜单可再开启")
-                                },
-                            );
-                            action = Some(PinAction::SetAlwaysOnTop(self.always_on_top));
-                        }
-
+                        self.menu_opacity_row(ui, &theme, &mut outcome);
+                        self.menu_toggle_rows(ui, &theme, &mut outcome);
                         menu_separator(ui, &theme);
-
-                        let info = format!(
-                            "{} × {}  ·  {:.0}%{}",
-                            self.frame.size().w,
-                            self.frame.size().h,
-                            self.scale * 100.0,
-                            if self.zoom_within_window {
-                                tr!("  ·  窗口内缩放").to_string()
-                            } else {
-                                String::new()
-                            }
-                        );
-                        menu_row(ui, &theme, &info, None, false);
-
+                        self.menu_info_row(ui, &theme);
                         menu_separator(ui, &theme);
-
-                        let (_, response) =
-                            menu_row(ui, &theme, tr!("关闭贴图"), Some("Esc"), false);
-                        if response.clicked() {
-                            action = Some(PinAction::Close);
-                            close = true;
-                        }
+                        menu_close_row(ui, &theme, &mut outcome);
                     });
             });
 
-        if close {
+        if outcome.close {
             self.menu_open = false;
         }
-        action
+        outcome.action
     }
+
+    /// 不透明度行：右侧嵌一条 72 宽的滑轨。
+    fn menu_opacity_row(&mut self, ui: &mut egui::Ui, theme: &Theme, outcome: &mut PinMenuOutcome) {
+        let (row, _) = menu_row(
+            ui,
+            theme,
+            PinMenuRow {
+                label: tr!("不透明度"),
+                hint: Some(&format!("{:.0}%", self.opacity * 100.0)),
+                danger: false,
+            },
+        );
+        let slider = Rect::from_min_size(
+            Pos2::new(
+                row.right() - MENU_PAD_X - SLIDER_HINT_GAP - SLIDER_WIDTH,
+                row.center().y - 9.0,
+            ),
+            Vec2::new(SLIDER_WIDTH, 18.0),
+        );
+        if ui
+            .put(
+                slider,
+                egui::Slider::new(&mut self.opacity, MIN_OPACITY..=1.0).show_value(false),
+            )
+            .changed()
+        {
+            outcome.action = Some(PinAction::SetOpacity(self.opacity));
+        }
+    }
+
+    /// 鼠标穿透与始终置顶两行开关。
+    fn menu_toggle_rows(&mut self, ui: &mut egui::Ui, theme: &Theme, outcome: &mut PinMenuOutcome) {
+        // 开关行**整行**都能点：只让右端那颗小胶囊可点的话，用户点行里的
+        // 文字（「始终置顶」）什么也不会发生，看起来就是"点了没反应"。
+        let (row, response) = menu_row(
+            ui,
+            theme,
+            PinMenuRow {
+                label: tr!("鼠标穿透"),
+                hint: None,
+                danger: false,
+            },
+        );
+        let toggle = PinMenuToggle {
+            row,
+            response: &response,
+            on: &mut self.click_through,
+        };
+        if menu_toggle(ui, theme, toggle) {
+            outcome.action = Some(PinAction::ToggleClickThrough(self.click_through));
+        }
+        let (row, response) = menu_row(
+            ui,
+            theme,
+            PinMenuRow {
+                label: tr!("始终置顶"),
+                hint: None,
+                danger: false,
+            },
+        );
+        let toggle = PinMenuToggle {
+            row,
+            response: &response,
+            on: &mut self.always_on_top,
+        };
+        if menu_toggle(ui, theme, toggle) {
+            self.toast(
+                ui.ctx(),
+                if self.always_on_top {
+                    tr!("已置顶：这张图会浮在别的窗口上面")
+                } else {
+                    tr!("已取消置顶：别的窗口会盖住这张图，右键菜单可再开启")
+                },
+            );
+            outcome.action = Some(PinAction::SetAlwaysOnTop(self.always_on_top));
+        }
+    }
+
+    /// 尺寸与缩放信息行（不可点击）。
+    fn menu_info_row(&self, ui: &mut egui::Ui, theme: &Theme) {
+        let info = format!(
+            "{} × {}  ·  {:.0}%{}",
+            self.frame.size().w,
+            self.frame.size().h,
+            self.scale * 100.0,
+            if self.zoom_within_window {
+                tr!("  ·  窗口内缩放").to_string()
+            } else {
+                String::new()
+            }
+        );
+        menu_row(
+            ui,
+            theme,
+            PinMenuRow {
+                label: &info,
+                hint: None,
+                danger: false,
+            },
+        );
+    }
+}
+
+/// 复制 / 保存 / 识别文字三行（点击后关闭菜单）。
+fn menu_action_rows(ui: &mut egui::Ui, theme: &Theme, outcome: &mut PinMenuOutcome) {
+    let (_, response) = menu_row(
+        ui,
+        theme,
+        PinMenuRow {
+            label: tr!("复制"),
+            hint: Some("Ctrl+C"),
+            danger: false,
+        },
+    );
+    if response.clicked() {
+        outcome.action = Some(PinAction::Copy);
+        outcome.close = true;
+    }
+    let (_, response) = menu_row(
+        ui,
+        theme,
+        PinMenuRow {
+            label: tr!("保存为…"),
+            hint: Some("Ctrl+S"),
+            danger: false,
+        },
+    );
+    if response.clicked() {
+        outcome.action = Some(PinAction::Save);
+        outcome.close = true;
+    }
+    let (_, response) = menu_row(
+        ui,
+        theme,
+        PinMenuRow {
+            label: tr!("识别文字"),
+            hint: Some("Ctrl+O"),
+            danger: false,
+        },
+    );
+    if response.clicked() {
+        outcome.action = Some(PinAction::Ocr);
+        outcome.close = true;
+    }
+}
+
+/// 关闭贴图行（点击后关闭菜单）。
+fn menu_close_row(ui: &mut egui::Ui, theme: &Theme, outcome: &mut PinMenuOutcome) {
+    let (_, response) = menu_row(
+        ui,
+        theme,
+        PinMenuRow {
+            label: tr!("关闭贴图"),
+            hint: Some("Esc"),
+            danger: false,
+        },
+    );
+    if response.clicked() {
+        outcome.action = Some(PinAction::Close);
+        outcome.close = true;
+    }
+}
+
+/// 菜单撑窗求解的当前窗口与显示器信息。
+#[derive(Clone, Copy)]
+struct MenuGrowth {
+    current: Vec2,
+    outer_now: Option<Pos2>,
+    monitor_size: Option<Vec2>,
+    at: Vec2,
+}
+
+/// 贴图右键菜单一行的内容。
+struct PinMenuRow<'a> {
+    label: &'a str,
+    hint: Option<&'a str>,
+    danger: bool,
+}
+
+/// 菜单开关的输入：整行矩形、行响应与待翻转状态。
+struct PinMenuToggle<'a> {
+    row: Rect,
+    response: &'a egui::Response,
+    on: &'a mut bool,
+}
+
+/// 右键菜单本帧的结果：动作与是否关闭菜单。
+#[derive(Default)]
+struct PinMenuOutcome {
+    action: Option<PinAction>,
+    close: bool,
 }
 
 /// 为「右键菜单整个可见」算出来的窗口摆放方案。
@@ -1426,45 +1683,28 @@ fn menu_placement(local: Vec2, outer: Pos2, original: Vec2, monitor: Rect) -> Me
     // 菜单右/下沿留 [`MENU_PAD`] 余量：窗口外框比内框略大、菜单还有描边和投影。
     let pad = MENU_PAD;
     let monitor_min = Pos2::new(monitor.min.x, monitor.min.y);
-    let monitor_max = Pos2::new(
-        monitor.max.x.max(monitor.min.x + 1.0),
-        monitor.max.y.max(monitor.min.y + 1.0),
-    );
-    // 显示器比菜单还小时，两个上界会小于左/上边界：此时允许菜单贴住显示器
-    // 左/上沿，多出来的部分由系统裁掉，但绝不把 min/max 反序传给 clamp。
-    let max_screen = Pos2::new(
-        (monitor_max.x - menu.x - pad).max(monitor_min.x),
-        (monitor_max.y - menu.y - pad).max(monitor_min.y),
-    );
-
-    // 1) 菜单的**绝对屏幕**落点：钉在点击处 `outer + local`，贴到当前显示器任一边
-    //    就沿该边夹住。负坐标副屏与右侧副屏都在同一套绝对坐标里求解。
-    let preferred = Pos2::new(outer.x + local.x, outer.y + local.y);
-    let screen = Pos2::new(
-        preferred.x.clamp(monitor_min.x, max_screen.x),
-        preferred.y.clamp(monitor_min.y, max_screen.y),
-    );
+    let screen = menu_screen_pos(local, outer, monitor);
 
     // 2) 逐轴求窗口原点：菜单想钉在屏幕 `screen` 处，贴图仍在屏幕 `outer` 处。窗口原点
     //    `origin` 同时决定两者的窗口内落点（菜单 `screen - origin`、贴图 `outer - origin`），
     //    约束与取法见 [`axis_fit`] —— 放得下时一步都不挪，放不下才在当前显示器内往左上让，
     //    绝不跨到另一块屏的坐标系里。
-    let (origin_x, need_x) = axis_fit(
-        screen.x,
-        local.x,
-        menu.x + pad,
-        original.x,
-        outer.x,
-        monitor_min.x,
-    );
-    let (origin_y, need_y) = axis_fit(
-        screen.y,
-        local.y,
-        menu.y + pad,
-        original.y,
-        outer.y,
-        monitor_min.y,
-    );
+    let (origin_x, need_x) = axis_fit(AxisFit {
+        screen: screen.x,
+        local: local.x,
+        menu: menu.x + pad,
+        original: original.x,
+        outer: outer.x,
+        monitor_min: monitor_min.x,
+    });
+    let (origin_y, need_y) = axis_fit(AxisFit {
+        screen: screen.y,
+        local: local.y,
+        menu: menu.y + pad,
+        original: original.y,
+        outer: outer.y,
+        monitor_min: monitor_min.y,
+    });
 
     // 3) 菜单在窗口内的落点 = 屏幕落点 - 窗口原点。窗口让出去多少，这里就补回来多少，
     //    所以菜单在屏幕上纹丝不动。
@@ -1484,6 +1724,46 @@ fn menu_placement(local: Vec2, outer: Pos2, original: Vec2, monitor: Rect) -> Me
     }
 }
 
+/// 菜单的绝对屏幕落点：钉在点击处 `outer + local`，贴到显示器任一边就沿该边夹住。
+///
+/// 负坐标副屏与右侧副屏都在同一套绝对坐标里求解；显示器比菜单还小时允许菜单贴住
+/// 左/上沿（多出来的部分由系统裁掉），绝不把 min/max 反序传给 clamp。
+fn menu_screen_pos(local: Vec2, outer: Pos2, monitor: Rect) -> Pos2 {
+    let menu = Vec2::new(MENU_WIDTH, MENU_HEIGHT);
+    let pad = MENU_PAD;
+    let monitor_min = Pos2::new(monitor.min.x, monitor.min.y);
+    let monitor_max = Pos2::new(
+        monitor.max.x.max(monitor.min.x + 1.0),
+        monitor.max.y.max(monitor.min.y + 1.0),
+    );
+    let max_screen = Pos2::new(
+        (monitor_max.x - menu.x - pad).max(monitor_min.x),
+        (monitor_max.y - menu.y - pad).max(monitor_min.y),
+    );
+    let preferred = Pos2::new(outer.x + local.x, outer.y + local.y);
+    Pos2::new(
+        preferred.x.clamp(monitor_min.x, max_screen.x),
+        preferred.y.clamp(monitor_min.y, max_screen.y),
+    )
+}
+
+/// 单轴求解的输入（全部为 egui 点）。
+#[derive(Clone, Copy)]
+struct AxisFit {
+    /// 菜单夹过显示器边界后的绝对屏幕坐标。
+    screen: f32,
+    /// 点击点在窗口内的偏移。
+    local: f32,
+    /// 菜单尺寸（已含 [`MENU_PAD`]）。
+    menu: f32,
+    /// 当前窗口内框尺寸。
+    original: f32,
+    /// 窗口内框的绝对原点。
+    outer: f32,
+    /// 当前显示器左/上沿的绝对坐标（可为负）。
+    monitor_min: f32,
+}
+
 /// 单轴求解：返回 `(窗口原点, 窗口尺寸)`。
 ///
 /// `screen` 是菜单夹过显示器边界后的**绝对屏幕**坐标，`menu` 已含 [`MENU_PAD`] 留白，
@@ -1501,20 +1781,13 @@ fn menu_placement(local: Vec2, outer: Pos2, original: Vec2, monitor: Rect) -> Me
 /// 另一项是菜单右/下沿。窗口的无边框 + 全透明区域允许伸到屏幕外，所以窗口自身不必
 /// 整块进屏 —— 真正要进屏的是菜单。屏幕连菜单都装不下时 `origin` 落到 `monitor_min`、
 /// `menu_rect` 再把露不出的那截夹回窗口内，能露多少露多少，绝不 panic。
-fn axis_fit(
-    screen: f32,
-    local: f32,
-    menu: f32,
-    original: f32,
-    outer: f32,
-    monitor_min: f32,
-) -> (f32, f32) {
+fn axis_fit(fit: AxisFit) -> (f32, f32) {
     // 正常情况下当前窗口原点在当前显示器内（monitor_min <= outer）。真的遇到过
     // 不一致的输入时也不制造 min > max 的 clamp：至多保持原位。
-    let low = monitor_min.min(outer);
-    let origin = (screen - local).clamp(low, outer);
-    let need = (original - (origin - outer))
-        .max(screen - origin + menu)
+    let low = fit.monitor_min.min(fit.outer);
+    let origin = (fit.screen - fit.local).clamp(low, fit.outer);
+    let need = (fit.original - (origin - fit.outer))
+        .max(fit.screen - origin + fit.menu)
         .max(1.0);
     (origin, need)
 }
@@ -1542,13 +1815,12 @@ fn infer_monitor_rect(outer: Pos2, window: Vec2, monitor_size: Vec2) -> Rect {
 }
 
 /// 菜单一行：左侧标签、右侧快捷键提示；hover 用 `accent/subtle` 高亮（圆角 8）。
-fn menu_row(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    label: &str,
-    hint: Option<&str>,
-    danger: bool,
-) -> (Rect, egui::Response) {
+fn menu_row(ui: &mut egui::Ui, theme: &Theme, row: PinMenuRow<'_>) -> (Rect, egui::Response) {
+    let PinMenuRow {
+        label,
+        hint,
+        danger,
+    } = row;
     let width = ui.available_width();
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, MENU_ROW_HEIGHT), egui::Sense::click());
@@ -1584,13 +1856,12 @@ fn menu_row(
 /// `row_response` 是 `menu_row` 给的那一整行的可点区域。以前只认胶囊自己那 28 点宽，
 /// 用户点行里的「始终置顶」四个字是没反应的——本机探针按 (锚点+68, +225) 打过去连
 /// `WS_EX_TRANSPARENT` 都没变，就是踩了这个坑。
-fn menu_toggle(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    row: Rect,
-    row_response: &egui::Response,
-    on: &mut bool,
-) -> bool {
+fn menu_toggle(ui: &mut egui::Ui, theme: &Theme, toggle: PinMenuToggle<'_>) -> bool {
+    let PinMenuToggle {
+        row,
+        response: row_response,
+        on,
+    } = toggle;
     let size = Vec2::new(28.0, 16.0);
     let track = Rect::from_min_size(
         Pos2::new(

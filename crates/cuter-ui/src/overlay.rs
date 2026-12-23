@@ -42,7 +42,7 @@ use cuter_core::config::{CaptureConfig, Config, ToolKind};
 use cuter_core::frame::Frame;
 use cuter_core::geom::{Point, Rect, Size};
 
-use crate::annotate::{Annotation, Document, ToolSettings};
+use crate::annotate::{Annotation, Document, TextMark, ToolSettings};
 use crate::flatten;
 use crate::fonts::LoadedFont;
 use crate::snap::{self, MovingEdges, SnapOutcome, SnapTargets};
@@ -315,6 +315,54 @@ struct PolledPointer {
     right_down: bool,
 }
 
+/// 本帧指针的输入快照：位置、按键边沿与帧时间。
+#[derive(Clone, Copy)]
+struct PointerFrame {
+    pos: Pos2,
+    pressed: bool,
+    released: bool,
+    secondary: bool,
+    time: f64,
+}
+
+/// 一次选区拖拽的输入与吸附开关。
+#[derive(Clone, Copy)]
+struct SelectionDrag {
+    pos: Pos2,
+    screen: ERect,
+    snapping: bool,
+}
+
+/// 选区绘制所需的画布与纹理。
+struct SelectionPaint<'a> {
+    background: &'a Painter,
+    chrome: &'a Painter,
+    screen: ERect,
+    texture: egui::TextureId,
+}
+
+/// 放大镜读数：当前像素的 RGBA 与全局坐标。
+#[derive(Clone, Copy)]
+struct Readout {
+    px: [u8; 4],
+    global: Point,
+}
+
+/// 读数卡片的色块参数。
+#[derive(Clone, Copy)]
+struct ReadoutSwatch {
+    rect: ERect,
+    px: [u8; 4],
+}
+
+/// 读数卡片的文本布局：卡片、色块、当前读数与主题。
+struct ReadoutCard<'a> {
+    card: ERect,
+    swatch: ERect,
+    readout: Readout,
+    theme: &'a Theme,
+}
+
 /// 全屏冻结遮罩。
 pub struct Overlay {
     /// 冻结帧文档（`base` 就是整张桌面帧，见 [`crate::annotate`] 的坐标说明）。
@@ -380,19 +428,75 @@ pub struct Overlay {
     polled_buttons_prev: Option<(bool, bool)>,
 }
 
+/// 初始工具条状态（样式与开关取自配置）。
+fn initial_toolbar(config: &Config, settings: &ToolSettings) -> ToolbarState {
+    let mut toolbar = ToolbarState {
+        settings: settings.clone(),
+        magnifier: config.capture.show_magnifier,
+        opacity: config.pin.opacity,
+        ..ToolbarState::default()
+    };
+    toolbar.snap_enabled = config.capture.auto_detect_windows;
+    toolbar
+}
+
+/// 把宿主枚举的窗口矩形换算到遮罩局部坐标，并生成吸附目标。
+fn snap_targets_for(windows: &[SnapWindow], bounds: Rect) -> (Vec<ERect>, SnapTargets) {
+    let snap_rects: Vec<ERect> = windows
+        .iter()
+        .map(|w| to_egui(w.bounds.translate(-bounds.x, -bounds.y)))
+        .collect();
+    let screen = ERect::from_min_size(Pos2::ZERO, Vec2::new(bounds.w as f32, bounds.h as f32));
+    let snap_targets = SnapTargets::from_rects(&snap_rects, screen);
+    (snap_rects, snap_targets)
+}
+
+/// 构造遮罩所需的输入集合（避免 `Overlay::new` 超过 4 个位置参数）。
+pub struct OverlayInit<'a> {
+    /// 已冻结的桌面截图与物理范围。
+    pub shot: DesktopShot,
+    /// 当前应用配置（捕获/保存/标注行为）。
+    pub config: &'a Config,
+    /// 当前主题。
+    pub theme: Theme,
+    /// 可选的系统中文字体；None 时退化为内置字体。
+    pub font: Option<LoadedFont>,
+    /// 宿主捕获前枚举的顶层窗口（窗口级吸附用）。
+    pub snap_windows: Vec<SnapWindow>,
+}
+
+/// 遮罩/宿主轮询得到的左右键按下状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PointerButtons {
+    /// 左键当前是否按下。
+    pub left_down: bool,
+    /// 右键当前是否按下。
+    pub right_down: bool,
+}
+
+/// 遮罩是否切换为“滚动截屏确认”模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayScrollMode {
+    /// 普通截图确认。
+    Off,
+    /// 确认后交给宿主持续采集。
+    On,
+}
+
 impl Overlay {
     /// 消费一次冻结捕获，构建遮罩。
     ///
     /// `snap_windows` 来自宿主在捕获前枚举的顶层窗口（全局物理坐标）；
     /// 传空数组时退化成「只能吸附屏幕边缘」。
     #[must_use]
-    pub fn new(
-        shot: DesktopShot,
-        config: &Config,
-        theme: Theme,
-        font: Option<LoadedFont>,
-        snap_windows: Vec<SnapWindow>,
-    ) -> Self {
+    pub fn new(init: OverlayInit<'_>) -> Self {
+        let OverlayInit {
+            shot,
+            config,
+            theme,
+            font,
+            snap_windows,
+        } = init;
         let DesktopShot {
             frame,
             bounds,
@@ -401,25 +505,10 @@ impl Overlay {
         } = shot;
 
         let settings = ToolSettings::from_config(&config.annotate);
-        let mut toolbar = ToolbarState {
-            settings: settings.clone(),
-            magnifier: config.capture.show_magnifier,
-            opacity: config.pin.opacity,
-            ..ToolbarState::default()
-        };
-        toolbar.snap_enabled = config.capture.auto_detect_windows;
-
         let cursor_local =
             cursor.map(|c| Pos2::new((c.x - bounds.x) as f32, (c.y - bounds.y) as f32));
-
         // 窗口矩形从全局坐标换算到遮罩局部坐标（两者只差 bounds.origin 的平移）
-        let snap_rects: Vec<ERect> = snap_windows
-            .iter()
-            .map(|w| to_egui(w.bounds.translate(-bounds.x, -bounds.y)))
-            .collect();
-        let screen = ERect::from_min_size(Pos2::ZERO, Vec2::new(bounds.w as f32, bounds.h as f32));
-        let snap_targets = SnapTargets::from_rects(&snap_rects, screen);
-
+        let (snap_rects, snap_targets) = snap_targets_for(&snap_windows, bounds);
         let mut doc = Document::new(bounds.origin(), frame);
         doc.set_undo_limit(config.annotate.undo_limit);
 
@@ -427,25 +516,49 @@ impl Overlay {
             doc,
             bounds,
             theme,
+            toolbar: initial_toolbar(config, &settings),
             settings,
-            toolbar,
-            drag: Drag::None,
-            selection: None,
             cursor: cursor_local,
-            last_click: None,
-            last_widget_focus: None,
-            pending_annotation: None,
-            pending_effect: None,
-            text_input: None,
             font,
             magnifier: config.capture.show_magnifier,
-            status_frames: 0,
-            finished: false,
             capture_cfg: config.capture.clone(),
             snap_targets,
             snap_rects,
             snap_enabled: config.capture.auto_detect_windows,
             control_snap_enabled: config.capture.snap_controls,
+            auto_save: config.save.auto_save,
+            auto_ocr: config.ocr.auto_after_capture
+                && config.ocr.engine != cuter_core::config::OcrEngine::Disabled,
+            last_region: config.capture.last_region,
+            ..Self::blank()
+        }
+    }
+
+    /// 全部字段的占位默认值；[`Self::new`] 用结构体更新语法覆盖真正需要的字段。
+    fn blank() -> Self {
+        Self {
+            doc: Document::new(Point::ZERO, Frame::filled(Size::new(1, 1), [0, 0, 0, 0])),
+            bounds: Rect::ZERO,
+            theme: Theme::default(),
+            settings: ToolSettings::default(),
+            toolbar: ToolbarState::default(),
+            drag: Drag::None,
+            selection: None,
+            cursor: None,
+            last_click: None,
+            last_widget_focus: None,
+            pending_annotation: None,
+            pending_effect: None,
+            text_input: None,
+            font: None,
+            magnifier: false,
+            status_frames: 0,
+            finished: false,
+            capture_cfg: CaptureConfig::default(),
+            snap_targets: SnapTargets::default(),
+            snap_rects: Vec::new(),
+            snap_enabled: false,
+            control_snap_enabled: false,
             control_probe: None,
             control_worker: None,
             press_pos: None,
@@ -454,11 +567,10 @@ impl Overlay {
             alt_held: false,
             ctrl_held: false,
             pending_style: None,
-            auto_save: config.save.auto_save,
-            auto_ocr: config.ocr.auto_after_capture
-                && config.ocr.engine != cuter_core::config::OcrEngine::Disabled,
+            auto_save: false,
+            auto_ocr: false,
             scroll_mode: false,
-            last_region: config.capture.last_region,
+            last_region: None,
             polled_pointer: None,
             polled_buttons_prev: None,
         }
@@ -476,16 +588,15 @@ impl Overlay {
     pub fn set_polled_pointer(
         &mut self,
         global: Option<cuter_core::geom::Point>,
-        left_down: bool,
-        right_down: bool,
+        buttons: PointerButtons,
     ) {
         self.polled_pointer = global.map(|point| PolledPointer {
             pos: Pos2::new(
                 (point.x - self.bounds.x) as f32,
                 (point.y - self.bounds.y) as f32,
             ),
-            left_down,
-            right_down,
+            left_down: buttons.left_down,
+            right_down: buttons.right_down,
         });
     }
 
@@ -535,36 +646,21 @@ impl Overlay {
             Pos2::ZERO,
             Vec2::new(self.doc.size().w as f32, self.doc.size().h as f32),
         );
-
-        if self.status_frames > 0 {
-            self.status_frames -= 1;
-            if self.status_frames == 0 {
-                self.toolbar.status = None;
-            }
-        }
+        self.sync_frame_state(ctx);
 
         let polled_pointer = self.polled_pointer;
-        self.cursor = polled_pointer
-            .map(|pointer| pointer.pos)
-            .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
-        // Alt 临时关闭吸附、Ctrl 拖动移动选区：每帧读一次，避免在拖拽逻辑里反复查询输入
-        self.alt_held = ctx.input(|i| i.modifiers.alt);
-        self.ctrl_held = ctx.input(|i| i.modifiers.ctrl);
-        self.sync_toolbar_state();
-
         // 上一帧是否有弹窗打开：若开着，本帧的点击只用于关弹窗，不参与画布交互
         let popup_was_open = self.toolbar.any_popup_open();
         let text_active = self.text_input.is_some();
         // 非文本控件（egui 的数值输入、下拉、滑块等）拿到键盘焦点时，按键归控件：
         // 不能同时触发遮罩的 Enter/Esc/方向键/Ctrl+A。Esc 在 egui 帧首就会清焦点，
         // 所以还要识别“上一帧结束时持有焦点”的控件，否则这次 Esc 会漏到画布。
-        let previous_focus = self.last_widget_focus;
-        let widget_focused = ctx.memory(|memory| {
-            memory.focused().is_some()
-                || previous_focus.is_some_and(|id| memory.had_focus_last_frame(id))
-        });
-        let ui_owns_keyboard =
-            overlay_shortcuts_captured(text_active, popup_was_open, widget_focused);
+        let owners = ShortcutOwners {
+            text_active,
+            popup_was_open,
+            widget_focused: self.widget_has_focus(ctx),
+        };
+        let ui_owns_keyboard = overlay_shortcuts_captured(owners);
 
         let mut result = None;
         // 弹窗里的取色/数值控件需要独占键盘：先让 Escape 关闭弹窗，本帧不把
@@ -579,37 +675,78 @@ impl Overlay {
         if result.is_none() && !text_active && !popup_was_open {
             result = self.handle_pointer(ctx, screen, polled_pointer);
         }
-
-        if result.is_none() {
-            self.paint(ctx, screen);
-        }
-        if result.is_none()
-            && let Some(r) = self.text_input_ui(ctx)
-        {
-            result = Some(r);
-        }
-
-        if result.is_none()
-            && let Some(selection) = self.selection
-        {
-            let anchor = to_egui(selection);
-            // 不再给工具条底下的冻结帧做毛玻璃矩形垫层：它比圆角工具条外扩 6px，
-            // 在截图里会变成一圈硬边灰底/阴影（用户反馈）。工具条自带圆角半透明底。
-            if let Some(action) = toolbar::show(ctx, &mut self.toolbar, &self.theme, anchor, screen)
-            {
-                result = self.apply_toolbar(action);
-            }
-        }
-
-        if result.is_none() {
-            self.update_cursor_icon(ctx, screen);
-        }
+        result = self.frame_overlays(ctx, screen, result);
 
         // 记到本帧所有控件（工具条、弹窗）都画完之后，供下一帧判断焦点归属。
         self.last_widget_focus = ctx.memory(|memory| memory.focused());
 
         if result.is_some() {
             self.finished = true;
+        }
+        result
+    }
+
+    /// 本帧开头：提示倒计时、光标位置、修饰键与工具条状态同步。
+    fn sync_frame_state(&mut self, ctx: &egui::Context) {
+        if self.status_frames > 0 {
+            self.status_frames -= 1;
+            if self.status_frames == 0 {
+                self.toolbar.status = None;
+            }
+        }
+        self.cursor = self
+            .polled_pointer
+            .map(|pointer| pointer.pos)
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+        // Alt 临时关闭吸附、Ctrl 拖动移动选区：每帧读一次，避免在拖拽逻辑里反复查询输入
+        self.alt_held = ctx.input(|i| i.modifiers.alt);
+        self.ctrl_held = ctx.input(|i| i.modifiers.ctrl);
+        self.sync_toolbar_state();
+    }
+
+    /// 当前是否有控件持有键盘焦点（含上一帧持有、本帧 Esc 刚被清掉焦点的控件）。
+    fn widget_has_focus(&self, ctx: &egui::Context) -> bool {
+        let previous_focus = self.last_widget_focus;
+        ctx.memory(|memory| {
+            memory.focused().is_some()
+                || previous_focus.is_some_and(|id| memory.had_focus_last_frame(id))
+        })
+    }
+
+    /// 本帧的浮层：绘制、文字输入、工具条与光标；已有结果时直接返回。
+    fn frame_overlays(
+        &mut self,
+        ctx: &egui::Context,
+        screen: ERect,
+        mut result: Option<OverlayResult>,
+    ) -> Option<OverlayResult> {
+        if result.is_some() {
+            return result;
+        }
+        self.paint(ctx, screen);
+        if result.is_none()
+            && let Some(r) = self.text_input_ui(ctx)
+        {
+            result = Some(r);
+        }
+        if result.is_none()
+            && let Some(selection) = self.selection
+        {
+            let anchor = to_egui(selection);
+            // 不再给工具条底下的冻结帧做毛玻璃矩形垫层：它比圆角工具条外扩 6px，
+            // 在截图里会变成一圈硬边灰底/阴影（用户反馈）。工具条自带圆角半透明底。
+            let input = toolbar::ToolbarInput {
+                ctx,
+                theme: &self.theme,
+                anchor,
+                screen,
+            };
+            if let Some(action) = toolbar::show(input, &mut self.toolbar) {
+                result = self.apply_toolbar(action);
+            }
+        }
+        if result.is_none() {
+            self.update_cursor_icon(ctx, screen);
         }
         result
     }
@@ -663,9 +800,9 @@ impl Overlay {
     ///
     /// 进入该模式时会给出提示——滚动截屏的交互和普通截图差别很大（框完还要去滚页面），
     /// 不告诉用户的话他会以为按了回车就完事了。
-    pub fn set_scroll_mode(&mut self, enabled: bool) {
-        self.scroll_mode = enabled;
-        if enabled {
+    pub fn set_scroll_mode(&mut self, mode: OverlayScrollMode) {
+        self.scroll_mode = mode == OverlayScrollMode::On;
+        if self.scroll_mode {
             self.notify(tr!(
                 "滚动截屏：框选要截取的区域，然后按回车开始（之后正常滚动即可）"
             ));
@@ -708,85 +845,86 @@ impl Overlay {
 
         // 数字键切换工具：1..9 → ALL[0..9)，0 → 第 10 个（序号）。
         // tooltip 一直写着这组快捷键；只在没有 Ctrl/Alt/Shift 时生效，避免抢占组合键。
-        if !ctrl && !self.alt_held && !shift {
-            let digit = ctx.input(|i| {
-                [
-                    Key::Num1,
-                    Key::Num2,
-                    Key::Num3,
-                    Key::Num4,
-                    Key::Num5,
-                    Key::Num6,
-                    Key::Num7,
-                    Key::Num8,
-                    Key::Num9,
-                    Key::Num0,
-                ]
-                .iter()
-                .position(|key| i.key_pressed(*key))
-            });
-            if let Some(index) = digit {
-                self.set_tool(ToolKind::ALL[index]);
-                return None;
-            }
+        if !ctrl
+            && !self.alt_held
+            && !shift
+            && let Some(index) = digit_key_index(ctx)
+        {
+            self.set_tool(ToolKind::ALL[index]);
+            return None;
         }
+        let accel = if shift {
+            KeyShift::Held
+        } else {
+            KeyShift::Normal
+        };
 
         if ctrl {
-            let (c, s, t, o, z, y, a, r) = ctx.input(|i| {
-                (
-                    i.key_pressed(Key::C),
-                    i.key_pressed(Key::S),
-                    i.key_pressed(Key::T),
-                    i.key_pressed(Key::O),
-                    i.key_pressed(Key::Z),
-                    i.key_pressed(Key::Y),
-                    i.key_pressed(Key::A),
-                    i.key_pressed(Key::R),
-                )
-            });
-            // 没有选区时这几个快捷键什么也做不了：给出提示而不是返回一个没有图片的
-            // 结果（那样宿主只会打一条 "收到没有图片的结果" 的警告，用户一脸茫然）。
-            if c || s || t || o {
-                if self.selection.is_none() {
-                    self.notify(tr!("请先拖拽框选一个区域"));
-                    return None;
-                }
-                let action = if c {
-                    OverlayAction::Copy
-                } else if s {
-                    OverlayAction::Save
-                } else if t {
-                    OverlayAction::Pin
-                } else {
-                    OverlayAction::Ocr
-                };
-                return Some(self.result(action));
-            }
-            if z {
-                if shift {
-                    self.doc.redo();
-                } else {
-                    self.doc.undo();
-                }
-                return None;
-            }
-            if y {
-                self.doc.redo();
-                return None;
-            }
-            if a {
-                self.selection = Some(Rect::new(0, 0, self.doc.size().w, self.doc.size().h));
-                self.notify(tr!("已全选"));
-                return None;
-            }
-            if r {
-                self.restore_last_region(screen);
-                return None;
+            match self.handle_ctrl_shortcuts(ctx, screen, accel) {
+                KeyOutcome::Handled(result) => return result,
+                KeyOutcome::NotHandled => {}
             }
         }
 
+        self.handle_arrow_keys(ctx, screen, accel);
+        if enter && self.selection.is_some() {
+            return Some(self.confirm_default());
+        }
+        None
+    }
+
+    /// Ctrl 组合键：复制/保存/贴图/OCR、撤销/重做、全选、复原上次选区。
+    fn handle_ctrl_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        screen: ERect,
+        shift: KeyShift,
+    ) -> KeyOutcome {
+        if let Some(action) = ctrl_action_key(ctx) {
+            // 没有选区时这几个快捷键什么也做不了：给出提示而不是返回一个没有图片的
+            // 结果（那样宿主只会打一条 "收到没有图片的结果" 的警告，用户一脸茫然）。
+            if self.selection.is_none() {
+                self.notify(tr!("请先拖拽框选一个区域"));
+                return KeyOutcome::Handled(None);
+            }
+            return KeyOutcome::Handled(Some(self.result(action)));
+        }
+        let (z, y, a, r) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Z),
+                i.key_pressed(Key::Y),
+                i.key_pressed(Key::A),
+                i.key_pressed(Key::R),
+            )
+        });
+        if z {
+            if shift == KeyShift::Held {
+                self.doc.redo();
+            } else {
+                self.doc.undo();
+            }
+            return KeyOutcome::Handled(None);
+        }
+        if y {
+            self.doc.redo();
+            return KeyOutcome::Handled(None);
+        }
+        if a {
+            self.selection = Some(Rect::new(0, 0, self.doc.size().w, self.doc.size().h));
+            self.notify(tr!("已全选"));
+            return KeyOutcome::Handled(None);
+        }
+        if r {
+            self.restore_last_region(screen);
+            return KeyOutcome::Handled(None);
+        }
+        KeyOutcome::NotHandled
+    }
+
+    /// 方向键微调选区（Shift 加速到 10 像素）。
+    fn handle_arrow_keys(&mut self, ctx: &egui::Context, screen: ERect, shift: KeyShift) {
         // 方向键微调选区
-        let step = if shift { 10 } else { 1 };
+        let step = if shift == KeyShift::Held { 10 } else { 1 };
         let (left, right, up, down) = ctx.input(|i| {
             (
                 i.key_pressed(Key::ArrowLeft),
@@ -803,12 +941,6 @@ impl Overlay {
             // 微调只挪位置，不能像 intersect 那样把贴边的选区越按越小。
             self.selection = Some(nudge_rect(selection, dx, dy, screen));
         }
-
-        if enter && self.selection.is_some() {
-            return Some(self.confirm_default());
-        }
-
-        None
     }
 
     /// 回车 / 双击选区的默认动作。
@@ -834,6 +966,54 @@ impl Overlay {
         screen: ERect,
         polled_pointer: Option<PolledPointer>,
     ) -> Option<OverlayResult> {
+        let frame = self.read_pointer_frame(ctx, polled_pointer)?;
+        let pos = clamp_pos(frame.pos, screen);
+
+        // 落在工具条上的点击交给工具条的控件处理
+        if frame.pressed && self.toolbar_rect(screen).is_some_and(|r| r.contains(pos)) {
+            self.last_click = None;
+            return None;
+        }
+
+        if frame.secondary {
+            if self.selection.is_some() {
+                self.reset_selection();
+                self.notify(tr!("已取消选区"));
+            } else {
+                return Some(self.result(OverlayAction::Cancel));
+            }
+            return None;
+        }
+
+        if frame.pressed
+            && let Some(result) = self.begin_pointer_press(pos, screen, frame.time)
+        {
+            return Some(result);
+        }
+
+        // 拖拽中：用自己维护的 Drag 状态判断，而不是依赖 pointer.primary_down()
+        // （egui 0.36 的 PointerState 没有暴露 primary_down）
+        if !frame.released {
+            self.update_drag_at(pos, screen);
+        }
+
+        if frame.released && !matches!(self.drag, Drag::None) {
+            log::debug!("遮罩松开：drag={:?} press={:?}", self.drag, self.press_pos);
+            self.finish_drag();
+            // 松手后：如果这次其实只是"点了一下"，而且按下的地方有高亮窗口，
+            // 就把那个窗口作为选区（见 `click_selects_hovered_window`）。
+            self.click_selects_hovered_window(pos, screen);
+        }
+
+        None
+    }
+
+    /// 读取本帧指针；系统轮询可用时以轮询边沿为准，否则退回 egui 事件。
+    fn read_pointer_frame(
+        &mut self,
+        ctx: &egui::Context,
+        polled_pointer: Option<PolledPointer>,
+    ) -> Option<PointerFrame> {
         let (pos, pressed, released, secondary, time) = ctx.input(|i| {
             (
                 i.pointer.latest_pos(),
@@ -856,88 +1036,75 @@ impl Overlay {
             self.polled_buttons_prev = None;
             (pos, pressed, released, secondary)
         };
+        Some(PointerFrame {
+            pos: pos?,
+            pressed,
+            released,
+            secondary,
+            time,
+        })
+    }
 
-        let pos = pos?;
-        let pos = clamp_pos(pos, screen);
+    /// 主键按下：双击确认、记录点击目标、开始拖拽。
+    fn begin_pointer_press(
+        &mut self,
+        pos: Pos2,
+        screen: ERect,
+        time: f64,
+    ) -> Option<OverlayResult> {
+        let double = self.last_click.is_some_and(|(t, p)| {
+            time - t <= DOUBLE_CLICK_SECS && p.distance(pos) <= DOUBLE_CLICK_SLOP
+        });
+        self.last_click = Some((time, pos));
+        // 记下这次按下的原始位置与当时高亮的窗口：松手时用来判断
+        // "这是一次点击（选窗口）还是一次拖拽（自己框）"。
+        //
+        // 什么时候允许"单击选窗口"：
+        //   * 还没有选区 —— 此刻任何工具都画不了标注（标注都画在选区里），
+        //     所以单击的含义只能是"就选这个窗口"；
+        //   * 或者当前就是选择工具 —— 用户明确在"选"的状态。
+        // 其它情况（已有选区 + 矩形/箭头等工具）单击是画标注，不能抢。
+        // 已有选区时，在选区内按下不触发“单击选窗口”：否则双击确认的第一下
+        // 会把原选区换成鼠标底下的窗口，第二下确认的就不是用户原本框的区域。
+        let inside_selection = self.selection.is_some_and(|s| to_egui(s).contains(pos));
+        self.press_pos = Some(pos);
+        self.click_target = if !inside_selection
+            && (self.selection.is_none() || self.settings.tool == ToolKind::Select)
+        {
+            self.hovered_snap_rect(pos)
+        } else {
+            None
+        };
+        log::debug!(
+            "遮罩按下：pos={pos:?} 高亮窗口={:?} 吸附可用={} 工具={:?}",
+            self.click_target,
+            self.snap_allowed(),
+            self.settings.tool
+        );
 
-        // 落在工具条上的点击交给工具条的控件处理
-        if pressed && self.toolbar_rect(screen).is_some_and(|r| r.contains(pos)) {
-            self.last_click = None;
-            return None;
+        if double && inside_selection && matches!(self.drag, Drag::None | Drag::Move { .. }) {
+            // 双击选区确认（主流截图工具的通用手势）
+            return Some(self.confirm_default());
         }
-
-        if secondary {
-            if self.selection.is_some() {
-                self.reset_selection();
-                self.notify(tr!("已取消选区"));
-            } else {
-                return Some(self.result(OverlayAction::Cancel));
-            }
-            return None;
-        }
-
-        if pressed {
-            let double = self.last_click.is_some_and(|(t, p)| {
-                time - t <= DOUBLE_CLICK_SECS && p.distance(pos) <= DOUBLE_CLICK_SLOP
-            });
-            self.last_click = Some((time, pos));
-            // 记下这次按下的原始位置与当时高亮的窗口：松手时用来判断
-            // "这是一次点击（选窗口）还是一次拖拽（自己框）"。
-            //
-            // 什么时候允许"单击选窗口"：
-            //   * 还没有选区 —— 此刻任何工具都画不了标注（标注都画在选区里），
-            //     所以单击的含义只能是"就选这个窗口"；
-            //   * 或者当前就是选择工具 —— 用户明确在"选"的状态。
-            // 其它情况（已有选区 + 矩形/箭头等工具）单击是画标注，不能抢。
-            // 已有选区时，在选区内按下不触发“单击选窗口”：否则双击确认的第一下
-            // 会把原选区换成鼠标底下的窗口，第二下确认的就不是用户原本框的区域。
-            let inside_selection = self.selection.is_some_and(|s| to_egui(s).contains(pos));
-            self.press_pos = Some(pos);
-            self.click_target = if !inside_selection
-                && (self.selection.is_none() || self.settings.tool == ToolKind::Select)
-            {
-                self.hovered_snap_rect(pos)
-            } else {
-                None
-            };
-            log::debug!(
-                "遮罩按下：pos={pos:?} 高亮窗口={:?} 吸附可用={} 工具={:?}",
-                self.click_target,
-                self.snap_allowed(),
-                self.settings.tool
-            );
-
-            if double && inside_selection && matches!(self.drag, Drag::None | Drag::Move { .. }) {
-                // 双击选区确认（主流截图工具的通用手势）
-                return Some(self.confirm_default());
-            }
-            self.begin_drag(pos, screen);
-        }
-
-        // 拖拽中：用自己维护的 Drag 状态判断，而不是依赖 pointer.primary_down()
-        // （egui 0.36 的 PointerState 没有暴露 primary_down）
-        if !released && !matches!(self.drag, Drag::None) {
-            match self.drag.clone() {
-                Drag::Create { .. } | Drag::Move { .. } | Drag::Resize { .. } => {
-                    self.update_selection_drag(pos, screen);
-                }
-                Drag::Annotate { .. } => {
-                    let local = self.document_pos(pos);
-                    self.update_annotation_drag(local);
-                }
-                Drag::None => {}
-            }
-        }
-
-        if released && !matches!(self.drag, Drag::None) {
-            log::debug!("遮罩松开：drag={:?} press={:?}", self.drag, self.press_pos);
-            self.finish_drag();
-            // 松手后：如果这次其实只是"点了一下"，而且按下的地方有高亮窗口，
-            // 就把那个窗口作为选区（见 `click_selects_hovered_window`）。
-            self.click_selects_hovered_window(pos, screen);
-        }
-
+        self.begin_drag(pos, screen);
         None
+    }
+
+    /// 拖拽中的指针更新：选区类拖拽与标注类拖拽。
+    fn update_drag_at(&mut self, pos: Pos2, screen: ERect) {
+        if matches!(self.drag, Drag::None) {
+            return;
+        }
+        match self.drag.clone() {
+            Drag::Create { .. } | Drag::Move { .. } | Drag::Resize { .. } => {
+                self.update_selection_drag(pos, screen);
+            }
+            Drag::Annotate { .. } => {
+                let local = self.document_pos(pos);
+                self.update_annotation_drag(local);
+            }
+            Drag::None => {}
+        }
     }
 
     fn begin_drag(&mut self, pos: Pos2, screen: ERect) {
@@ -953,58 +1120,8 @@ impl Overlay {
                 };
                 return;
             }
-            if rect.contains(pos) {
-                let local = self.document_pos(pos);
-                // 选区内拖动到底是"移动选区"还是"重新框选"？
-                // 定成：**默认重新框选，按住 Ctrl 才是移动**。
-                // 理由：预设/整屏选区（截取当前显示器、Ctrl+R 复原）出现时，
-                // 用户在它里面随手一拖本意是"重新框一块"，结果整个选区被拖着跑，
-                // 看起来像"选中了却还在被拖来拖去"（HANDOFF 第 20 节记了这次反馈）。
-                // 缩放仍然走八个控制点，移动还有方向键，所以不按住 Ctrl 也不会被困住。
-                let handled = match self.settings.tool {
-                    ToolKind::Select => {
-                        if self.ctrl_held {
-                            self.drag = Drag::Move {
-                                grab: pos,
-                                original: rect,
-                            };
-                            true
-                        } else {
-                            // 交给下面的"拉出新选区"
-                            false
-                        }
-                    }
-                    ToolKind::Text => {
-                        self.text_input = Some(TextInput {
-                            pos: local,
-                            buffer: String::new(),
-                            fresh: true,
-                        });
-                        self.drag = Drag::None;
-                        true
-                    }
-                    ToolKind::Counter => {
-                        let index = self.doc.take_counter_index();
-                        self.doc.push_annotation(Annotation::Counter {
-                            center: local,
-                            index,
-                            color: self.settings.color,
-                            radius: self.settings.counter_radius,
-                        });
-                        self.drag = Drag::None;
-                        true
-                    }
-                    tool => {
-                        self.drag = Drag::Annotate { anchor: local };
-                        self.pending_effect = None;
-                        self.pending_annotation =
-                            Some(self.make_annotation(tool, local, local, &[]));
-                        true
-                    }
-                };
-                if handled {
-                    return;
-                }
+            if rect.contains(pos) && self.begin_inside_selection(pos, rect) {
+                return;
             }
         }
 
@@ -1027,68 +1144,128 @@ impl Overlay {
         self.drag = Drag::Create { anchor };
     }
 
+    /// 已有选区内部按下：Select 工具按住 Ctrl 才移动，其它工具进入标注/文字/序号。
+    /// 返回 `false` 表示交给后面的"重新框选"。
+    fn begin_inside_selection(&mut self, pos: Pos2, rect: ERect) -> bool {
+        let local = self.document_pos(pos);
+        // 选区内拖动到底是"移动选区"还是"重新框选"？
+        // 定成：**默认重新框选，按住 Ctrl 才是移动**。
+        // 理由：预设/整屏选区（截取当前显示器、Ctrl+R 复原）出现时，
+        // 用户在它里面随手一拖本意是"重新框一块"，结果整个选区被拖着跑，
+        // 看起来像"选中了却还在被拖来拖去"（HANDOFF 第 20 节记了这次反馈）。
+        // 缩放仍然走八个控制点，移动还有方向键，所以不按住 Ctrl 也不会被困住。
+        match self.settings.tool {
+            ToolKind::Select => {
+                if self.ctrl_held {
+                    self.drag = Drag::Move {
+                        grab: pos,
+                        original: rect,
+                    };
+                    true
+                } else {
+                    // 交给下面的"拉出新选区"
+                    false
+                }
+            }
+            ToolKind::Text => {
+                self.text_input = Some(TextInput {
+                    pos: local,
+                    buffer: String::new(),
+                    fresh: true,
+                });
+                self.drag = Drag::None;
+                true
+            }
+            ToolKind::Counter => {
+                let index = self.doc.take_counter_index();
+                self.doc.push_annotation(Annotation::Counter {
+                    center: local,
+                    index,
+                    color: self.settings.color,
+                    radius: self.settings.counter_radius,
+                });
+                self.drag = Drag::None;
+                true
+            }
+            tool => {
+                self.drag = Drag::Annotate { anchor: local };
+                self.pending_effect = None;
+                self.pending_annotation = Some(self.make_annotation(tool, local, local, &[]));
+                true
+            }
+        }
+    }
+
     fn update_selection_drag(&mut self, pos: Pos2, screen: ERect) {
         let snapping = self.snap_allowed();
         if !snapping {
             self.active_snap = SnapOutcome::default();
         }
+        let drag = SelectionDrag {
+            pos,
+            screen,
+            snapping,
+        };
 
         match self.drag.clone() {
-            Drag::Create { anchor } => {
-                // 手还没离开按下点（在点击容差内）时不覆盖旧选区：
-                // 既让“选区内双击”的第二下仍能看见原选区，也避免按下本身
-                // 就被当成一次零尺寸框选。真正的拖拽超过 CLICK_SLOP 后才替换。
-                if self
-                    .press_pos
-                    .is_some_and(|press| press.distance(pos) <= CLICK_SLOP)
-                {
-                    return;
-                }
-                let (pos, outcome) = if snapping {
-                    let outcome =
-                        snap::snap_corner(pos, &self.snap_targets, snap::DEFAULT_TOLERANCE);
-                    (pos + outcome.delta, outcome)
-                } else {
-                    (pos, SnapOutcome::default())
-                };
-                self.active_snap = outcome;
-                self.selection = Some(clamp_rect(
-                    from_egui(ERect::from_two_pos(anchor, pos)),
-                    screen,
-                ));
-            }
-            Drag::Move { grab, original } => {
-                let mut moved = original.translate(pos - grab);
-                if snapping {
-                    let outcome =
-                        snap::snap_move(moved, &self.snap_targets, snap::DEFAULT_TOLERANCE);
-                    moved = moved.translate(outcome.delta);
-                    self.active_snap = outcome;
-                }
-                // 夹回屏幕之后再决定最终矩形：夹取会改变边位置，
-                // 但夹取后的结果必须仍然是一个尺寸合法的选区
-                self.selection = Some(clamp_rect_move(from_egui(original), moved, screen));
-            }
-            Drag::Resize { handle, original } => {
-                let mut rect = resize_rect(original, handle, pos, screen);
-                if snapping {
-                    // 越过对边后矩形会翻转，此时跟随光标的其实是另一侧边；
-                    // moving 必须按几何上的光标侧计算，不能一直沿用 Handle 的原始方向。
-                    let moving = resize_moving_edges(original, handle, pos);
-                    let outcome = snap::snap_resize(
-                        rect,
-                        moving,
-                        &self.snap_targets,
-                        snap::DEFAULT_TOLERANCE,
-                    );
-                    // 只移动被拖的边；整体平移会把固定不动的对边也一起挪走。
-                    rect = apply_resize_snap(rect, moving, outcome.delta);
-                    self.active_snap = outcome;
-                }
-                self.selection = Some(clamp_rect(from_egui(rect), screen));
-            }
+            Drag::Create { anchor } => self.drag_create(anchor, drag),
+            Drag::Move { grab, original } => self.drag_move(grab, original, drag),
+            Drag::Resize { handle, original } => self.drag_resize(handle, original, drag),
             _ => {}
         }
+    }
+
+    /// 拉出新选区：超过点击容差才替换旧选区，并在允许时吸附终点。
+    fn drag_create(&mut self, anchor: Pos2, drag: SelectionDrag) {
+        // 手还没离开按下点（在点击容差内）时不覆盖旧选区：
+        // 既让“选区内双击”的第二下仍能看见原选区，也避免按下本身
+        // 就被当成一次零尺寸框选。真正的拖拽超过 CLICK_SLOP 后才替换。
+        if self
+            .press_pos
+            .is_some_and(|press| press.distance(drag.pos) <= CLICK_SLOP)
+        {
+            return;
+        }
+        let (pos, outcome) = if drag.snapping {
+            let outcome = snap::snap_corner(drag.pos, &self.snap_targets, snap::DEFAULT_TOLERANCE);
+            (drag.pos + outcome.delta, outcome)
+        } else {
+            (drag.pos, SnapOutcome::default())
+        };
+        self.active_snap = outcome;
+        self.selection = Some(clamp_rect(
+            from_egui(ERect::from_two_pos(anchor, pos)),
+            drag.screen,
+        ));
+    }
+
+    /// 平移选区：允许吸附整体位移，夹回屏幕后保持尺寸合法。
+    fn drag_move(&mut self, grab: Pos2, original: ERect, drag: SelectionDrag) {
+        let mut moved = original.translate(drag.pos - grab);
+        if drag.snapping {
+            let outcome = snap::snap_move(moved, &self.snap_targets, snap::DEFAULT_TOLERANCE);
+            moved = moved.translate(outcome.delta);
+            self.active_snap = outcome;
+        }
+        // 夹回屏幕之后再决定最终矩形：夹取会改变边位置，
+        // 但夹取后的结果必须仍然是一个尺寸合法的选区
+        self.selection = Some(clamp_rect_move(from_egui(original), moved, drag.screen));
+    }
+
+    /// 拉伸控制点：吸附只作用于被拖动的边，越过对边后按光标侧计算。
+    fn drag_resize(&mut self, handle: Handle, original: ERect, drag: SelectionDrag) {
+        let mut rect = resize_rect(original, handle, drag.pos, drag.screen);
+        if drag.snapping {
+            // 越过对边后矩形会翻转，此时跟随光标的其实是另一侧边；
+            // moving 必须按几何上的光标侧计算，不能一直沿用 Handle 的原始方向。
+            let moving = resize_moving_edges(original, handle, drag.pos);
+            let outcome =
+                snap::snap_resize(rect, moving, &self.snap_targets, snap::DEFAULT_TOLERANCE);
+            // 只移动被拖的边；整体平移会把固定不动的对边也一起挪走。
+            rect = apply_resize_snap(rect, moving, outcome.delta);
+            self.active_snap = outcome;
+        }
+        self.selection = Some(clamp_rect(from_egui(rect), drag.screen));
     }
 
     fn update_annotation_drag(&mut self, local: Pos2) {
@@ -1155,7 +1332,13 @@ impl Overlay {
             .control_probe
             .as_ref()
             .is_none_or(|probe| now.duration_since(probe.queried_at) > CONTROL_PROBE_INTERVAL);
-        if control_probe_reusable(moved, stale)
+        let movement = if moved {
+            ProbeMovement::Moved
+        } else {
+            ProbeMovement::Stationary
+        };
+        let freshness = ProbeFreshness { moved, stale };
+        if control_probe_reusable(freshness)
             && let Some(probe) = &self.control_probe
         {
             return probe.rect;
@@ -1164,39 +1347,47 @@ impl Overlay {
         // 窗口级矩形），150ms 后后台结果回来又变回控件矩形，鼠标不动也会在两种高亮之间
         // 来回闪。只要指针没有移到别处，旧结果就是同一位置的最佳已知答案；让新结果
         // 到达后原地替换。真正移动了指针（moved）才立即丢弃旧控件矩形。
-        let sticky_control_rect = sticky_control_rect(
+        let sticky = sticky_control_rect(
             self.control_probe.as_ref().and_then(|probe| probe.rect),
-            moved,
+            movement,
         );
 
         // 先非阻塞收后台结果；如果结果对应的就是当前悬停点，直接返回。
-        let polled = self
+        if let Some(rect) = self.poll_control_probe(pos) {
+            return rect;
+        }
+        self.request_control_probe(pos);
+        // 结果未到/线程启动失败：原地指针沿用上一份控件答案，移动过才退回窗口级吸附。
+        sticky
+    }
+
+    /// 非阻塞收后台结果；同位置的答案写回缓存并返回，否则返回 `None` 继续发请求。
+    fn poll_control_probe(&mut self, pos: Pos2) -> Option<Option<ERect>> {
+        let (at, rect) = self
             .control_worker
             .as_mut()
-            .and_then(|worker| worker.poll(self.bounds));
-        if let Some((at, rect)) = polled {
-            let same_position = (pos - at).length() <= CONTROL_PROBE_TOLERANCE;
-            let rect = polled_control_rect(
-                same_position,
-                self.control_probe.as_ref().and_then(|probe| probe.rect),
-                rect,
-            );
-            self.control_probe = Some(ControlProbe {
-                at,
-                queried_at: std::time::Instant::now(),
-                rect,
-            });
-            if same_position {
-                return rect;
-            }
-        }
+            .and_then(|worker| worker.poll(self.bounds))?;
+        let same_position = (pos - at).length() <= CONTROL_PROBE_TOLERANCE;
+        let rect = polled_control_rect(PolledControl {
+            same_position,
+            previous: self.control_probe.as_ref().and_then(|probe| probe.rect),
+            incoming: rect,
+        });
+        self.control_probe = Some(ControlProbe {
+            at,
+            queried_at: std::time::Instant::now(),
+            rect,
+        });
+        if same_position { Some(rect) } else { None }
+    }
 
+    /// 没有工作线程就启动一个；UIA 调用只发生在后台线程。
+    fn request_control_probe(&mut self, pos: Pos2) {
         // 没有工作线程就启动一个；UIA 调用只发生在后台线程。
         if self.control_worker.is_none() {
             self.control_worker =
                 ControlWorker::start(Box::new(cuter_core::capture::uia::control_at));
         }
-
         // 遮罩局部坐标 → 全局物理像素（遮罩的 ppp 固定为 1.0，两者只差一个平移）
         let global = cuter_core::geom::Point::new(
             self.bounds.x + pos.x.round() as i32,
@@ -1207,8 +1398,6 @@ impl Overlay {
         {
             worker.request(pos, global);
         }
-        // 结果未到/线程启动失败：原地指针沿用上一份控件答案，移动过才退回窗口级吸附。
-        sticky_control_rect
     }
 
     /// 松手时判断"这是一次点击而不是拖拽"。
@@ -1278,15 +1467,16 @@ impl Overlay {
         points: &[Pos2],
     ) -> Annotation {
         let stroke = self.settings.stroke();
+        let rect = ERect::from_two_pos(anchor, current);
         match tool {
             ToolKind::Rectangle => Annotation::Rect {
-                rect: ERect::from_two_pos(anchor, current),
+                rect,
                 stroke,
                 fill: self.settings.fill_color(),
                 rounding: 0.0,
             },
             ToolKind::Ellipse => Annotation::Ellipse {
-                rect: ERect::from_two_pos(anchor, current),
+                rect,
                 stroke,
                 fill: self.settings.fill_color(),
             },
@@ -1306,20 +1496,20 @@ impl Overlay {
                 width: self.settings.stroke_width * 3.0,
             },
             // 马赛克/模糊是破坏性像素效果，不产生矢量标注；预览用细边框
-            ToolKind::Mosaic | ToolKind::Blur => Annotation::Rect {
-                rect: ERect::from_two_pos(anchor, current),
-                stroke: Stroke::new(1.0, self.settings.color),
-                fill: None,
-                rounding: 0.0,
-            },
+            ToolKind::Mosaic | ToolKind::Blur => self.preview_rect_annotation(rect),
             ToolKind::Select | ToolKind::Text | ToolKind::Counter | ToolKind::Laser => {
-                Annotation::Rect {
-                    rect: ERect::from_two_pos(anchor, current),
-                    stroke,
-                    fill: None,
-                    rounding: 0.0,
-                }
+                plain_rect_annotation(rect, stroke)
             }
+        }
+    }
+
+    /// 马赛克/模糊的预览框：像素效果本身不入矢量标注，预览用细边框。
+    fn preview_rect_annotation(&self, rect: ERect) -> Annotation {
+        Annotation::Rect {
+            rect,
+            stroke: Stroke::new(1.0, self.settings.color),
+            fill: None,
+            rounding: 0.0,
         }
     }
 
@@ -1402,91 +1592,104 @@ impl Overlay {
     }
 
     fn apply_toolbar(&mut self, action: ToolbarAction) -> Option<OverlayResult> {
+        if self.apply_local_action(&action) {
+            return None;
+        }
+        let action = match action {
+            ToolbarAction::Copy => OverlayAction::Copy,
+            ToolbarAction::ConfirmDefault => return Some(self.confirm_default()),
+            ToolbarAction::Save => OverlayAction::Save,
+            ToolbarAction::SaveAs => OverlayAction::SaveAs,
+            ToolbarAction::Pin => OverlayAction::Pin,
+            ToolbarAction::Ocr => OverlayAction::Ocr,
+            ToolbarAction::Scroll => OverlayAction::ScrollCapture,
+            ToolbarAction::OpenSettings => OverlayAction::OpenSettings,
+            ToolbarAction::Recapture => OverlayAction::Recapture,
+            ToolbarAction::Close => OverlayAction::Cancel,
+            // 本地状态类动作已在 apply_local_action 里处理。
+            _ => return None,
+        };
+        Some(self.result(action))
+    }
+
+    /// 只改本地状态、不结束遮罩的工具条动作；返回是否已处理。
+    fn apply_local_action(&mut self, action: &ToolbarAction) -> bool {
         match action {
-            ToolbarAction::SetTool(tool) => {
-                self.toolbar.settings.tool = tool;
-                self.settings.tool = tool;
-                None
-            }
+            ToolbarAction::SetTool(tool) => self.set_tool(*tool),
             ToolbarAction::SetColor(color) => {
-                self.toolbar.settings.color = color;
-                self.settings.color = color;
-                None
+                self.toolbar.settings.color = *color;
+                self.settings.color = *color;
             }
             ToolbarAction::SetWidth(width) => {
-                self.toolbar.settings.stroke_width = width;
-                self.settings.stroke_width = width;
-                None
+                self.toolbar.settings.stroke_width = *width;
+                self.settings.stroke_width = *width;
             }
             ToolbarAction::SetFill(fill) => {
-                self.toolbar.settings.fill_shapes = fill;
-                self.settings.fill_shapes = fill;
-                None
+                self.toolbar.settings.fill_shapes = *fill;
+                self.settings.fill_shapes = *fill;
             }
             ToolbarAction::SetStyle(settings) => {
-                // 弹窗里调好的样式：遮罩内立即生效，并挂到"待上报"槽里。
-                //
-                // **不能走 `OverlayResult`**：宿主收到任何结果都会销毁遮罩，
-                // 那样"拖一下线宽滑块把遮罩关了"——所以这里走旁路，
-                // 由宿主每帧 `take_style_change()` 取走写进配置。
-                self.toolbar.settings = *settings.clone();
-                self.settings = *settings;
-                self.pending_style = Some(self.settings.clone());
-                None
+                self.apply_style_change((**settings).clone());
             }
             ToolbarAction::SetOpacity(opacity) => {
-                self.toolbar.opacity = opacity;
-                None
+                self.toolbar.opacity = *opacity;
             }
-            ToolbarAction::Undo => {
-                let ok = self.doc.undo();
-                self.notify(if ok {
-                    tr!("已撤销")
-                } else {
-                    tr!("没有可撤销的操作")
-                });
-                None
-            }
-            ToolbarAction::Redo => {
-                let ok = self.doc.redo();
-                self.notify(if ok {
-                    tr!("已重做")
-                } else {
-                    tr!("没有可重做的操作")
-                });
-                None
-            }
+            ToolbarAction::Undo => self.apply_undo(),
+            ToolbarAction::Redo => self.apply_redo(),
             ToolbarAction::Clear => {
                 self.doc.clear_annotations();
                 self.notify(tr!("已清空标注"));
-                None
             }
             ToolbarAction::ToggleMagnifier => {
                 self.magnifier = !self.magnifier;
                 self.toolbar.magnifier = self.magnifier;
-                None
             }
-            ToolbarAction::ToggleSnap => {
-                self.snap_enabled = !self.snap_enabled;
-                self.toolbar.snap_enabled = self.snap_enabled;
-                self.notify(if self.snap_enabled {
-                    tr!("窗口吸附：开")
-                } else {
-                    tr!("窗口吸附：关（按住 Alt 可临时关闭）")
-                });
-                None
-            }
-            ToolbarAction::Copy => Some(self.result(OverlayAction::Copy)),
-            ToolbarAction::ConfirmDefault => Some(self.confirm_default()),
-            ToolbarAction::Save => Some(self.result(OverlayAction::Save)),
-            ToolbarAction::SaveAs => Some(self.result(OverlayAction::SaveAs)),
-            ToolbarAction::Pin => Some(self.result(OverlayAction::Pin)),
-            ToolbarAction::Ocr => Some(self.result(OverlayAction::Ocr)),
-            ToolbarAction::Scroll => Some(self.result(OverlayAction::ScrollCapture)),
-            ToolbarAction::OpenSettings => Some(self.result(OverlayAction::OpenSettings)),
-            ToolbarAction::Recapture => Some(self.result(OverlayAction::Recapture)),
-            ToolbarAction::Close => Some(self.result(OverlayAction::Cancel)),
+            ToolbarAction::ToggleSnap => self.toggle_snap(),
+            _ => return false,
         }
+        true
+    }
+
+    /// 弹窗里调好的样式：遮罩内立即生效，并挂到"待上报"槽里。
+    ///
+    /// **不能走 `OverlayResult`**：宿主收到任何结果都会销毁遮罩，
+    /// 那样"拖一下线宽滑块把遮罩关了"——所以这里走旁路，
+    /// 由宿主每帧 `take_style_change()` 取走写进配置。
+    fn apply_style_change(&mut self, settings: ToolSettings) {
+        self.toolbar.settings = settings.clone();
+        self.settings = settings;
+        self.pending_style = Some(self.settings.clone());
+    }
+
+    /// 撤销并报告结果。
+    fn apply_undo(&mut self) {
+        let ok = self.doc.undo();
+        self.notify(if ok {
+            tr!("已撤销")
+        } else {
+            tr!("没有可撤销的操作")
+        });
+    }
+
+    /// 重做并报告结果。
+    fn apply_redo(&mut self) {
+        let ok = self.doc.redo();
+        self.notify(if ok {
+            tr!("已重做")
+        } else {
+            tr!("没有可重做的操作")
+        });
+    }
+
+    /// 开关窗口吸附并提示。
+    fn toggle_snap(&mut self) {
+        self.snap_enabled = !self.snap_enabled;
+        self.toolbar.snap_enabled = self.snap_enabled;
+        self.notify(if self.snap_enabled {
+            tr!("窗口吸附：开")
+        } else {
+            tr!("窗口吸附：关（按住 Alt 可临时关闭）")
+        });
     }
 
     // ------------------------------------------------------------------
@@ -1531,8 +1734,12 @@ impl Overlay {
         }
         if commit {
             if !input.buffer.trim().is_empty() {
-                self.doc
-                    .push_text(input.pos, input.buffer.clone(), color, size);
+                self.doc.push_text(TextMark {
+                    pos: input.pos,
+                    text: input.buffer.clone(),
+                    color,
+                    size,
+                });
             }
             self.set_tool(ToolKind::Select);
             return None;
@@ -1553,17 +1760,40 @@ impl Overlay {
     fn paint(&mut self, ctx: &egui::Context, screen: ERect) {
         let background = ctx.layer_painter(LayerId::new(Order::Background, Id::new("cuter-shot")));
         let chrome = ctx.layer_painter(LayerId::new(Order::Middle, Id::new("cuter-chrome")));
-        let size = self.doc.size();
         let full_uv = ERect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let texture = self.doc.texture(ctx).id();
 
         // 1) 整屏冻结帧：**没有选区时保持原亮度**（和 Snipaste 一样，刚开始截图不先闪暗）。
         //    一旦开始框选/已有选区，才压暗选区外并在下面重画选区的原亮度。
-        let backdrop_tint = backdrop_tint(self.selection.is_some());
-        background.image(texture, screen, full_uv, backdrop_tint);
+        let mode = if self.selection.is_some() {
+            BackdropMode::Dimmed
+        } else {
+            BackdropMode::Bright
+        };
+        background.image(texture, screen, full_uv, backdrop_tint(mode));
 
         // 1b) 还没开始框选时，高亮鼠标所在的窗口——这是"这里能吸附"的预告，
         //     用户不用先拖一下才知道有没有对准。
+        self.paint_hover_highlight(&chrome);
+
+        // 2) 选区：原始亮度 + 标注
+        self.paint_selection(SelectionPaint {
+            background: &background,
+            chrome: &chrome,
+            screen,
+            texture,
+        });
+
+        // 3) 十字辅助线与放大镜
+        self.paint_cursor_layers(&chrome, screen, texture);
+
+        // 4) 吸附参考线：横竖各一条贯穿整屏的淡青线。
+        //    画在最上层，用户在拖拽时能立刻明白"吸到哪条边上了"。
+        self.paint_snap_lines(&chrome, screen);
+    }
+
+    /// 还没开始框选时高亮鼠标所在的窗口，预告"这里能吸附"。
+    fn paint_hover_highlight(&mut self, chrome: &Painter) {
         if self.selection.is_none()
             && self.drag == Drag::None
             && self.snap_allowed()
@@ -1578,105 +1808,122 @@ impl Overlay {
                 StrokeKind::Inside,
             );
         }
+    }
 
-        // 2) 选区：原始亮度 + 标注
-        if let Some(selection) = self.selection {
-            let rect = to_egui(selection);
-            if rect.width() > 0.0 && rect.height() > 0.0 {
-                background.image(texture, rect, uv_of(selection, size), Color32::WHITE);
+    /// 选区：原始亮度 + 标注 + 待提交预览 + 边框与控制点 + 尺寸标签。
+    fn paint_selection(&mut self, paint: SelectionPaint<'_>) {
+        let Some(selection) = self.selection else {
+            return;
+        };
+        let rect = to_egui(selection);
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let size = self.doc.size();
+        let background = paint.background;
+        let chrome = paint.chrome;
+        background.image(paint.texture, rect, uv_of(selection, size), Color32::WHITE);
 
-                let clipped = chrome.with_clip_rect(rect);
-                self.doc.paint_annotations(&clipped, Vec2::ZERO);
-                if let Some(pending) = &self.pending_annotation {
-                    pending.paint(&clipped, Vec2::ZERO);
-                }
-                if let Some(effect) = self.pending_effect {
-                    clipped.rect_stroke(
-                        to_egui(effect),
-                        egui::CornerRadius::ZERO,
-                        Stroke::new(1.0, self.theme.accent),
-                        StrokeKind::Outside,
-                    );
-                }
-
-                chrome.rect_stroke(
-                    rect,
-                    egui::CornerRadius::ZERO,
-                    Stroke::new(1.0, self.theme.accent),
-                    StrokeKind::Outside,
-                );
-                for handle in Handle::ALL {
-                    let square = ERect::from_center_size(
-                        handle.position(rect),
-                        Vec2::splat(metrics::HANDLE_RADIUS * 2.0),
-                    );
-                    chrome.rect_filled(square, egui::CornerRadius::same(1), self.theme.handle_fill);
-                    chrome.rect_stroke(
-                        square,
-                        egui::CornerRadius::same(1),
-                        Stroke::new(1.0, self.theme.handle_stroke),
-                        StrokeKind::Outside,
-                    );
-                }
-
-                self.paint_size_chip(&chrome, rect, screen);
-            }
+        let clipped = chrome.with_clip_rect(rect);
+        self.doc.paint_annotations(&clipped, Vec2::ZERO);
+        if let Some(pending) = &self.pending_annotation {
+            pending.paint(&clipped, Vec2::ZERO);
+        }
+        if let Some(effect) = self.pending_effect {
+            clipped.rect_stroke(
+                to_egui(effect),
+                egui::CornerRadius::ZERO,
+                Stroke::new(1.0, self.theme.accent),
+                StrokeKind::Outside,
+            );
         }
 
-        // 3) 十字辅助线与放大镜
-        if let Some(cursor) = self.cursor
-            && !self
-                .toolbar_rect(screen)
-                .is_some_and(|r| r.contains(cursor))
+        chrome.rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            Stroke::new(1.0, self.theme.accent),
+            StrokeKind::Outside,
+        );
+        self.paint_selection_handles(chrome, rect);
+        self.paint_size_chip(chrome, rect, paint.screen);
+    }
+
+    /// 选区边框上的八个控制点。
+    fn paint_selection_handles(&self, chrome: &Painter, rect: ERect) {
+        for handle in Handle::ALL {
+            let square = ERect::from_center_size(
+                handle.position(rect),
+                Vec2::splat(metrics::HANDLE_RADIUS * 2.0),
+            );
+            chrome.rect_filled(square, egui::CornerRadius::same(1), self.theme.handle_fill);
+            chrome.rect_stroke(
+                square,
+                egui::CornerRadius::same(1),
+                Stroke::new(1.0, self.theme.handle_stroke),
+                StrokeKind::Outside,
+            );
+        }
+    }
+
+    /// 十字辅助线与放大镜（指针在工具条上时不画）。
+    fn paint_cursor_layers(&self, chrome: &Painter, screen: ERect, texture: egui::TextureId) {
+        let Some(cursor) = self.cursor else {
+            return;
+        };
+        if self
+            .toolbar_rect(screen)
+            .is_some_and(|r| r.contains(cursor))
         {
-            let guides = self.selection.is_none()
-                || matches!(self.drag, Drag::Create { .. } | Drag::Resize { .. })
-                || (self.drag == Drag::None && self.settings.tool != ToolKind::Select);
-            if guides {
-                chrome.line_segment(
-                    [
-                        Pos2::new(screen.left(), cursor.y),
-                        Pos2::new(screen.right(), cursor.y),
-                    ],
-                    Stroke::new(1.0, self.theme.crosshair),
-                );
-                chrome.line_segment(
-                    [
-                        Pos2::new(cursor.x, screen.top()),
-                        Pos2::new(cursor.x, screen.bottom()),
-                    ],
-                    Stroke::new(1.0, self.theme.crosshair),
-                );
-            }
-            if self.magnifier {
-                self.paint_magnifier(&chrome, screen, cursor, texture);
-            }
+            return;
         }
+        let guides = self.selection.is_none()
+            || matches!(self.drag, Drag::Create { .. } | Drag::Resize { .. })
+            || (self.drag == Drag::None && self.settings.tool != ToolKind::Select);
+        if guides {
+            chrome.line_segment(
+                [
+                    Pos2::new(screen.left(), cursor.y),
+                    Pos2::new(screen.right(), cursor.y),
+                ],
+                Stroke::new(1.0, self.theme.crosshair),
+            );
+            chrome.line_segment(
+                [
+                    Pos2::new(cursor.x, screen.top()),
+                    Pos2::new(cursor.x, screen.bottom()),
+                ],
+                Stroke::new(1.0, self.theme.crosshair),
+            );
+        }
+        if self.magnifier {
+            self.paint_magnifier(chrome, screen, cursor, texture);
+        }
+    }
 
-        // 4) 吸附参考线：横竖各一条贯穿整屏的淡青线。
-        //    画在最上层，用户在拖拽时能立刻明白"吸到哪条边上了"。
-        if self.active_snap.is_snapped()
-            && matches!(
+    /// 吸附参考线：横竖各一条贯穿整屏的淡青线。
+    fn paint_snap_lines(&self, chrome: &Painter, screen: ERect) {
+        if !self.active_snap.is_snapped()
+            || !matches!(
                 self.drag,
                 Drag::Create { .. } | Drag::Move { .. } | Drag::Resize { .. }
             )
         {
-            let stroke = Stroke::new(1.0, self.theme.snap_line);
-            if let Some(x) = self.active_snap.line_x {
-                chrome.line_segment(
-                    [Pos2::new(x, screen.top()), Pos2::new(x, screen.bottom())],
-                    stroke,
-                );
-            }
-            if let Some(y) = self.active_snap.line_y {
-                chrome.line_segment(
-                    [Pos2::new(screen.left(), y), Pos2::new(screen.right(), y)],
-                    stroke,
-                );
-            }
+            return;
+        }
+        let stroke = Stroke::new(1.0, self.theme.snap_line);
+        if let Some(x) = self.active_snap.line_x {
+            chrome.line_segment(
+                [Pos2::new(x, screen.top()), Pos2::new(x, screen.bottom())],
+                stroke,
+            );
+        }
+        if let Some(y) = self.active_snap.line_y {
+            chrome.line_segment(
+                [Pos2::new(screen.left(), y), Pos2::new(screen.right(), y)],
+                stroke,
+            );
         }
     }
-
     fn paint_size_chip(&self, painter: &Painter, rect: ERect, screen: ERect) {
         let Some(selection) = self.selection else {
             return;
@@ -1693,7 +1940,15 @@ impl Overlay {
             "{} × {}\u{3000}({}, {})",
             selection.w, selection.h, selection.x, selection.y
         );
-        chip(painter, anchor, Align2::LEFT_TOP, &text, &self.theme);
+        chip(
+            painter,
+            Chip {
+                anchor,
+                align: Align2::LEFT_TOP,
+                text: &text,
+                theme: &self.theme,
+            },
+        );
     }
 
     fn paint_magnifier(
@@ -1733,6 +1988,28 @@ impl Overlay {
             Pos2::new(src.right() / size.w as f32, src.bottom() / size.h as f32),
         );
 
+        self.paint_magnifier_frame(painter, dest, uv, texture);
+
+        // 读数：颜色 + 全局像素坐标（见 `paint_readout`）
+        let px = self
+            .doc
+            .base()
+            .pixel(cursor.x.floor() as i32, cursor.y.floor() as i32);
+        let global =
+            self.bounds.origin() + Point::new(cursor.x.floor() as i32, cursor.y.floor() as i32);
+        self.paint_readout(painter, dest, screen, Readout { px, global });
+    }
+
+    /// 放大镜外框、当前像素格与十字线（不含读数卡片）。
+    fn paint_magnifier_frame(
+        &self,
+        painter: &Painter,
+        dest: ERect,
+        uv: ERect,
+        texture: egui::TextureId,
+    ) {
+        let box_size = metrics::MAGNIFIER;
+        let source = box_size / metrics::MAGNIFIER_ZOOM;
         painter.rect_filled(
             dest.expand(1.0),
             egui::CornerRadius::same(5),
@@ -1769,29 +2046,13 @@ impl Overlay {
             Stroke::new(1.0, self.theme.magnifier_border),
             StrokeKind::Outside,
         );
-
-        // 读数：颜色 + 全局像素坐标（见 `paint_readout`）
-        let px = self
-            .doc
-            .base()
-            .pixel(cursor.x.floor() as i32, cursor.y.floor() as i32);
-        let global =
-            self.bounds.origin() + Point::new(cursor.x.floor() as i32, cursor.y.floor() as i32);
-        self.paint_readout(painter, dest, screen, px, global);
     }
 
     /// 放大镜底下的读数卡片。
     ///
     /// 早先是"色块 + 两个小胶囊"，三者宽度各不相同，贴在一起像三块碎片；改成一张与放大镜框
     /// 等宽的卡片：色块 + `#RRGGBB`（label 级、主色），下面两行说明级的 `rgb(...)` 与全局坐标。
-    fn paint_readout(
-        &self,
-        painter: &Painter,
-        anchor: ERect,
-        screen: ERect,
-        px: [u8; 4],
-        global: Point,
-    ) {
+    fn paint_readout(&self, painter: &Painter, anchor: ERect, screen: ERect, readout: Readout) {
         let theme = &self.theme;
         let card = readout_rect(anchor, screen);
         let corner = egui::CornerRadius::same(metrics::CORNER_PANEL);
@@ -1808,47 +2069,95 @@ impl Overlay {
             Pos2::new(card.left() + pad, card.top() + pad),
             Vec2::splat(22.0),
         );
-        painter.rect_filled(
-            swatch,
-            egui::CornerRadius::same(metrics::CORNER_INPUT),
-            Color32::from_rgb(px[0], px[1], px[2]),
+        paint_readout_swatch(
+            painter,
+            theme,
+            ReadoutSwatch {
+                rect: swatch,
+                px: readout.px,
+            },
         );
-        painter.rect_stroke(
-            swatch,
-            egui::CornerRadius::same(metrics::CORNER_INPUT),
-            Stroke::new(1.0, theme.outline_strong),
-            StrokeKind::Inside,
-        );
-        painter.text(
-            Pos2::new(swatch.right() + pad, swatch.center().y),
-            Align2::LEFT_CENTER,
-            format!("#{:02X}{:02X}{:02X}", px[0], px[1], px[2]),
-            egui::FontId::proportional(metrics::TEXT_LABEL),
-            theme.on_surface,
-        );
-        painter.text(
-            Pos2::new(card.left() + pad, swatch.bottom() + 6.0),
-            Align2::LEFT_TOP,
-            format!("rgb({}, {}, {})", px[0], px[1], px[2]),
-            egui::FontId::proportional(metrics::TEXT_CAPTION),
-            theme.on_surface_dim,
-        );
-        painter.text(
-            Pos2::new(card.left() + pad, swatch.bottom() + 6.0 + 16.0),
-            Align2::LEFT_TOP,
-            format!("({}, {})", global.x, global.y),
-            egui::FontId::proportional(metrics::TEXT_CAPTION),
-            theme.on_surface_faint,
+        paint_readout_text(
+            painter,
+            ReadoutCard {
+                card,
+                swatch,
+                readout,
+                theme,
+            },
         );
     }
 }
 
+/// 读数卡片的三行文本：十六进制、rgb() 与全局坐标。
+fn paint_readout_text(painter: &Painter, layout: ReadoutCard<'_>) {
+    let pad = metrics::SPACE_2;
+    let card = layout.card;
+    let swatch = layout.swatch;
+    let px = layout.readout.px;
+    let theme = layout.theme;
+    painter.text(
+        Pos2::new(swatch.right() + pad, swatch.center().y),
+        Align2::LEFT_CENTER,
+        format!("#{:02X}{:02X}{:02X}", px[0], px[1], px[2]),
+        egui::FontId::proportional(metrics::TEXT_LABEL),
+        theme.on_surface,
+    );
+    painter.text(
+        Pos2::new(card.left() + pad, swatch.bottom() + 6.0),
+        Align2::LEFT_TOP,
+        format!("rgb({}, {}, {})", px[0], px[1], px[2]),
+        egui::FontId::proportional(metrics::TEXT_CAPTION),
+        theme.on_surface_dim,
+    );
+    painter.text(
+        Pos2::new(card.left() + pad, swatch.bottom() + 6.0 + 16.0),
+        Align2::LEFT_TOP,
+        format!("({}, {})", layout.readout.global.x, layout.readout.global.y),
+        egui::FontId::proportional(metrics::TEXT_CAPTION),
+        theme.on_surface_faint,
+    );
+}
+
+/// 无填充的矩形标注（文字/序号/选择/激光的占位形状）。
+fn plain_rect_annotation(rect: ERect, stroke: Stroke) -> Annotation {
+    Annotation::Rect {
+        rect,
+        stroke,
+        fill: None,
+        rounding: 0.0,
+    }
+}
+
+/// 当前像素色块与描边。
+fn paint_readout_swatch(painter: &Painter, theme: &Theme, swatch: ReadoutSwatch) {
+    painter.rect_filled(
+        swatch.rect,
+        egui::CornerRadius::same(metrics::CORNER_INPUT),
+        Color32::from_rgb(swatch.px[0], swatch.px[1], swatch.px[2]),
+    );
+    painter.rect_stroke(
+        swatch.rect,
+        egui::CornerRadius::same(metrics::CORNER_INPUT),
+        Stroke::new(1.0, theme.outline_strong),
+        StrokeKind::Inside,
+    );
+}
+
+/// 遮罩背板的亮度模式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackdropMode {
+    /// 没有选区：保持原亮度（不先闪暗）。
+    Bright,
+    /// 开始框选/已有选区：压暗选区外。
+    Dimmed,
+}
+
 /// 遮罩背板的着色：没有选区不压暗（不先闪暗），开始/已有选区才压暗选区外。
-fn backdrop_tint(has_selection: bool) -> Color32 {
-    if has_selection {
-        DIM_TINT
-    } else {
-        Color32::WHITE
+fn backdrop_tint(mode: BackdropMode) -> Color32 {
+    match mode {
+        BackdropMode::Bright => Color32::WHITE,
+        BackdropMode::Dimmed => DIM_TINT,
     }
 }
 
@@ -1926,38 +2235,133 @@ fn nudge_rect(selection: Rect, dx: i32, dy: i32, screen: ERect) -> Rect {
     clamp_rect_move(selection, to_egui(selection.translate(dx, dy)), screen)
 }
 
+/// 控件探测缓存的可用条件：指针没有移开（容差内）且答案尚未过期。
+#[derive(Clone, Copy)]
+struct ProbeFreshness {
+    /// 指针相对上次探测位置移动超过容差。
+    moved: bool,
+    /// 距离上次探测已超过节流间隔。
+    stale: bool,
+}
+
+/// 指针相对上次探测位置是否移动超过容差。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeMovement {
+    /// 仍在容差内。
+    Stationary,
+    /// 已移开。
+    Moved,
+}
+
 /// 控件探测缓存是否可直接复用：位置仍在容差内（`!moved`）**且**答案尚未过期。
 /// 任一条件不成立都必须重问，不能把上一个控件的矩形用于刚移入的新位置。
-fn control_probe_reusable(moved: bool, stale: bool) -> bool {
-    !moved && !stale
+fn control_probe_reusable(freshness: ProbeFreshness) -> bool {
+    !freshness.moved && !freshness.stale
 }
 
 /// 后台控件探测刷新期间，原地指针沿用上一份控件矩形（避免窗口级↔控件级高亮闪）。
-fn sticky_control_rect(previous: Option<ERect>, moved: bool) -> Option<ERect> {
-    if moved { None } else { previous }
+fn sticky_control_rect(previous: Option<ERect>, movement: ProbeMovement) -> Option<ERect> {
+    if movement == ProbeMovement::Moved {
+        None
+    } else {
+        previous
+    }
+}
+
+/// 后台轮询到的控件答案。
+struct PolledControl {
+    /// 结果是否仍对应当前悬停点（在探测容差内）。
+    same_position: bool,
+    /// 之前记录的控件矩形。
+    previous: Option<ERect>,
+    /// 后台新返回的控件矩形。
+    incoming: Option<ERect>,
 }
 
 /// 同一位置的 150ms 后台刷新偶发返回 None（浏览器无障碍树刚启用等）时，不要从已有的
 /// 控件级高亮降级回窗口级再升回来——那会在鼠标不动时闪。向下一个真正的新结果保持旧值。
-fn polled_control_rect(
-    same_position: bool,
-    previous: Option<ERect>,
-    incoming: Option<ERect>,
-) -> Option<ERect> {
-    match incoming {
+fn polled_control_rect(polled: PolledControl) -> Option<ERect> {
+    match polled.incoming {
         Some(rect) => Some(rect),
-        None if same_position => previous,
+        None if polled.same_position => polled.previous,
         None => None,
     }
 }
 
-/// 键盘是否属于遮罩里的文字输入、弹窗或其它已聚焦控件（而不是全局截图快捷键）。
-fn overlay_shortcuts_captured(
+/// 键盘归属：哪些界面元素正在占用键盘。
+#[derive(Clone, Copy, Default)]
+struct ShortcutOwners {
+    /// 正在输入文字标注。
     text_active: bool,
+    /// 上一帧有工具条弹窗打开。
     popup_was_open: bool,
+    /// 有其它控件持有键盘焦点。
     widget_focused: bool,
-) -> bool {
-    text_active || popup_was_open || widget_focused
+}
+
+/// 键盘是否属于遮罩里的文字输入、弹窗或其它已聚焦控件（而不是全局截图快捷键）。
+fn overlay_shortcuts_captured(owners: ShortcutOwners) -> bool {
+    owners.text_active || owners.popup_was_open || owners.widget_focused
+}
+
+/// 一次按键处理的结果：已消费（可能带回结果）或未命中任何快捷键。
+enum KeyOutcome {
+    /// 已处理，携带可选的遮罩结果。
+    Handled(Option<OverlayResult>),
+    /// 没有命中 Ctrl 组合键，交给后续方向键/回车处理。
+    NotHandled,
+}
+
+/// 是否按住 Shift（方向键加速 / Ctrl+Z 重做）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyShift {
+    /// 未按 Shift。
+    Normal,
+    /// 按住 Shift。
+    Held,
+}
+
+/// 数字键 1..9 与 0 映射到工具下标 0..9。
+fn digit_key_index(ctx: &egui::Context) -> Option<usize> {
+    ctx.input(|i| {
+        [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+            Key::Num0,
+        ]
+        .iter()
+        .position(|key| i.key_pressed(*key))
+    })
+}
+
+/// Ctrl+C/S/T/O 对应的遮罩动作（都没有按下时为 `None`）。
+fn ctrl_action_key(ctx: &egui::Context) -> Option<OverlayAction> {
+    let (c, s, t, o) = ctx.input(|i| {
+        (
+            i.key_pressed(Key::C),
+            i.key_pressed(Key::S),
+            i.key_pressed(Key::T),
+            i.key_pressed(Key::O),
+        )
+    });
+    if c {
+        Some(OverlayAction::Copy)
+    } else if s {
+        Some(OverlayAction::Save)
+    } else if t {
+        Some(OverlayAction::Pin)
+    } else if o {
+        Some(OverlayAction::Ocr)
+    } else {
+        None
+    }
 }
 
 /// 拉伸时实际跟随指针的两条边。通常等于 `Handle::moves_*`；但当指针越过对边、
@@ -2069,17 +2473,27 @@ fn is_degenerate(annotation: &Annotation) -> bool {
     }
 }
 
+/// 胶囊标签的绘制参数。
+struct Chip<'a> {
+    anchor: Pos2,
+    align: Align2,
+    text: &'a str,
+    theme: &'a Theme,
+}
+
 /// 画一个「胶囊」背景 + 文本的小标签，返回其矩形。
-fn chip(painter: &Painter, anchor: Pos2, align: Align2, text: &str, theme: &Theme) -> ERect {
+fn chip(painter: &Painter, spec: Chip<'_>) -> ERect {
     let galley = painter.layout_no_wrap(
-        text.to_owned(),
+        spec.text.to_owned(),
         egui::FontId::proportional(12.0),
-        theme.label_fg,
+        spec.theme.label_fg,
     );
     let padding = Vec2::new(7.0, 4.0);
-    let rect = align.anchor_size(anchor, galley.size() + padding * 2.0);
-    painter.rect_filled(rect, egui::CornerRadius::same(6), theme.label_bg);
-    painter.galley(rect.min + padding, galley, theme.label_fg);
+    let rect = spec
+        .align
+        .anchor_size(spec.anchor, galley.size() + padding * 2.0);
+    painter.rect_filled(rect, egui::CornerRadius::same(6), spec.theme.label_bg);
+    painter.galley(rect.min + padding, galley, spec.theme.label_fg);
     rect
 }
 
@@ -2484,16 +2898,28 @@ mod tests {
 
     #[test]
     fn control_probe_cache_is_reused_only_when_stationary_and_fresh() {
-        assert!(control_probe_reusable(false, false));
+        assert!(control_probe_reusable(ProbeFreshness {
+            moved: false,
+            stale: false,
+        }));
         assert!(
-            !control_probe_reusable(true, false),
+            !control_probe_reusable(ProbeFreshness {
+                moved: true,
+                stale: false,
+            }),
             "已移到新控件时即使缓存未过期也不能返回旧矩形"
         );
         assert!(
-            !control_probe_reusable(false, true),
+            !control_probe_reusable(ProbeFreshness {
+                moved: false,
+                stale: true,
+            }),
             "停在原地但缓存过期时仍须刷新"
         );
-        assert!(!control_probe_reusable(true, true));
+        assert!(!control_probe_reusable(ProbeFreshness {
+            moved: true,
+            stale: true,
+        }));
     }
 
     #[test]
@@ -2502,21 +2928,39 @@ mod tests {
             Pos2::new(10.0, 20.0),
             Vec2::splat(80.0),
         ));
-        assert_eq!(sticky_control_rect(previous, false), previous);
-        assert_eq!(sticky_control_rect(previous, true), None);
-        assert_eq!(sticky_control_rect(None, false), None);
         assert_eq!(
-            polled_control_rect(false, previous, None),
+            sticky_control_rect(previous, ProbeMovement::Stationary),
+            previous
+        );
+        assert_eq!(sticky_control_rect(previous, ProbeMovement::Moved), None);
+        assert_eq!(sticky_control_rect(None, ProbeMovement::Stationary), None);
+        assert_eq!(
+            polled_control_rect(PolledControl {
+                same_position: false,
+                previous,
+                incoming: None,
+            }),
             None,
             "移到新位置后回落窗口级吸附是正确的"
         );
         assert_eq!(
-            polled_control_rect(true, previous, None),
+            polled_control_rect(PolledControl {
+                same_position: true,
+                previous,
+                incoming: None,
+            }),
             previous,
             "原地刷新偶发 None 不能把控件高亮降级成窗口高亮并来回闪"
         );
         let other = Some(ERect::from_min_size(Pos2::ZERO, Vec2::splat(10.0)));
-        assert_eq!(polled_control_rect(true, previous, other), other);
+        assert_eq!(
+            polled_control_rect(PolledControl {
+                same_position: true,
+                previous,
+                incoming: other,
+            }),
+            other
+        );
     }
 
     #[test]
@@ -2558,18 +3002,26 @@ mod tests {
 
     #[test]
     fn overlay_shortcuts_yield_to_text_popups_and_focused_widgets() {
+        let owners = |text_active, popup_was_open, widget_focused| ShortcutOwners {
+            text_active,
+            popup_was_open,
+            widget_focused,
+        };
         assert!(
-            overlay_shortcuts_captured(true, false, false),
+            overlay_shortcuts_captured(owners(true, false, false)),
             "文字输入优先"
         );
-        assert!(overlay_shortcuts_captured(false, true, false), "弹窗优先");
         assert!(
-            overlay_shortcuts_captured(false, false, true),
+            overlay_shortcuts_captured(owners(false, true, false)),
+            "弹窗优先"
+        );
+        assert!(
+            overlay_shortcuts_captured(owners(false, false, true)),
             "非文本控件焦点优先"
         );
-        assert!(overlay_shortcuts_captured(true, true, true));
+        assert!(overlay_shortcuts_captured(owners(true, true, true)));
         assert!(
-            !overlay_shortcuts_captured(false, false, false),
+            !overlay_shortcuts_captured(owners(false, false, false)),
             "无输入承接时才走全局快捷键"
         );
     }
@@ -2653,7 +3105,13 @@ mod tests {
             monitors: Vec::new(),
             cursor: None,
         };
-        Overlay::new(shot, config, Theme::dark(), None, Vec::new())
+        Overlay::new(OverlayInit {
+            shot,
+            config,
+            theme: Theme::dark(),
+            font: None,
+            snap_windows: Vec::new(),
+        })
     }
 
     fn test_screen() -> ERect {
@@ -2714,8 +3172,10 @@ mod tests {
         ctx.run_ui(input, |ui| {
             overlay.set_polled_pointer(
                 Some(cuter_core::geom::Point::new(pos.x as i32, pos.y as i32)),
-                left_down,
-                right_down,
+                PointerButtons {
+                    left_down,
+                    right_down,
+                },
             );
             overlay.cursor = Some(pos);
             result = overlay.handle_pointer(ui.ctx(), test_screen(), overlay.polled_pointer);
@@ -2743,8 +3203,8 @@ mod tests {
 
     #[test]
     fn no_selection_keeps_the_frozen_frame_bright_until_drag_starts() {
-        assert_eq!(backdrop_tint(false), Color32::WHITE);
-        assert_eq!(backdrop_tint(true), DIM_TINT);
+        assert_eq!(backdrop_tint(BackdropMode::Bright), Color32::WHITE);
+        assert_eq!(backdrop_tint(BackdropMode::Dimmed), DIM_TINT);
         assert_ne!(DIM_TINT, Color32::WHITE);
     }
 
@@ -2931,7 +3391,7 @@ mod tests {
         assert!(o.confirm_default().action == OverlayAction::Copy);
         assert_eq!(o.confirm_default().frame, None, "没有选区就没有图");
 
-        o.set_scroll_mode(true);
+        o.set_scroll_mode(OverlayScrollMode::On);
         assert!(o.scroll_mode());
         assert_eq!(o.confirm_default().action, OverlayAction::ScrollCapture);
     }
@@ -2944,9 +3404,9 @@ mod tests {
         let mut o = overlay(&config);
         assert_eq!(o.confirm_default().action, OverlayAction::Ocr);
         // 显式进入滚动模式必须压过这两个自动行为，否则用户按了 Alt+S 却拿到了别的结果
-        o.set_scroll_mode(true);
+        o.set_scroll_mode(OverlayScrollMode::On);
         assert_eq!(o.confirm_default().action, OverlayAction::ScrollCapture);
-        o.set_scroll_mode(false);
+        o.set_scroll_mode(OverlayScrollMode::Off);
         assert_eq!(o.confirm_default().action, OverlayAction::Ocr);
     }
 
@@ -2965,7 +3425,11 @@ mod tests {
             o.selection = Some(Rect::new(20, 20, 120, 80));
             o.auto_save = auto_save;
             o.auto_ocr = auto_ocr;
-            o.set_scroll_mode(scroll_mode);
+            o.set_scroll_mode(if scroll_mode {
+                OverlayScrollMode::On
+            } else {
+                OverlayScrollMode::Off
+            });
 
             assert_eq!(o.confirm_default().action, expected);
             let from_button = o

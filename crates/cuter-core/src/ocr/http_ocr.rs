@@ -30,6 +30,14 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY: usize = 8 * 1024 * 1024;
 /// multipart 分隔符：固定串即可，它只在这一个请求里出现，不必随机。
 const BOUNDARY: &str = "----cuter-ocr-boundary";
+/// HTTP 成功状态码。
+const HTTP_OK: u16 = 200;
+/// 非 200 响应时带入错误文案的响应正文预览字符数。
+const HTTP_ERROR_PREVIEW_CHARS: usize = 200;
+/// 读响应时每次从套接字读取的缓冲区字节数。
+const READ_BUFFER_BYTES: usize = 8192;
+/// 未写端口时使用的 HTTP 默认端口。
+const DEFAULT_HTTP_PORT: u16 = 80;
 
 /// 走 HTTP 的 OCR 引擎。
 #[derive(Debug, Clone)]
@@ -61,66 +69,71 @@ impl HttpOcr {
     fn post(&self, png: &[u8]) -> Result<String> {
         let (host, port, path) = split_endpoint(self.endpoint.trim())?;
         let payload = multipart_body(BOUNDARY, "image", &base64_encode(png));
-        let request = format!(
-            "POST {path} HTTP/1.1\r\n\
-             Host: {host}:{port}\r\n\
-             Content-Type: multipart/form-data; boundary={BOUNDARY}\r\n\
-             Content-Length: {}\r\n\
-             Accept: application/json\r\n\
-             Connection: close\r\n\r\n",
-            payload.len()
-        );
+        let request = post_request(&host, port, &path, payload.len());
 
         // `connect` / `write` / `read` 共用同一个起点；socket 超时只是单次系统调用的
         // 上限，每轮都必须按剩余预算重设，否则慢滴响应可以无限延长总耗时。
         let started = Instant::now();
-        let mut stream = connect_any(
-            &resolve_addresses(&host, port)?,
-            &host,
+        let mut stream = connect_any(ConnectRequest {
+            addresses: &resolve_addresses(&host, port)?,
+            host: &host,
             port,
             started,
-            self.timeout,
-        )?;
-        let write_err = |err: std::io::Error| {
-            let reason = if is_timeout(&err) {
-                format!("超过总时限 {} ms", self.timeout.as_millis())
-            } else {
-                err.to_string()
-            };
-            Error::Ocr(format!("把图片发给 OCR 接口时失败：{reason}"))
-        };
+            budget: self.timeout,
+        })?;
         write_all_before(&mut stream, request.as_bytes(), started, self.timeout)
             .and_then(|()| write_all_before(&mut stream, payload.as_bytes(), started, self.timeout))
             .and_then(|()| stream.flush())
-            .map_err(write_err)?;
+            .map_err(|err| transfer_error("把图片发给 OCR 接口时", &err, self.timeout))?;
 
-        let raw = read_limited_before(&mut stream, started, self.timeout).map_err(|err| {
-            let reason = if is_timeout(&err) {
-                format!("超过总时限 {} ms", self.timeout.as_millis())
-            } else {
-                err.to_string()
-            };
-            Error::Ocr(format!("读 OCR 接口的响应时失败：{reason}"))
-        })?;
-        if raw.len() > MAX_BODY {
-            return Err(Error::Ocr(format!(
-                "OCR 接口的响应超过 {MAX_BODY} 字节上限"
-            )));
-        }
-        let (status, body) = split_response_bytes(&raw)?;
-        if status != 200 {
-            let head: String = body.trim().chars().take(200).collect();
-            return Err(Error::Ocr(format!(
-                "OCR 接口返回 HTTP {status}{}",
-                if head.is_empty() {
-                    String::new()
-                } else {
-                    format!("：{head}")
-                }
-            )));
-        }
-        Ok(body)
+        let raw = read_limited_before(&mut stream, started, self.timeout)
+            .map_err(|err| transfer_error("读 OCR 接口的响应时", &err, self.timeout))?;
+        response_body(raw)
     }
+}
+
+/// 拼一个 multipart POST 的请求头（正文单独发送）。
+fn post_request(host: &str, port: u16, path: &str, body_len: usize) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {host}:{port}\r\n\
+         Content-Type: multipart/form-data; boundary={BOUNDARY}\r\n\
+         Content-Length: {body_len}\r\n\
+         Accept: application/json\r\n\
+         Connection: close\r\n\r\n"
+    )
+}
+
+/// 网络阶段失败时的统一错误文案：超时说明总时限，其它错误保留系统原文。
+fn transfer_error(action: &str, err: &std::io::Error, budget: Duration) -> Error {
+    let reason = if is_timeout(err) {
+        format!("超过总时限 {} ms", budget.as_millis())
+    } else {
+        err.to_string()
+    };
+    Error::Ocr(format!("{action}失败：{reason}"))
+}
+
+/// 校验响应大小与状态码，取出正文；非 200 时带上响应正文预览。
+fn response_body(raw: Vec<u8>) -> Result<String> {
+    if raw.len() > MAX_BODY {
+        return Err(Error::Ocr(format!(
+            "OCR 接口的响应超过 {MAX_BODY} 字节上限"
+        )));
+    }
+    let (status, body) = split_response_bytes(&raw)?;
+    if status != HTTP_OK {
+        let head: String = body.trim().chars().take(HTTP_ERROR_PREVIEW_CHARS).collect();
+        return Err(Error::Ocr(format!(
+            "OCR 接口返回 HTTP {status}{}",
+            if head.is_empty() {
+                String::new()
+            } else {
+                format!("：{head}")
+            }
+        )));
+    }
+    Ok(body)
 }
 
 fn remaining(started: Instant, budget: Duration) -> Option<Duration> {
@@ -148,13 +161,23 @@ pub(crate) fn resolve_addresses(host: &str, port: u16) -> Result<Vec<SocketAddr>
     Ok(addresses)
 }
 
-fn connect_any(
-    addresses: &[SocketAddr],
-    host: &str,
+/// 依次尝试解析地址连接 OCR 服务所需的输入。
+struct ConnectRequest<'a> {
+    addresses: &'a [SocketAddr],
+    host: &'a str,
     port: u16,
     started: Instant,
     budget: Duration,
-) -> Result<TcpStream> {
+}
+
+fn connect_any(request: ConnectRequest<'_>) -> Result<TcpStream> {
+    let ConnectRequest {
+        addresses,
+        host,
+        port,
+        started,
+        budget,
+    } = request;
     let mut last = "没有可用地址".to_owned();
     for (index, address) in addresses.iter().enumerate() {
         let Some(left) = remaining(started, budget) else {
@@ -215,7 +238,7 @@ fn read_limited_before(
 ) -> std::io::Result<Vec<u8>> {
     let cap = MAX_BODY + 1;
     let mut raw = Vec::new();
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; READ_BUFFER_BYTES];
     while raw.len() < cap {
         let left = remaining(started, budget)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "超过总时限"))?;
@@ -275,7 +298,7 @@ pub fn split_endpoint(url: &str) -> Result<(String, u16, String)> {
             port.parse::<u16>()
                 .map_err(|_| Error::Ocr(format!("OCR 接口地址里的端口不是数字：{port}")))?,
         ),
-        _ => (authority.to_owned(), 80),
+        _ => (authority.to_owned(), DEFAULT_HTTP_PORT),
     };
     if host.is_empty() {
         return Err(Error::Ocr(format!("OCR 接口地址里没有主机名：{url}")));
@@ -736,13 +759,13 @@ mod tests {
         let dead_addr = dead.local_addr().expect("dead addr");
         drop(dead);
 
-        let stream = connect_any(
-            &[dead_addr, good],
-            "localhost",
-            good.port(),
-            Instant::now(),
-            Duration::from_secs(2),
-        )
+        let stream = connect_any(ConnectRequest {
+            addresses: &[dead_addr, good],
+            host: "localhost",
+            port: good.port(),
+            started: Instant::now(),
+            budget: Duration::from_secs(2),
+        })
         .expect("第一个地址拒绝后应尝试第二个可达地址");
         assert_eq!(stream.peer_addr().expect("peer"), good);
     }

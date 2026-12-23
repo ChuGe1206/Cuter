@@ -56,8 +56,11 @@ fn automation() -> Option<IUIAutomation> {
                     // SAFETY: 只是初始化本线程的 COM 套间；已经初始化过会返回
                     // RPC_E_CHANGED_MODE / S_FALSE，都不影响后面创建对象（同一个进程里
                     // 只要有任意套间就行，UIA 两种套间都能用）。
-                    unsafe {
-                        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                    if hr.is_err() {
+                        // RPC_E_CHANGED_MODE 等失败只说明线程已有别的套间，不影响 UIA；
+                        // 记录 debug 便于排查，仍标记为已尝试，避免重复调用。
+                        log::debug!("CoInitializeEx 未成功（忽略）：{hr:?}");
                     }
                     ready.set(true);
                 }
@@ -152,6 +155,87 @@ fn deepest_child_at(
     best.map(|(_, child)| child)
 }
 
+/// 找到光标下最深的 UIA 元素：先按 z 序找遮罩底下的顶层窗口，再逐层下潜。
+fn element_at(
+    automation: &IUIAutomation,
+    point: crate::geom::Point,
+) -> Option<IUIAutomationElement> {
+    let hwnd = match window_under_overlay(point) {
+        Some(hwnd) => hwnd,
+        None => {
+            log::debug!("({},{}) 底下没有别人家的窗口", point.x, point.y);
+            return None;
+        }
+    };
+    // SAFETY: `ElementFromHandle` 只读；返回的元素对象由 windows crate 管理生命周期。
+    let element = match unsafe { automation.ElementFromHandle(hwnd) } {
+        Ok(element) => element,
+        Err(err) => {
+            log::debug!("ElementFromHandle 失败（{err}）");
+            return None;
+        }
+    };
+    // 逐层下潜：每层挑"包含光标且面积最小"的那个子元素
+    let mut element = element;
+    for _ in 0..MAX_TREE_DEPTH {
+        let Some(child) = deepest_child_at(automation, &element, point) else {
+            break;
+        };
+        element = child;
+    }
+    Some(element)
+}
+
+/// UIA 元素的只读探测结果：控件类型、是否离屏、屏幕矩形。
+struct ControlProbe {
+    control_type: UIA_CONTROLTYPE_ID,
+    /// 是否离屏（取不到属性时按 `false`，与旧行为一致）。
+    offscreen: bool,
+    bounds: windows::Win32::Foundation::RECT,
+}
+
+/// 读取 UIA 元素的只读属性；矩形读取失败时记日志并返回 `None`。
+fn probe_control(element: &IUIAutomationElement) -> Option<ControlProbe> {
+    // SAFETY: 下面三个都是只读属性查询。
+    let control_type: UIA_CONTROLTYPE_ID =
+        unsafe { element.CurrentControlType() }.unwrap_or(UIA_CONTROLTYPE_ID(0));
+    let offscreen = unsafe { element.CurrentIsOffscreen() }
+        .map(|flag| flag.as_bool())
+        .unwrap_or(false);
+    let bounds = match unsafe { element.CurrentBoundingRectangle() } {
+        Ok(rect) => rect,
+        Err(err) => {
+            log::debug!("取控件矩形失败（{err}）");
+            return None;
+        }
+    };
+    Some(ControlProbe {
+        control_type,
+        offscreen,
+        bounds,
+    })
+}
+
+/// 过滤掉整窗级、离屏与过小的控件；返回全局物理像素矩形。
+fn control_rect(probe: &ControlProbe) -> Option<Rect> {
+    let bounds = probe.bounds;
+    // 窗口/面板/标题栏是"窗口的一部分"，不是用户想单独截的那个控件：
+    // 吸到标题栏那条窄边毫无意义，反而把"点一下选整窗"这个顺手的操作弄坏了。
+    if probe.offscreen
+        || probe.control_type == UIA_WindowControlTypeId
+        || probe.control_type == UIA_PaneControlTypeId
+        || probe.control_type == UIA_TitleBarControlTypeId
+    {
+        return None;
+    }
+    let w = (bounds.right - bounds.left) as u32;
+    let h = (bounds.bottom - bounds.top) as u32;
+    if w < MIN_CONTROL_SIZE as u32 || h < MIN_CONTROL_SIZE as u32 {
+        return None;
+    }
+    Some(Rect::new(bounds.left, bounds.top, w, h))
+}
+
 /// 光标下那个控件的屏幕矩形；没有合适的控件（空白处 / 就是整窗 / 太小）时返回 `None`。
 /// 返回的坐标与截图一致：**全局物理像素**。
 ///
@@ -171,70 +255,21 @@ fn deepest_child_at(
 pub fn control_at(point: crate::geom::Point) -> Option<Rect> {
     let automation = automation()?;
     let started = std::time::Instant::now();
-    let hwnd = match window_under_overlay(point) {
-        Some(hwnd) => hwnd,
-        None => {
-            log::debug!("({},{}) 底下没有别人家的窗口", point.x, point.y);
-            return None;
-        }
-    };
-    // SAFETY: `ElementFromHandle` 只读；返回的元素对象由 windows crate 管理生命周期。
-    let element = match unsafe { automation.ElementFromHandle(hwnd) } {
-        Ok(element) => element,
-        Err(err) => {
-            log::debug!("ElementFromHandle 失败（{err}）");
-            return None;
-        }
-    };
-    // 逐层下潜：每层挑"包含光标且面积最小"的那个子元素
-    let mut element = element;
-    for _ in 0..MAX_TREE_DEPTH {
-        let Some(child) = deepest_child_at(&automation, &element, point) else {
-            break;
-        };
-        element = child;
-    }
-    // SAFETY: 下面三个都是只读属性查询。
-    let control_type: UIA_CONTROLTYPE_ID =
-        unsafe { element.CurrentControlType() }.unwrap_or(UIA_CONTROLTYPE_ID(0));
-    let offscreen = unsafe { element.CurrentIsOffscreen() }
-        .map(|flag| flag.as_bool())
-        .unwrap_or(false);
-    let bounds = match unsafe { element.CurrentBoundingRectangle() } {
-        Ok(rect) => rect,
-        Err(err) => {
-            log::debug!("取控件矩形失败（{err}）");
-            return None;
-        }
-    };
+    let element = element_at(&automation, point)?;
+    let probe = probe_control(&element)?;
     let elapsed = started.elapsed();
     log::debug!(
         "控件探测：({},{}) → 类型 {} 矩形 ({},{})-({},{}) 耗时 {:.1} ms",
         point.x,
         point.y,
-        control_type.0,
-        bounds.left,
-        bounds.top,
-        bounds.right,
-        bounds.bottom,
+        probe.control_type.0,
+        probe.bounds.left,
+        probe.bounds.top,
+        probe.bounds.right,
+        probe.bounds.bottom,
         elapsed.as_secs_f64() * 1000.0
     );
-
-    // 窗口/面板/标题栏是"窗口的一部分"，不是用户想单独截的那个控件：
-    // 吸到标题栏那条窄边毫无意义，反而把"点一下选整窗"这个顺手的操作弄坏了。
-    if offscreen
-        || control_type == UIA_WindowControlTypeId
-        || control_type == UIA_PaneControlTypeId
-        || control_type == UIA_TitleBarControlTypeId
-    {
-        return None;
-    }
-    let w = (bounds.right - bounds.left) as u32;
-    let h = (bounds.bottom - bounds.top) as u32;
-    if w < MIN_CONTROL_SIZE as u32 || h < MIN_CONTROL_SIZE as u32 {
-        return None;
-    }
-    Some(Rect::new(bounds.left, bounds.top, w, h))
+    control_rect(&probe)
 }
 
 /// 控件级吸附是否可用（拿不到 UIA 时为 `false`，设置界面据此提示）。

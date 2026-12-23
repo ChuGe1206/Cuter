@@ -48,8 +48,13 @@
 - **风险**：一次性大拆会引入行为回归；未拆部分继续算技术债。
 
 ### RE-005 · 依赖审计工具本地缺失（`RUST-SEC-06`）
-- **现状**：本机未安装 `cargo-audit` / `cargo-deny`，离线构建无法拉取安装；CI 增加 job 后由 GitHub runner 安装。
-- **风险**：本地验收不能声称已跑过 audit/deny；需要在联网环境/CI 首次运行确认 license 白名单与 advisory DB 结果。
+- **现状/更新**：0.1.83 首次真实 CI 已跑通 `cargo audit`。`cargo-deny` 首轮失败后定位：
+  (a) `egui/eframe 0.36.2` 声明 `rust-version=1.95`，工作区却写 1.88 → MSRV job 必败；
+  (b) workspace 三 crate 没有 `publish = false`，被 cargo-deny 当公开 crate 要求可识别 license，而本项目是自定义 `license-file`。
+  已把 `rust-version`/MSRV job 改为 1.95，并给三 crate 加 `publish = false`、`[licenses.private] ignore = true`。
+  本地下载 cargo-deny 0.22.3 在 `--offline --target x86_64-pc-windows-msvc` 下验证 `licenses/bans/sources ok`；
+  warnings 仅有重复 windows-sys 版本与未遇到的 allow 条目（非失败）。advisories 全量需联网由 CI 跑；本地仅以 `cargo audit` CI 成功为证据。
+- **风险**：新增依赖/升级时仍需真实 CI 的 audit+deny 全量结果；本地离线不覆盖 advisory DB 更新。
 
 ### RE-006 · `panic = "abort"` 与 `catch_unwind`
 - `Cargo.toml` release profile 设置 `panic = "abort"`；项目没有依赖 `catch_unwind` 的行为（后续改动需确认）。符合 RUST-PERF-05 的“显式声明并确认不用 catch_unwind”，本条目仅跟踪。
@@ -109,3 +114,38 @@
   → Esc 收尾；Responding=true。
 - 未在本机运行：GitHub remote CI jobs（fmt/msrv/audit/deny）、cargo-audit/cargo-deny 本体；
   其余 83 个超长函数/74 个多参数函数仍按 RE-004 分批。不得把本表解读为“所有存量已合规”。
+
+## 6. 0.1.84：CI 实测修复 + 托盘菜单重做（进行中记录）
+
+- **CI**：`.github/workflows/ci.yml` 的 push 触发从 `[master]` 改为 `[develop, main, master]`；
+  develop 首次真实运行 run 51343266259：fmt success、audit success、MSRV failure、deny failure。
+  MSRV 根因：egui/eframe 0.36.2 依赖要求 Rust 1.95（不是1.88）；已更新 `Cargo.toml rust-version = "1.95"`、
+  MSRV job 使用 1.95.0。deny 根因：workspace 三 crate 未标 private，被要求识别自定义 license-file；
+  已加 `publish = false` + `[licenses.private] ignore = true`，并补 0BSD/OFL-1.1/Ubuntu-font-1.0 许可。
+  本地 cargo-deny 0.22.3 `--offline --target x86_64-pc-windows-msvc check licenses bans sources` 已通过；
+  advisories 需联网由 CI 跑。CI 后续 run **51353070914**（41e5cd7）fmt/msrv(1.95)/audit/deny/windows **全部 success**；
+  i18n CI step 失败根因（干净检出未先 extract_keys + cp1252 中文输出）也已由 41e5cd7 修复并验证。
+- **托盘菜单重做**：不再创建 `tray_menu_viewport` deferred 子视口，改为把已有根窗口在 DWM cloak 下
+  借成紧凑菜单：Preparing→（等 eframe 消费旧 Visible(false)）show→Cloaked→首帧 ui 完成→uncloak+焦点确认→Revealed。
+  收尾恢复原设置窗口标题/几何/层级/原始 WndProc；设置窗原本可见则恢复，托盘模式则隐藏；Capture/CaptureMonitor/Quit
+  走 LeaveHidden。焦点丢失/Esc/点菜单项均关闭。
+- **紧凑版面**：TrayPanel 去掉品牌 header 与 3 个分组小标题；`PANEL_WIDTH` 300→248、ROW_H 28→26、PAD6→5、
+  SEP_H8→6、HINT_H22→18；PANEL_SIZE 由约 300×436 变为 **248×306**（面积约 -42%），保留全部 10 个动作与快捷键。
+  删除已无用的 `section_label`、托盘窗口 builder/id/旧闭包与 i18n 死条目（“其他”“版本 {}”）。
+- **设置最小尺寸**：根窗口 builder min 为容纳托盘改成 240×300；设置页在 logic 中动态强制 560×416，
+  避免设置布局被拖坏。
+- **真实 debug 验证**：125% 缩放下托盘窗口实际物理矩形 310×383（即 248×306 点）；`--tray-menu` 首次打开
+  日志“托盘菜单首帧完成：reveal，焦点确认=true”；Esc 后 `tray=0 settings=0`（托盘模式隐藏）。
+  真实点击“设置…”→面板返回 OpenSettings，托盘标题消失、设置根窗口恢复可见。
+  先 `--about` 显示设置，再用第二实例 `--tray-menu` 唤醒：Esc 后设置窗口恢复（同一 HWND 标题 Cuter、tray title=0）。
+- **规范存量**：core 由子任务按函数≤50行/参数≤4/bool/忽略错误/魔法值治理中；app 本轮已拆
+  `tray_menu_physical_bounds`、`handle_update_outcome` → `announce_update_outcome`，`apply_geometry_fix` 两个 bool 参数
+  改为 `GeometryFixMode::{Overlay, Pin}`。其余大函数/参数/忽略错误/unsafe 基线继续按轮推进。
+- **core 第一批完成（14 文件）**：`scroll.rs`（push/prepend/band_has_texture）、`capture/dxgi.rs`（new/with_surface/copy_subrect）、
+  `capture/uia.rs`、`capture/win_windows.rs`、`capture/windows.rs`、`capture/cursor.rs`（DibRequest/BitmapSelection）、
+  `capture/mod.rs`、`frame.rs`（BoxBlur）、`history.rs`（HistoryInsert/parse_index/commit_entry）、`ocr/http_ocr.rs`（post helpers/ConnectRequest）、
+  `ocr/mod.rs`（PlainTextMode）、`ocr/windows_ocr.rs`、`update.rs`（WinHTTP helpers + 5 个原生 FFI 声明 Rule-Exception）、`config.rs` 魔法值/日志处理。
+  结果：core 非测试函数 **>50 行 0 个**；>4 参数仅剩 5 个外部 WinHTTP `unsafe extern` 声明（已逐条 Rule-Exception）；bool 位置参数 0；
+  生产 `let _ =` Result 丢弃 0；`cargo test -p cuter-core --locked --offline` 212 passed/10 ignored + doctest 1 passed；
+  core clippy -D warnings、fmt check 通过。跨 crate 同步点：`HistoryStore::add(HistoryInsert)`、`OcrResult::plain_text(PlainTextMode)`
+  及集成测试 4 处已由 root 适配（ocr_windows tests）。剩余 78 行数值字面量候选多为配置默认/夹取/alpha/日历算法常数，下一轮继续收窄。
