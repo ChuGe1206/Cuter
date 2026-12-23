@@ -4,9 +4,7 @@
 //! 避免一个像系统菜单、另一个像另一套软件。
 
 use crate::theme::Theme;
-use egui::{
-    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2,
-};
+use egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 
 /// 菜单行高：比工具条按钮略紧凑，但给中文说明/键帽留出呼吸感。
 pub(crate) const ROW_HEIGHT: f32 = 30.0;
@@ -20,22 +18,6 @@ pub(crate) fn hover_fill(theme: &Theme, danger: bool) -> Color32 {
     } else {
         theme.accent_subtle
     }
-}
-
-/// 一个小号分组标题。空字符串不占高度，方便调用方按需分组。
-pub(crate) fn section_label(ui: &mut Ui, theme: &Theme, label: &str) {
-    if label.is_empty() {
-        return;
-    }
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), egui::Sense::hover());
-    ui.painter().text(
-        Pos2::new(rect.left() + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(10.5),
-        theme.on_surface_faint,
-    );
 }
 
 /// 细分组分隔线（左右各留 8，避免顶着圆角边框）。

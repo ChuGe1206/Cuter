@@ -697,6 +697,8 @@ const PIN_TITLE: &str = "Cuter 贴图";
 
 /// 根窗口作为设置页时的标题（恢复遮罩借用前的状态用）。
 const SETTINGS_TITLE: &str = "Cuter";
+/// 设置页逻辑最小尺寸；根窗口 builder 的 min 为容纳紧凑托盘菜单而更小，设置页动态守住这个下限。
+const SETTINGS_MIN_INNER: Vec2 = Vec2::new(560.0, 416.0);
 
 /// 显式回退到 0.1.80 deferred 遮罩路径的环境变量名。
 const OVERLAY_DEFERRED_ENV: &str = "CUTER_OVERLAY_DEFERRED";
@@ -721,23 +723,14 @@ fn history_viewport_id() -> ViewportId {
     ViewportId::from_hash_of("cuter-history")
 }
 
-/// 托盘菜单面板的固定 id（同时只保留一个）。
-fn tray_menu_viewport_id() -> ViewportId {
-    ViewportId::from_hash_of("cuter-tray-menu")
-}
-
 /// 这些延迟视口只要还声明着，根视口就必须保持活动帧（120ms 档）。
-///
-/// 托盘菜单曾经漏在这里：它弹出后根视口立刻退到 1s→4s 心跳，菜单视口内的
-/// hover 高亮要等下一次根帧重新声明/驱动才出现（用户 0.1.73 截图反馈“要等一会”）。
 fn deferred_windows_need_frames(
     pins: bool,
     ocr_open: bool,
     history_open: bool,
     scroll_open: bool,
-    tray_menu_open: bool,
 ) -> bool {
-    pins || ocr_open || history_open || scroll_open || tray_menu_open
+    pins || ocr_open || history_open || scroll_open
 }
 
 /// 截图前可见的设置窗口是否应该现在恢复显示。
@@ -1078,6 +1071,30 @@ enum RootSettingsReveal {
     Idle,
     WaitingPaint,
     Painted,
+}
+
+/// 根窗口借用为托盘菜单时的阶段：先等 eframe 消费旧的隐藏命令，再显示并聚焦。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayRootPhase {
+    Preparing,
+    Cloaked,
+    Painted,
+    Revealed,
+}
+
+/// 托盘菜单借用根窗口期间保存的状态。
+struct TrayRootState {
+    saved: SavedRootGeometry,
+    restore_visible: bool,
+    phase: TrayRootPhase,
+    seen_focus: bool,
+}
+
+/// 关闭托盘菜单后根窗口怎么处理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayCloseMode {
+    RestoreSettings,
+    LeaveHidden,
 }
 
 /// 焦点确认的短命重试间隔（sniplite 使用 32ms）。
@@ -1541,15 +1558,10 @@ pub struct CuterApp {
     history_panel: Shared<Option<Box<HistoryPanel>>>,
     history_actions: Shared<Vec<HistoryAction>>,
 
-    /// 托盘菜单（自绘）的视口描述；`Some` 表示菜单正开着。
-    tray_menu_viewport: Option<ViewportBuilder>,
     /// 菜单产出的动作，由根视口统一处理。
     tray_menu_actions: Shared<Vec<TrayAction>>,
-    /// 菜单是否已经拿到过焦点。
-    ///
-    /// 子视口刚建出来那一两帧会报"没聚焦"，不能据此判定用户点到了别处——
-    /// 只有"曾经聚焦过、现在又不聚焦了"才算失焦，这时才收起菜单（像系统菜单那样）。
-    tray_menu_focused: Shared<bool>,
+    /// 根窗口被借用为紧凑托盘菜单时的宿主状态；`Some` 表示菜单打开。
+    tray_root: Option<TrayRootState>,
 
     /// 更新检查的结果通道：后台线程只发送，UI 线程每帧取走。
     update_tx: Sender<UpdateOutcome>,
@@ -1842,9 +1854,8 @@ impl CuterApp {
             history_viewport: None,
             history_panel: Arc::new(Mutex::new(None)),
             history_actions: Arc::new(Mutex::new(Vec::new())),
-            tray_menu_viewport: None,
             tray_menu_actions: Arc::new(Mutex::new(Vec::new())),
-            tray_menu_focused: Arc::new(Mutex::new(false)),
+            tray_root: None,
             update_tx,
             update_rx,
             update_checking: false,
@@ -1916,7 +1927,7 @@ impl CuterApp {
             ocr: self.ocr_viewport.is_some(),
             history: self.history_viewport.is_some(),
             scroll: self.scroll_viewport.is_some(),
-            tray_menu: self.tray_menu_viewport.is_some(),
+            tray_menu: self.tray_root.is_some(),
         }
     }
 
@@ -1996,7 +2007,7 @@ impl CuterApp {
             self.panels_suppressed = true;
         }
         if aux.tray_menu {
-            self.close_tray_menu(ctx);
+            self.close_tray_menu(ctx, TrayCloseMode::LeaveHidden);
         }
         // 遮罩也要藏：它可能开在屏幕上（「重新截图」就是这条路）。
         // 不给它发命令的话，下面的等待永远等不到它消失，只能等到超时。
@@ -3337,112 +3348,6 @@ impl CuterApp {
                     });
             });
         }
-        // ---- 托盘菜单（自绘）----
-        if !self.panels_suppressed
-            && let Some(builder) = self.tray_menu_viewport.clone()
-        {
-            let actions = Arc::clone(&self.tray_menu_actions);
-            let focused = Arc::clone(&self.tray_menu_focused);
-            let theme = self.theme;
-            let light = light_mode(self.config.general.theme, ctx);
-            // 快捷键文案必须在外面取好并带走：视口闭包是 `'static`，借不到 `&self`
-            let entries = self.config.hotkeys.entries();
-            let hotkey = |command: HotkeyCommand| -> String {
-                let key = command.key();
-                entries
-                    .iter()
-                    .find(|(name, _)| *name == key)
-                    .map_or_else(String::new, |(_, value)| (*value).to_owned())
-            };
-            let capture = hotkey(HotkeyCommand::Capture);
-            let capture_monitor = hotkey(HotkeyCommand::CaptureMonitor);
-            let pin = hotkey(HotkeyCommand::PinFromClipboard);
-            let toggle_pins = hotkey(HotkeyCommand::TogglePins);
-            let next_group = hotkey(HotkeyCommand::NextPinGroup);
-            let pins_hidden = self.pins_hidden;
-            // 锁只借这一下：`MutexGuard` 不能进闭包（闭包要求 `Send`）
-            let pin_count = lock(&self.pins).len() as u32;
-
-            // 面板在自己那个视口的 pass 里跑，往队列里推动作之后**必须**把根视口叫醒：
-            // 根在托盘待命时可能正睡在 4 s 的心跳上，光靠它自己轮询，Esc 之后菜单
-            // 还要在屏幕上僵三秒多（tray_menu 探针实测 49.259 → 52.814）。
-            //
-            // 更要紧的是：根不一定醒得过来——托盘待命时它是隐藏窗口，真正在跑 pass 的
-            // 是菜单那个视口。所以窗口由面板自己收（`Visible(false)` 在它自己的 pass
-            // 结束时立刻生效），宿主那边只做记账。
-            let wake_for_menu = self.wake.clone();
-            ctx.show_viewport_deferred(tray_menu_viewport_id(), builder, move |ui, _class| {
-                pin_viewport_theme(ui, &theme, light);
-                // 菜单只存活几秒：打开期间按 60fps 自驱重绘，并用系统光标轮询覆盖 hover。
-                // 这样即使鼠标移动消息迟到（0.1.74/0.1.75 实测仍会迟 2–3s），下一帧也能亮起。
-                ui.ctx().request_repaint_after(Duration::from_millis(16));
-                // hover 可能要到下一帧的 hit-test 才稳定；按 last_move_time 判断
-                // （不能用 velocity：首帧移动它还是 0），别让预选底色等根窗口的心跳。
-                if ui
-                    .ctx()
-                    .input(|i| tray_pointer_needs_followup_frame(&i.pointer))
-                {
-                    ui.ctx().request_repaint();
-                }
-                let hover_pointer = tray_pointer_in_viewport(ui);
-                if let Some(pointer) = hover_pointer {
-                    let inner = ui.ctx().input(|i| i.viewport().inner_rect);
-                    log::debug!(
-                        "tray-pointer local={pointer:?} inner={inner:?} ppp={}",
-                        ui.ctx().pixels_per_point()
-                    );
-                }
-                let mut close_now = ui.ctx().input(|i| i.viewport().close_requested());
-                // 点到别处（视口失去焦点）就收起来——系统菜单也是这个行为。
-                // 首帧可能还没聚焦，所以要"曾经聚焦过"才算数。
-                let has_focus = ui.ctx().input(|i| i.viewport().focused).unwrap_or(false);
-                {
-                    let mut seen = lock(&focused);
-                    if has_focus {
-                        *seen = true;
-                    } else if *seen {
-                        *seen = false;
-                        close_now = true;
-                    }
-                }
-                if close_now {
-                    lock(&actions).push(TrayAction::Close);
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    wake_for_menu.nudge();
-                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                }
-                let input = TrayPanelInput {
-                    capture: &capture,
-                    capture_monitor: &capture_monitor,
-                    pin: &pin,
-                    toggle_pins: &toggle_pins,
-                    next_group: &next_group,
-                    hover_pointer,
-                    pins_hidden,
-                    pin_count,
-                };
-                let mut panel = TrayPanel::new(theme);
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme.surface))
-                    .show(ui, |ui| {
-                        if let Some(action) = panel.ui(ui, &input) {
-                            log::info!("托盘菜单：面板返回动作 {:?}", action);
-                            lock(&actions).push(action);
-                            // 菜单是一次性的：动作一出去就当场收窗口，别等根视口。
-                            // 根在托盘待命时可能几秒才跑一帧（隐藏窗口 + 心跳退避），
-                            // 等它来收的话菜单会在屏幕上僵三四秒（tray_menu 探针）。
-                            ui.ctx()
-                                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                            wake_for_menu.nudge();
-                            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                        }
-                    });
-            });
-        }
-
         // ---- 历史面板 ----
         if !self.panels_suppressed
             && let Some(builder) = self.history_viewport.clone()
@@ -4012,26 +3917,26 @@ impl CuterApp {
     fn needs_font(&self) -> bool {
         let terms = (
             self.control_visible.get(),
-            self.overlay_viewport.is_some() || self.overlay_root.is_some(),
+            self.overlay_viewport.is_some()
+                || self.overlay_root.is_some()
+                || self.tray_root.is_some(),
             !lock(&self.pins).is_empty(),
             self.history_viewport.is_some(),
             self.ocr_viewport.is_some(),
             self.scroll_viewport.is_some(),
-            self.tray_menu_viewport.is_some(),
         );
-        if terms != (false, false, false, false, false, false, false) {
+        if terms != (false, false, false, false, false, false) {
             log::trace!(
-                "needs_font 为真：窗口={} 遮罩={} 贴图={} 历史={} OCR={} 滚动={} 托盘菜单={}",
+                "needs_font 为真：窗口={} 遮罩/托盘={} 贴图={} 历史={} OCR={} 滚动={}",
                 terms.0,
                 terms.1,
                 terms.2,
                 terms.3,
                 terms.4,
                 terms.5,
-                terms.6
             );
         }
-        terms.0 || terms.1 || terms.2 || terms.3 || terms.4 || terms.5 || terms.6
+        terms.0 || terms.1 || terms.2 || terms.3 || terms.4 || terms.5
     }
 
     /// 把一张图丢给后台线程做 OCR。
@@ -4267,17 +4172,33 @@ impl CuterApp {
         self.history_viewport = None;
     }
 
-    /// 打开托盘菜单（自绘）：贴着当前鼠标弹出来，已经开着就提到前面。
-    ///
-    /// 位置由宿主算而不是视口里算：闭包拿不到鼠标位置，而 `--tray-menu` 这条入口
-    /// 根本没有真实的右键事件（探针用它核对版面）。
+    /// 打开托盘菜单：把已有 GL 上下文的根窗口临时借成紧凑菜单（不再创建 deferred 视口）。
     fn open_tray_menu(&mut self, ctx: &Context) {
-        if self.tray_menu_viewport.is_none() {
-            self.tray_menu_viewport = Some(tray_menu_viewport_builder());
+        if self.tray_root.is_some() {
+            let ok = desktop::UiWake::focus_window(cuter_ui::tray_panel::window_title());
+            log::debug!("托盘菜单重复打开：焦点确认={ok}");
+            ctx.request_repaint();
+            return;
+        }
+        if self.overlay_root.is_some() || self.overlay_viewport.is_some() {
+            log::warn!("遮罩正开着，忽略托盘菜单打开请求");
+            return;
+        }
+        let raw = self.wake.hwnd();
+        let Some(saved) = desktop::UiWake::window_rect(raw) else {
+            log::warn!("无法读取根窗口几何，托盘菜单未打开");
+            return;
+        };
+        // 菜单打开时不能等 needs_font 的下一帧判断：托盘驻留启动时字体可能从未装载。
+        self.ensure_font(ctx);
+        let title = cuter_ui::tray_panel::window_title();
+        if !desktop::UiWake::cloak_window(raw, CloakState::Cloaked) {
+            log::warn!("无法 cloak 根窗口，托盘菜单未打开");
+            return;
         }
         let ppp = ctx.pixels_per_point();
         let size = cuter_ui::tray_panel::PANEL_SIZE;
-        let (width, height) = (size.0 * ppp, size.1 * ppp);
+        let (width, height) = ((size.0 * ppp).round(), (size.1 * ppp).round());
         // 鼠标位置（物理像素）；拿不到就退回屏幕原点，菜单照样能开
         let (ax, ay) =
             cuter_core::capture::cursor::pointer_position().map_or((0, 0), |p| (p.x, p.y));
@@ -4286,27 +4207,59 @@ impl CuterApp {
         // 鼠标贴着屏幕右下角时菜单要往左上收，否则会有一半落在屏幕外
         let x = (ax as f32).min(right as f32 - width).max(work.x as f32);
         let y = (ay as f32).min(bottom as f32 - height).max(work.y as f32);
-        ctx.send_viewport_cmd_to(
-            tray_menu_viewport_id(),
-            ViewportCommand::OuterPosition(egui::pos2(x / ppp, y / ppp)),
+        let bounds = Rect::new(
+            x.round() as i32,
+            y.round() as i32,
+            width.max(1.0) as u32,
+            height.max(1.0) as u32,
         );
-        ctx.send_viewport_cmd_to(tray_menu_viewport_id(), ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd_to(tray_menu_viewport_id(), ViewportCommand::Focus);
+        if !desktop::UiWake::set_window_title(raw, title) {
+            log::warn!("无法设置托盘菜单窗口标题");
+        }
+        if !desktop::UiWake::set_window_rect(raw, bounds, WindowLayer::TopMost) {
+            log::warn!("无法设置托盘菜单窗口位置/置顶");
+        }
+        self.overlay_hit_test_owned = false;
+        self.tray_root = Some(TrayRootState {
+            saved: SavedRootGeometry::from_rect(saved),
+            restore_visible: self.control_visible.get(),
+            phase: TrayRootPhase::Preparing,
+            seen_focus: false,
+        });
         ctx.request_repaint();
+        self.wake.wake(ctx);
     }
 
-    /// 关闭托盘菜单（停止每帧声明它，并让它立刻收窗口）。
-    fn close_tray_menu(&mut self, ctx: &Context) {
-        self.tray_menu_viewport = None;
-        *lock(&self.tray_menu_focused) = false;
-        // 少声明一次只保证"下一帧别再画它"，**不会**让窗口消失：deferred 视口要显式
-        // 收命令。以前每 120 ms 都在出帧，不看这条也"看不见"问题；心跳退到 1~4 s 之后
-        // 菜单窗口能在屏幕上僵好几秒（tray_menu 探针抓到过）。
-        //
-        // 先 `Visible(false)` 再 `Close`：前者是"立刻藏起来"，一帧就生效；后者走销毁，
-        // 要等窗口自己再跑一次事件循环。只发 Close 时实测还会在屏幕上多停 2 s 多。
-        ctx.send_viewport_cmd_to(tray_menu_viewport_id(), ViewportCommand::Visible(false));
-        ctx.send_viewport_cmd_to(tray_menu_viewport_id(), ViewportCommand::Close);
+    /// 关闭托盘菜单并恢复根窗口（设置窗原先可见则恢复，否则藏回托盘）。
+    fn close_tray_menu(&mut self, ctx: &Context, mode: TrayCloseMode) {
+        let Some(state) = self.tray_root.take() else {
+            return;
+        };
+        let raw = self.wake.hwnd();
+        desktop::UiWake::restore_hit_test(raw);
+        self.overlay_hit_test_owned = false;
+        if !desktop::UiWake::cloak_window(raw, CloakState::Cloaked) {
+            log::warn!("托盘菜单收尾：无法 cloak 根窗口");
+        }
+        if !desktop::UiWake::set_window_title(raw, SETTINGS_TITLE) {
+            log::warn!("托盘菜单收尾：无法恢复设置窗口标题");
+        }
+        if !desktop::UiWake::set_window_rect(raw, state.saved.to_rect(), WindowLayer::Normal) {
+            log::warn!("托盘菜单收尾：无法恢复设置窗口几何");
+        }
+        if mode == TrayCloseMode::RestoreSettings && state.restore_visible {
+            self.show_settings_window(ctx, None);
+            self.root_settings_reveal = RootSettingsReveal::WaitingPaint;
+            ctx.request_repaint();
+        } else {
+            if !desktop::UiWake::show_window(raw, WindowVisibility::Hidden) {
+                log::warn!("托盘菜单收尾：无法隐藏根窗口");
+            }
+            if !desktop::UiWake::cloak_window(raw, CloakState::Uncloaked) {
+                log::warn!("托盘菜单收尾：无法取消根窗口 cloak");
+            }
+            self.root_settings_reveal = RootSettingsReveal::Idle;
+        }
         self.idle_ticks = 0;
         self.keep_awake_until = Some(Instant::now() + std::time::Duration::from_millis(300));
     }
@@ -4314,7 +4267,6 @@ impl CuterApp {
     /// 菜单里点了一项：先收起菜单（它是一次性的，和系统菜单一样），再照托盘命令办。
     fn handle_tray_action(&mut self, ctx: &Context, action: TrayAction) {
         log::info!("托盘菜单：收到动作 {:?}", action);
-        self.close_tray_menu(ctx);
         let command = match action {
             TrayAction::Capture => TrayCommand::Capture,
             TrayAction::CaptureMonitor => TrayCommand::CaptureMonitor,
@@ -4327,8 +4279,18 @@ impl CuterApp {
             TrayAction::OpenSaveDir => TrayCommand::OpenSaveDir,
             TrayAction::Quit => TrayCommand::Quit,
             // 「关闭菜单」只是把菜单收起来，不发任何托盘命令
-            TrayAction::Close => return,
+            TrayAction::Close => {
+                self.close_tray_menu(ctx, TrayCloseMode::RestoreSettings);
+                return;
+            }
         };
+        let mode = match action {
+            TrayAction::Capture | TrayAction::CaptureMonitor | TrayAction::Quit => {
+                TrayCloseMode::LeaveHidden
+            }
+            _ => TrayCloseMode::RestoreSettings,
+        };
+        self.close_tray_menu(ctx, mode);
         self.handle_tray(ctx, command);
     }
 
@@ -7260,21 +7222,6 @@ fn history_viewport_builder() -> ViewportBuilder {
         .with_min_inner_size([420.0, 260.0])
 }
 
-/// 托盘菜单面板的视口描述。
-///
-/// 无边框 + 固定尺寸 + 最上层：它要长得像系统右键菜单，而不是一个窗口。
-/// **位置不在这里定**（`--tray-menu` 与托盘右键都要贴着鼠标），见 `open_tray_menu`。
-fn tray_menu_viewport_builder() -> ViewportBuilder {
-    let size = cuter_ui::tray_panel::PANEL_SIZE;
-    ViewportBuilder::default()
-        .with_title(cuter_ui::tray_panel::window_title())
-        .with_inner_size([size.0, size.1])
-        .with_min_inner_size([size.0, size.1])
-        .with_decorations(false)
-        .with_resizable(false)
-        .with_always_on_top()
-}
-
 /// 滚动截屏控制窗的尺寸（egui 点）。设计稿：460 × 420；真机上中文标题 + 三颗胶囊 +
 /// 「自动滚动：开 (A)」+「取消」在 460 点里差约 20 点，会挤到胶囊上，所以放宽到 500。
 const SCROLL_PANEL_SIZE: (f32, f32) = (500.0, 420.0);
@@ -7680,10 +7627,67 @@ impl eframe::App for CuterApp {
                 ctx.request_repaint();
             }
         }
+        if self
+            .tray_root
+            .as_ref()
+            .is_some_and(|state| state.phase == TrayRootPhase::Preparing)
+        {
+            let raw = self.wake.hwnd();
+            if crate::desktop::UiWake::show_window(raw, WindowVisibility::Visible) {
+                let title = cuter_ui::tray_panel::window_title();
+                if !self.overlay_hit_test_owned {
+                    self.overlay_hit_test_owned = crate::desktop::UiWake::take_over_hit_test(title);
+                }
+                if let Some(state) = self.tray_root.as_mut() {
+                    state.phase = TrayRootPhase::Cloaked;
+                }
+                ctx.request_repaint();
+            }
+        }
+        if self
+            .tray_root
+            .as_ref()
+            .is_some_and(|state| state.phase == TrayRootPhase::Painted)
+        {
+            let raw = self.wake.hwnd();
+            if crate::desktop::UiWake::cloak_window(raw, CloakState::Uncloaked) {
+                if let Some(state) = self.tray_root.as_mut() {
+                    state.phase = TrayRootPhase::Revealed;
+                }
+                let focused =
+                    crate::desktop::UiWake::focus_window(cuter_ui::tray_panel::window_title());
+                log::debug!("托盘菜单首帧完成：reveal，焦点确认={focused}");
+                ctx.request_repaint();
+            }
+        }
+        if self
+            .tray_root
+            .as_ref()
+            .is_some_and(|state| state.phase == TrayRootPhase::Revealed && !state.seen_focus)
+        {
+            let focused =
+                crate::desktop::UiWake::focus_window(cuter_ui::tray_panel::window_title());
+            if focused {
+                ctx.request_repaint();
+            }
+        }
         // 必须每帧开头就做：eframe 会在第一帧画完之后把根窗口强行显示出来，
         // 只在 builder 里写 `with_visible(false)` 是拦不住它的（见 LaunchOptions::start_hidden）
-        if self.overlay_root.is_none() {
+        if self.overlay_root.is_none() && self.tray_root.is_none() {
             self.enforce_start_hidden(ctx);
+        }
+        // 设置窗口自己的最小尺寸（builder 的 min 已为紧凑托盘菜单放宽到 240×300）。
+        // 只在真正作为设置页显示时守住 560×416，避免用户把设置布局拖坏。
+        if self.control_visible.get() && self.overlay_root.is_none() && self.tray_root.is_none() {
+            let too_small = ctx.input(|i| {
+                i.viewport().inner_rect.is_some_and(|rect| {
+                    rect.width() + 0.5 < SETTINGS_MIN_INNER.x
+                        || rect.height() + 0.5 < SETTINGS_MIN_INNER.y
+                })
+            });
+            if too_small {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(SETTINGS_MIN_INNER));
+            }
         }
         self.poll_desktop(ctx);
         // **必须排在 `advance_request` 之前**：另一个实例转达过来的请求在这里变成
@@ -7784,17 +7788,10 @@ impl eframe::App for CuterApp {
                 self.ocr_viewport.is_some(),
                 self.history_viewport.is_some(),
                 self.scroll_viewport.is_some(),
-                self.tray_menu_viewport.is_some(),
             );
         if keep_awake {
             // 命令刚处理完：用 post WM_PAINT 这条路把接下来几帧**顶上去**。
             self.wake.wake(ctx);
-        }
-        // 根视口重绘**不会**连带重绘延迟子视口。托盘菜单指针刚从外部移入时，
-        // 第一帧的 pointer.is_moving() 还是 false（velocity 需 3 帧历史）；
-        // 根每帧显式点名子视口，保证 hover 的第二次 hit-test 最迟在下一个活动帧落地。
-        if self.tray_menu_viewport.is_some() {
-            ctx.request_repaint_of(tray_menu_viewport_id());
         }
         // **始终**排一个下一帧，只是分两档节奏。
         //
@@ -7850,6 +7847,77 @@ impl eframe::App for CuterApp {
                 lock(&self.overlay_results).push(result);
             }
             ctx.request_repaint();
+            return;
+        }
+        // 托盘菜单也借用根窗口：不创建 deferred 子视口，先画面板，再在收尾时恢复设置窗。
+        if self.tray_root.is_some() {
+            let mut close_now = false;
+            if let Some(state) = self.tray_root.as_mut()
+                && state.phase == TrayRootPhase::Revealed
+            {
+                let has_focus = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+                if has_focus {
+                    state.seen_focus = true;
+                } else if state.seen_focus {
+                    close_now = true;
+                }
+            }
+            if close_now {
+                log::debug!("托盘菜单失焦，自动关闭");
+                lock(&self.tray_menu_actions).push(TrayAction::Close);
+                self.close_tray_menu(&ctx, TrayCloseMode::RestoreSettings);
+                ctx.request_repaint();
+                return;
+            }
+            // 菜单只存活几秒：按 60fps 重绘，并用系统光标轮询覆盖 hover，抵抗延迟的鼠标消息。
+            ctx.request_repaint_after(Duration::from_millis(16));
+            if ctx.input(|i| tray_pointer_needs_followup_frame(&i.pointer)) {
+                ctx.request_repaint();
+            }
+            let hover_pointer = tray_pointer_in_viewport(ui);
+            let entries = self.config.hotkeys.entries();
+            let hotkey = |command: HotkeyCommand| -> String {
+                let key = command.key();
+                entries
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map_or_else(String::new, |(_, value)| (*value).to_owned())
+            };
+            let capture = hotkey(HotkeyCommand::Capture);
+            let capture_monitor = hotkey(HotkeyCommand::CaptureMonitor);
+            let pin = hotkey(HotkeyCommand::PinFromClipboard);
+            let toggle_pins = hotkey(HotkeyCommand::TogglePins);
+            let next_group = hotkey(HotkeyCommand::NextPinGroup);
+            let pins_hidden = self.pins_hidden;
+            let pin_count = lock(&self.pins).len() as u32;
+            let theme = self.theme;
+            let input = TrayPanelInput {
+                capture: &capture,
+                capture_monitor: &capture_monitor,
+                pin: &pin,
+                toggle_pins: &toggle_pins,
+                next_group: &next_group,
+                hover_pointer,
+                pins_hidden,
+                pin_count,
+            };
+            let mut panel = TrayPanel::new(theme);
+            let action = egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme.surface))
+                .show(ui, |ui| panel.ui(ui, &input))
+                .inner;
+            if let Some(action) = action {
+                log::info!("托盘菜单：面板返回动作 {action:?}");
+                lock(&self.tray_menu_actions).push(action);
+                self.close_tray_menu(&ctx, TrayCloseMode::RestoreSettings);
+                ctx.request_repaint();
+            }
+            if let Some(state) = self.tray_root.as_mut()
+                && state.phase == TrayRootPhase::Cloaked
+            {
+                state.phase = TrayRootPhase::Painted;
+                ctx.request_repaint();
+            }
             return;
         }
         // 两件事必须在这里做，不能指望根窗口的 `logic()`：
@@ -7966,15 +8034,9 @@ mod tests {
 
     #[test]
     fn every_deferred_window_keeps_the_root_repainting() {
-        assert!(deferred_windows_need_frames(
-            false, false, false, false, true
-        ));
-        assert!(deferred_windows_need_frames(
-            false, false, true, false, false
-        ));
-        assert!(!deferred_windows_need_frames(
-            false, false, false, false, false
-        ));
+        assert!(deferred_windows_need_frames(false, false, false, true));
+        assert!(deferred_windows_need_frames(false, false, true, false));
+        assert!(!deferred_windows_need_frames(false, false, false, false));
     }
 
     #[test]

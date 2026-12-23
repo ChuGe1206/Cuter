@@ -2,16 +2,15 @@
 //!
 //! 托盘右键以前用的是 Win32 原生菜单（`muda`），它跟这套设计系统格格不入：
 //! 系统灰色、字重和圆角都不受控，浅色/深色主题切换时只有它是另一套样子。
-//! 现在改成**自己画的菜单**：一个无边框、总在最前的独立视口，摆在托盘图标附近，
-//! 和贴图右键菜单、截图历史面板用同一套零件（32 点行高、圆角 8 的 hover 高亮、
-//! 右对齐的暗色快捷键、`outline` 分隔线）。
+//! 现在改成**自己画的紧凑菜单**：宿主把已有 GL 上下文的根窗口临时借成无边框、
+//! 总在最前的菜单窗口（不再创建 deferred 子视口），摆在托盘/鼠标附近。
+//! 视觉上仍和“更多”弹层用同一套零件（hover 高亮、右对齐的暗色快捷键、`outline` 分隔线），
+//! 但去掉了品牌标题、分组小标题，改为 248×306 的紧凑面板。
 //!
 //! 快捷键提示由宿主从配置里读出来传进来（`TrayPanelInput`）：用户改了设置，
 //! 菜单里的键位跟着变，不用重启。
 
-use crate::menu_style::{
-    ROW_HEIGHT, TEXT_LEFT, divider as menu_divider, hover_fill, keycap, section_label,
-};
+use crate::menu_style::{TEXT_LEFT, divider as menu_divider, hover_fill, keycap};
 use crate::theme::{Theme, metrics};
 use crate::toolbar::{Icon, draw_icon};
 use crate::{fill, tr};
@@ -25,38 +24,24 @@ pub fn window_title() -> &'static str {
 }
 
 /// 面板宽度（egui 点）。
-const PANEL_WIDTH: f32 = 300.0;
+const PANEL_WIDTH: f32 = 248.0;
 /// 内边距。和贴图菜单一样是 5：菜单类界面要紧凑。
-const PAD: i8 = 6;
-/// 行高。
-///
-/// 2026-10-20 从 32 收到 28：托盘菜单是"扫一眼就点"的东西，32 的行距让十条项占满
-/// 半个屏幕（用户："托盘感觉有点宽松，想更紧凑一点"）。28 仍然大于 24 的可点下限。
-const ROW_H: f32 = ROW_HEIGHT;
+const PAD: i8 = 5;
+/// 行高：26 仍大于 24 的可点下限，比旧版 28 更紧凑。
+const ROW_H: f32 = 26.0;
 /// 分隔线占的高度（线 1px + 上下留白）。
-const SEP_H: f32 = 8.0;
-/// 顶部「Cuter + 版本」那一行的高度。
-const HEADER_H: f32 = 38.0;
-/// 一个分组小标题的高度。
-const GROUP_H: f32 = 20.0;
+const SEP_H: f32 = 6.0;
 /// 底部提示行的高度。
-const HINT_H: f32 = 22.0;
+const HINT_H: f32 = 18.0;
 /// 行的数量：截图 3 + 贴图 3 + 窗口 3 + 退出 1。
 const ROWS: u32 = 10;
 /// 分隔线数量。
 const SEPARATORS: u32 = 3;
-/// 分组小标题数量：截图 / 贴图 / 其他。
-const GROUPS: u32 = 3;
 
 /// 面板尺寸。宿主拿它设窗口大小——菜单不能让用户拉，内容高度是算得出来的常量。
 pub const PANEL_SIZE: (f32, f32) = (
     PANEL_WIDTH,
-    (PAD as f32) * 2.0
-        + HEADER_H
-        + GROUP_H * (GROUPS as f32)
-        + ROW_H * (ROWS as f32)
-        + SEP_H * (SEPARATORS as f32)
-        + HINT_H,
+    (PAD as f32) * 2.0 + ROW_H * (ROWS as f32) + SEP_H * (SEPARATORS as f32) + HINT_H,
 );
 
 /// 面板里点出来的动作。
@@ -144,8 +129,6 @@ impl TrayPanel {
                 ui.set_width(PANEL_WIDTH - f32::from(PAD) * 2.0);
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                header(ui, &theme);
-
                 let row = |ui: &mut egui::Ui,
                            icon: Icon,
                            label: &str,
@@ -160,7 +143,6 @@ impl TrayPanel {
                     }
                 };
 
-                section_label(ui, &theme, tr!("截图"));
                 row(
                     ui,
                     Icon::Rectangle,
@@ -190,7 +172,6 @@ impl TrayPanel {
                 );
 
                 menu_divider(ui, &theme);
-                section_label(ui, &theme, tr!("贴图"));
 
                 // 「隐藏/显示」两态：贴图藏着的时候这一行写成"显示"，
                 // 用户不用去猜当前是哪个状态。
@@ -228,7 +209,6 @@ impl TrayPanel {
                 );
 
                 menu_divider(ui, &theme);
-                section_label(ui, &theme, tr!("其他"));
 
                 row(
                     ui,
@@ -277,41 +257,6 @@ impl TrayPanel {
     }
 }
 
-/// 顶部：左侧图标 + 产品名，右侧是版本胶囊。
-fn header(ui: &mut egui::Ui, theme: &Theme) {
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), HEADER_H),
-        egui::Sense::hover(),
-    );
-    let logo = Rect::from_center_size(
-        Pos2::new(rect.left() + 19.0, rect.center().y),
-        Vec2::splat(26.0),
-    );
-    ui.painter()
-        .rect_filled(logo, CornerRadius::same(8), theme.accent_subtle);
-    draw_icon(
-        ui.painter(),
-        logo.shrink(6.0),
-        Icon::Rectangle,
-        theme.accent,
-    );
-    ui.painter().text(
-        Pos2::new(rect.left() + 39.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "Cuter",
-        FontId::proportional(15.0),
-        theme.on_surface,
-    );
-    let version = fill!(tr!("版本 {}"), env!("CARGO_PKG_VERSION"));
-    let _ = keycap(
-        ui.painter(),
-        theme,
-        rect.right() - 2.0,
-        rect.center().y,
-        &version,
-    );
-}
-
 /// 底部提示行：告诉用户托盘图标**左键**是干什么的（很多人的第一反应是点一下）。
 fn hint_row(ui: &mut egui::Ui, theme: &Theme, pin_count: u32) {
     let (rect, _) = ui.allocate_exact_size(
@@ -326,16 +271,17 @@ fn hint_row(ui: &mut egui::Ui, theme: &Theme, pin_count: u32) {
             pin_count
         )
     };
-    ui.painter().circle_filled(
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.circle_filled(
         Pos2::new(rect.left() + 10.0, rect.center().y),
         2.5,
         theme.accent,
     );
-    ui.painter().text(
+    painter.text(
         Pos2::new(rect.left() + 19.0, rect.center().y),
         Align2::LEFT_CENTER,
         text,
-        FontId::proportional(10.5),
+        FontId::proportional(10.0),
         theme.on_surface_faint,
     );
 }
@@ -425,15 +371,12 @@ mod tests {
     #[test]
     fn the_panel_height_fits_every_row() {
         let (_, height) = PANEL_SIZE;
-        let content = f32::from(PAD) * 2.0
-            + HEADER_H
-            + GROUP_H * (GROUPS as f32)
-            + ROW_H * (ROWS as f32)
-            + SEP_H * (SEPARATORS as f32)
-            + HINT_H;
+        let content =
+            f32::from(PAD) * 2.0 + ROW_H * (ROWS as f32) + SEP_H * (SEPARATORS as f32) + HINT_H;
         assert!((height - content).abs() < f32::EPSILON);
-        assert!(height > 300.0, "十行菜单不该像个小方块：{height}");
-        assert!(height < 500.0, "菜单太高会顶到屏幕边：{height}");
+        assert!(height > 280.0, "十行菜单不该像个小方块：{height}");
+        assert!(height < 360.0, "紧凑菜单不应再占半个屏幕：{height}");
+        assert!(PANEL_SIZE.0 < 300.0, "宽度必须比旧版 300 更紧凑");
     }
 
     #[test]
@@ -478,7 +421,7 @@ mod tests {
         let raw1 = egui::RawInput {
             screen_rect: Some(screen),
             time: Some(0.2),
-            events: vec![egui::Event::PointerMoved(Pos2::new(120.0, 315.0))],
+            events: vec![egui::Event::PointerMoved(Pos2::new(120.0, 130.0))],
             ..Default::default()
         };
         let out = ctx.run_ui(raw1, |ui| {
@@ -508,7 +451,7 @@ mod tests {
         let mut panel = TrayPanel::new(Theme::light());
         let input = TrayPanelInput {
             // 设置行中心：即使 egui 完全没收到 PointerMoved，也应靠宿主轮询坐标高亮。
-            hover_pointer: Some(Pos2::new(120.0, 315.0)),
+            hover_pointer: Some(Pos2::new(120.0, 130.0)),
             ..TrayPanelInput::default()
         };
         let raw = egui::RawInput {

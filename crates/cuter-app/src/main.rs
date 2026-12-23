@@ -671,7 +671,9 @@ fn run_gui(cli: Cli) -> ExitCode {
             .with_decorations(false)
             // 高度多给 36px，客户区高度与加标题栏之前保持一致
             .with_inner_size([780.0, 596.0])
-            .with_min_inner_size([560.0, 416.0])
+            // 根窗口同时被托盘菜单临时借用（紧凑面板约 248×306）；设置页自己的
+            // 560×416 下限在 app::logic 里按窗口模式动态强制，不能把托盘顶到更大。
+            .with_min_inner_size([240.0, 300.0])
             .with_icon(icon::window_icon())
             .with_visible(
                 !config.general.start_in_tray
