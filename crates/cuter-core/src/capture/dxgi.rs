@@ -194,6 +194,11 @@ impl DxgiCapture {
 }
 
 /// 枚举所有适配器与输出，建立可用复制通道；失败原因追加到 `reasons`。
+///
+/// # Safety
+/// `factory` 必须是有效的 `IDXGIFactory1` 接口引用。函数只使用该工厂枚举出的适配器，
+/// 并在每个适配器上创建与之配套的设备和上下文；返回的每个 `Output` 都持有这套对象，
+/// 调用方随后只能在 [`Outputs`] 的互斥锁保护下使用它们。
 unsafe fn collect_outputs(
     factory: &IDXGIFactory1,
     reasons: &mut Vec<String>,
@@ -226,6 +231,11 @@ unsafe fn collect_outputs(
 }
 
 /// 枚举一个适配器上的输出，为每个可用输出建立复制通道。
+///
+/// # Safety
+/// `adapter` 必须是有效的 `IDXGIAdapter1`；`device` 与 `context` 必须由同一个 `adapter`
+/// 创建且相互配套（`DuplicateOutput`、`CopyResource` 都要求设备与输出同属一个适配器）。
+/// 目前唯一的调用点是 [`collect_outputs`]，它刚从 `create_device(&adapter)` 得到这对对象。
 unsafe fn collect_adapter_outputs(
     adapter: &IDXGIAdapter1,
     device: &ID3D11Device,
@@ -246,6 +256,11 @@ unsafe fn collect_adapter_outputs(
 }
 
 /// 取输出描述、建复制通道与暂存纹理；不参与吸附的输出返回 `Ok(None)`。
+///
+/// # Safety
+/// `output` 必须是某个适配器上枚举出的有效 `IDXGIOutput`；`device` 与 `context` 必须
+/// 由该输出所属的同一个适配器创建且相互配套。返回的 `Output` 复用 `context`（只是
+/// COM 引用计数加一），因此之后对暂存纹理的操作仍落在与输出同一适配器的那套设备上。
 unsafe fn build_output(
     output: &IDXGIOutput,
     device: &ID3D11Device,
@@ -307,6 +322,10 @@ fn rect_from_win32(rect: &RECT) -> Rect {
 }
 
 /// 在输出上建 `DuplicateOutput`；失败记录原因并返回 `None`。
+///
+/// # Safety
+/// `output` 必须有效，并且与 `device` 属于同一个适配器：`IDXGIOutput1::DuplicateOutput`
+/// 对跨适配器调用只会返回错误（不会返回可用的复制对象）。`device_name` 仅用于错误信息。
 unsafe fn duplicate_output(
     output: &IDXGIOutput,
     device: &ID3D11Device,
@@ -560,6 +579,9 @@ unsafe fn create_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11
     let mut device: Option<ID3D11Device> = None;
     let mut context: Option<ID3D11DeviceContext> = None;
     let levels = [D3D_FEATURE_LEVEL(0xb000), D3D_FEATURE_LEVEL(0xa000)];
+    // SAFETY: `adapter` 是有效的 DXGI 适配器，且是唯一传入的具体适配器，因此驱动类型
+    // 必须用 `D3D_DRIVER_TYPE_UNKNOWN`；`levels` 在调用期间存活，device/context 指向
+    // 本函数栈上的两个 Option，失败时由 `?` 直接返回错误。
     unsafe {
         D3D11CreateDevice(
             adapter,
@@ -603,6 +625,8 @@ unsafe fn create_staging_texture(device: &ID3D11Device, size: Size) -> Result<ID
         MiscFlags: 0,
     };
     let mut texture: Option<ID3D11Texture2D> = None;
+    // SAFETY: `device` 有效；`desc` 是栈上完整初始化的描述符（宽高来自非空输出矩形，
+    // 单 mip、单数组层、BGRA8、STAGING 加 CPU 读权限）；texture 指向栈上的 Option。
     unsafe {
         device.CreateTexture2D(&desc, None, Some(&mut texture))?;
     }

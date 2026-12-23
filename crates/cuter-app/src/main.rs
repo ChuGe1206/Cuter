@@ -33,6 +33,7 @@ use std::process::ExitCode;
 
 use cuter_core::capture::desktop_capture;
 use cuter_core::config::Config;
+use cuter_core::frame::Frame;
 use cuter_core::geom::Rect;
 
 use crate::app::{CaptureRequest, CuterApp, LaunchOptions};
@@ -93,6 +94,74 @@ impl Cli {
     fn headless(&self) -> bool {
         self.full || self.monitor || self.region.is_some() || self.list_monitors
     }
+
+    /// 转交给已在运行实例的请求；普通启动则把已有实例叫到前台。
+    fn activation(&self) -> Activation {
+        if self.capture {
+            Activation::Capture
+        } else if self.pin {
+            Activation::Pin
+        } else if self.history {
+            Activation::History
+        } else if self.tray_menu {
+            Activation::TrayMenu
+        } else if self.about {
+            Activation::About
+        } else if self.toggle_pins {
+            Activation::TogglePins
+        } else if self.next_pin_group {
+            Activation::NextPinGroup
+        } else if self.clear_pin_click_through {
+            Activation::ClearPinClickThrough
+        } else {
+            Activation::Show
+        }
+    }
+
+    /// 校验参数组合；错误消息即用户看到的用法提示。
+    fn validate(&self) -> Result<(), String> {
+        let modes = [self.full, self.monitor, self.region.is_some(), self.capture]
+            .into_iter()
+            .filter(|chosen| *chosen)
+            .count();
+        if modes > 1 {
+            return Err("--full / --monitor / --region / --capture 只能选一个".to_owned());
+        }
+
+        // `--out` 和 `--copy` 只由无界面捕获路径消费；单独给出或跟 `--capture` 同用时，
+        // GUI 路径会静默忽略它们（甚至常驻不退出），所以必须在参数阶段拒绝。
+        let captures_headless = self.full || self.monitor || self.region.is_some();
+        if (self.copy || self.out.is_some()) && !captures_headless {
+            return Err("--out / --copy 只能和 --full、--monitor 或 --region 一起使用".to_owned());
+        }
+        if self.list_monitors && (self.capture || captures_headless) {
+            return Err("--list-monitors 不能和截图模式同时使用".to_owned());
+        }
+
+        // 这些开关只由 GUI（或已运行 GUI 的 IPC）消费。无界面命令不会读取它们，
+        // 与其静默忽略，不如把写错的脚本直接挡在入口。
+        let gui_only = [
+            ("--tray", self.tray),
+            ("--pin / -p", self.pin),
+            ("--history", self.history),
+            ("--tray-menu", self.tray_menu),
+            ("--about", self.about),
+            ("--toggle-pins", self.toggle_pins),
+            ("--next-pin-group", self.next_pin_group),
+            ("--clear-pin-click-through", self.clear_pin_click_through),
+        ];
+        let gui_only: Vec<&str> = gui_only
+            .into_iter()
+            .filter_map(|(name, chosen)| chosen.then_some(name))
+            .collect();
+        if self.headless() && !gui_only.is_empty() {
+            return Err(format!(
+                "无界面模式下不能使用仅 GUI 的开关：{}",
+                gui_only.join(" / ")
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
@@ -100,95 +169,65 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
     let mut args = args.peekable();
 
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => cli.help = true,
-            "-V" | "--version" => cli.version = true,
-            "-c" | "--capture" => cli.capture = true,
-            "--tray" => cli.tray = true,
-            "--full" | "--desktop" => cli.full = true,
-            "-m" | "--monitor" => cli.monitor = true,
-            "--list-monitors" => cli.list_monitors = true,
-            "--copy" => cli.copy = true,
-            "-p" | "--pin" => cli.pin = true,
-            "--history" => cli.history = true,
-            "--tray-menu" => cli.tray_menu = true,
-            "--about" => cli.about = true,
-            "--toggle-pins" => cli.toggle_pins = true,
-            "--next-pin-group" => cli.next_pin_group = true,
-            "--clear-pin-click-through" => cli.clear_pin_click_through = true,
-            // 安装器/卸载器用：无界面地改开机自启（写配置 + 注册表），然后自己退出。
-            "--enable-autostart" => cli.set_autostart = Some(true),
-            "--disable-autostart" => cli.set_autostart = Some(false),
-            // 只给开发者/CI 用：验证 panic 也会留下现场。不出现在 --help 里。
-            "--self-test-panic" => cli.self_test_panic = true,
-            "-o" | "--out" => {
-                cli.out = Some(
-                    args.next()
-                        .ok_or_else(|| fill!(tr!("{} 缺少参数：需要给出输出文件路径"), arg))?,
-                );
-            }
-            "-r" | "--region" => {
-                cli.region = Some(
-                    args.next()
-                        .ok_or_else(|| fill!(tr!("{} 缺少参数：需要 x,y,w,h"), arg))?,
-                );
-            }
-            other if other.starts_with("--out=") => {
-                cli.out = Some(other["--out=".len()..].to_owned());
-            }
-            other if other.starts_with("--region=") => {
-                cli.region = Some(other["--region=".len()..].to_owned());
-            }
-            other => return Err(fill!(tr!("未知参数：{}（用 --help 查看用法）"), other)),
-        }
+        apply_flag(&mut cli, &arg, &mut args)?;
     }
 
-    let modes = [cli.full, cli.monitor, cli.region.is_some(), cli.capture]
-        .into_iter()
-        .filter(|chosen| *chosen)
-        .count();
-    if modes > 1 {
-        return Err("--full / --monitor / --region / --capture 只能选一个".to_owned());
-    }
-
-    // `--out` 和 `--copy` 只由无界面捕获路径消费；单独给出或跟 `--capture` 同用时，
-    // GUI 路径会静默忽略它们（甚至常驻不退出），所以必须在参数阶段拒绝。
-    let captures_headless = cli.full || cli.monitor || cli.region.is_some();
-    if (cli.copy || cli.out.is_some()) && !captures_headless {
-        return Err("--out / --copy 只能和 --full、--monitor 或 --region 一起使用".to_owned());
-    }
-    if cli.list_monitors && (cli.capture || captures_headless) {
-        return Err("--list-monitors 不能和截图模式同时使用".to_owned());
-    }
-
-    // 这些开关只由 GUI（或已运行 GUI 的 IPC）消费。无界面命令不会读取它们，
-    // 与其静默忽略，不如把写错的脚本直接挡在入口。
-    let gui_only = [
-        ("--tray", cli.tray),
-        ("--pin / -p", cli.pin),
-        ("--history", cli.history),
-        ("--tray-menu", cli.tray_menu),
-        ("--about", cli.about),
-        ("--toggle-pins", cli.toggle_pins),
-        ("--next-pin-group", cli.next_pin_group),
-        ("--clear-pin-click-through", cli.clear_pin_click_through),
-    ];
-    let gui_only: Vec<&str> = gui_only
-        .into_iter()
-        .filter_map(|(name, chosen)| chosen.then_some(name))
-        .collect();
-    if cli.headless() && !gui_only.is_empty() {
-        return Err(format!(
-            "无界面模式下不能使用仅 GUI 的开关：{}",
-            gui_only.join(" / ")
-        ));
-    }
+    cli.validate()?;
     Ok(cli)
 }
 
-fn print_help() {
-    println!(
-        "Cuter {} —— 纯 Rust 的截图 / 标注 / 贴图工具
+/// 把单个参数写入 `Cli`；需要值的选项从 `args` 取下一个。
+fn apply_flag(
+    cli: &mut Cli,
+    arg: &str,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<(), String> {
+    match arg {
+        "-h" | "--help" => cli.help = true,
+        "-V" | "--version" => cli.version = true,
+        "-c" | "--capture" => cli.capture = true,
+        "--tray" => cli.tray = true,
+        "--full" | "--desktop" => cli.full = true,
+        "-m" | "--monitor" => cli.monitor = true,
+        "--list-monitors" => cli.list_monitors = true,
+        "--copy" => cli.copy = true,
+        "-p" | "--pin" => cli.pin = true,
+        "--history" => cli.history = true,
+        "--tray-menu" => cli.tray_menu = true,
+        "--about" => cli.about = true,
+        "--toggle-pins" => cli.toggle_pins = true,
+        "--next-pin-group" => cli.next_pin_group = true,
+        "--clear-pin-click-through" => cli.clear_pin_click_through = true,
+        // 安装器/卸载器用：无界面地改开机自启（写配置 + 注册表），然后自己退出。
+        "--enable-autostart" => cli.set_autostart = Some(true),
+        "--disable-autostart" => cli.set_autostart = Some(false),
+        // 只给开发者/CI 用：验证 panic 也会留下现场。不出现在 --help 里。
+        "--self-test-panic" => cli.self_test_panic = true,
+        "-o" | "--out" => {
+            cli.out = Some(
+                args.next()
+                    .ok_or_else(|| fill!(tr!("{} 缺少参数：需要给出输出文件路径"), arg))?,
+            );
+        }
+        "-r" | "--region" => {
+            cli.region = Some(
+                args.next()
+                    .ok_or_else(|| fill!(tr!("{} 缺少参数：需要 x,y,w,h"), arg))?,
+            );
+        }
+        other if other.starts_with("--out=") => {
+            cli.out = Some(other["--out=".len()..].to_owned());
+        }
+        other if other.starts_with("--region=") => {
+            cli.region = Some(other["--region=".len()..].to_owned());
+        }
+        other => return Err(fill!(tr!("未知参数：{}（用 --help 查看用法）"), other)),
+    }
+    Ok(())
+}
+
+/// `--help` 帮助文本模板；`{version}` 与 `{config_path}` 在输出前替换。
+const HELP_TEMPLATE: &str = "Cuter {version} —— 纯 Rust 的截图 / 标注 / 贴图工具
 
 用法：
   cuter [选项]
@@ -236,11 +275,14 @@ fn print_help() {
   cuter --capture
   cuter --pin              （先把图片复制到剪贴板）
 
-配置文件：{}
-",
-        cuter_core::VERSION,
-        Config::path().display()
-    );
+配置文件：{config_path}
+";
+
+fn print_help() {
+    let help = HELP_TEMPLATE
+        .replace("{version}", cuter_core::VERSION)
+        .replace("{config_path}", &Config::path().display().to_string());
+    println!("{help}");
 }
 
 /// 解析 `x,y,w,h`。
@@ -308,11 +350,8 @@ fn open_nul_stdio_file() -> std::io::Result<std::fs::File> {
 /// 返回 0 或无法准备安全回退时什么都不做：宁可留一个控制台窗口，也不能把输出弄丢。
 #[cfg(windows)]
 fn detach_orphan_console() {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Console::{
-        FreeConsole, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
-        STD_OUTPUT_HANDLE, SetStdHandle,
+        FreeConsole, GetConsoleProcessList, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
 
     let mut owners = [0u32; 4];
@@ -324,48 +363,74 @@ fn detach_orphan_console() {
     }
 
     let slots = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
-    let mut console_backed = [false; 3];
-    // 必须在 FreeConsole 之前分类：之后原来属于控制台的句柄已经失效。
-    for (index, slot) in slots.iter().enumerate() {
-        console_backed[index] = match unsafe { GetStdHandle(*slot) } {
-            Ok(handle) => is_console_stdio_handle(handle),
-            Err(_) => false,
-        };
-    }
-
     // 在释放控制台之前先准备好替代句柄。任何一个打不开就放弃 detach，保持原状：
     // 绝不先关控制台、再留下无法写入的 stdout/stderr。
-    let mut nul_files: [Option<std::fs::File>; 3] = std::array::from_fn(|_| None);
-    for index in 0..slots.len() {
-        if !console_backed[index] {
-            continue;
-        }
-        let Ok(file) = open_nul_stdio_file() else {
-            return;
-        };
-        nul_files[index] = Some(file);
-    }
+    let Some(nul_files) = prepare_nul_stdio(&slots) else {
+        return;
+    };
 
     // SAFETY: 无参数、无前置条件；失败时仍连着原控制台，已打开的 NUL 文件随局部变量关闭。
     if unsafe { FreeConsole() }.is_err() {
         return;
     }
 
-    for index in 0..slots.len() {
-        let Some(file) = nul_files[index].take() else {
+    install_nul_stdio(&slots, nul_files);
+}
+
+/// 在释放控制台之前，为每个连在控制台上的标准槽准备一个 NUL 文件。
+///
+/// 任何一个打不开就返回 `None`：宁可留一个控制台窗口，也不能把输出弄丢。
+#[cfg(windows)]
+fn prepare_nul_stdio(
+    slots: &[windows::Win32::System::Console::STD_HANDLE; 3],
+) -> Option<[Option<std::fs::File>; 3]> {
+    use windows::Win32::System::Console::GetStdHandle;
+
+    let mut nul_files: [Option<std::fs::File>; 3] = std::array::from_fn(|_| None);
+    for (index, slot) in slots.iter().enumerate() {
+        // 必须在 FreeConsole 之前分类：之后原来属于控制台的句柄已经失效。
+        // SAFETY: 只查询指定标准槽的句柄，不转移所有权。
+        let handle = match unsafe { GetStdHandle(*slot) } {
+            Ok(handle) => handle,
+            Err(_) => continue,
+        };
+        if !is_console_stdio_handle(handle) {
+            continue;
+        }
+        let Ok(file) = open_nul_stdio_file() else {
+            return None;
+        };
+        nul_files[index] = Some(file);
+    }
+    Some(nul_files)
+}
+
+/// 释放控制台后，把原来由控制台占用的标准槽换成进程生命期持有的 NUL 句柄。
+#[cfg(windows)]
+fn install_nul_stdio(
+    slots: &[windows::Win32::System::Console::STD_HANDLE; 3],
+    nul_files: [Option<std::fs::File>; 3],
+) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::SetStdHandle;
+
+    for (slot, file) in slots.iter().zip(nul_files) {
+        let Some(file) = file else {
             // 原本就是重定向的文件/管道：句柄未被 FreeConsole 关闭，保留不碰。
             continue;
         };
         let raw = file.as_raw_handle();
         let handle = HANDLE(raw);
         // SAFETY: `file` 是有效的 NUL 设备句柄；SetStdHandle 只记录该数值。
-        if unsafe { SetStdHandle(slots[index], handle) }.is_ok() {
+        if unsafe { SetStdHandle(*slot, handle) }.is_ok() {
             // 标准槽保存的是裸数值，文件对象必须活到进程结束，否则又变回悬垂句柄。
             std::mem::forget(file);
         } else {
             // 极端失败下也不要保留旧的已关闭数值，免得之后被复用后发生串写。
             // SAFETY: 与上面相同，仅写标准槽。
-            let _ = unsafe { SetStdHandle(slots[index], HANDLE::default()) };
+            // 写入默认句柄失败时没有更安全的回退，只能让该槽保持不可写。
+            let _ = unsafe { SetStdHandle(*slot, HANDLE::default()) };
             // `file` 在此析构并关闭；该槽最多退化为不可写，而不是写进无关文件。
         }
     }
@@ -392,6 +457,7 @@ fn setup_console_utf8() {
     use windows::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
     const CP_UTF8: u32 = 65001;
     // SAFETY: 两个调用只接受一个 u32 代码页编号，失败时返回错误，不影响内存安全。
+    // 设置失败只影响中文控制台显示，不阻断 CLI，因此显式忽略。
     unsafe {
         let _ = SetConsoleOutputCP(CP_UTF8);
         let _ = SetConsoleCP(CP_UTF8);
@@ -512,7 +578,35 @@ fn run_headless(cli: &Cli) -> Result<(), String> {
     }
 
     let backend = headless_backend()?;
+    let frame = capture_headless_frame(cli, backend.as_ref())?;
+    println!("捕获成功：{} × {} 像素", frame.size().w, frame.size().h);
 
+    if cli.copy {
+        desktop::copy_image(&frame)?;
+        println!("已复制到剪贴板");
+    }
+
+    let config = Config::load();
+    let (path, placeholder) = reserve_headless_output(cli, &config, &frame)?;
+    // 与界面里的保存共用同一条规则：**扩展名优先，质量来自配置**。
+    // 直接用 `Frame::save` 会从扩展名反推一个内置质量，把 `save.quality` 吃掉。
+    let format = cuter_core::frame::ImageFormat::from_path(&path)
+        .unwrap_or_else(|| config.save.image_format())
+        .with_quality(config.save.quality);
+    if let Err(err) = frame.save_as(&path, format) {
+        let message = fill!(tr!("保存失败：{}"), err);
+        cleanup_placeholder(placeholder.as_deref());
+        return Err(message);
+    }
+    println!("已保存：{}", path.display());
+    Ok(())
+}
+
+/// 按命令行选择的区域/显示器/整桌面抓一帧。
+fn capture_headless_frame(
+    cli: &Cli,
+    backend: &dyn cuter_core::capture::ScreenCapture,
+) -> Result<Frame, String> {
     let frame = if let Some(region) = &cli.region {
         let region = parse_region(region)?;
         backend
@@ -534,58 +628,48 @@ fn run_headless(cli: &Cli) -> Result<(), String> {
             .map_err(|e| fill!(tr!("捕获屏幕失败：{}"), e))?
             .frame
     };
+    Ok(frame)
+}
 
-    println!("捕获成功：{} × {} 像素", frame.size().w, frame.size().h);
-
-    if cli.copy {
-        desktop::copy_image(&frame)?;
-        println!("已复制到剪贴板");
-    }
-
-    let config = Config::load();
-    let mut reserved_placeholder = None;
-    let path = match &cli.out {
-        Some(path) => std::path::PathBuf::from(path),
-        None => {
-            let dir = config.save.resolved_dir();
-            std::fs::create_dir_all(&dir).map_err(|e| fill!(tr!("创建目录失败：{}"), e))?;
-            // 无界面路径没有"前台程序"这个概念，用最小上下文（`{app}` 会是空串）。
-            let stem = cuter_core::config::render_filename(
-                &config.save.filename_pattern,
-                &cuter_core::config::NameContext::minimal(
-                    cuter_core::config::LocalTime::now(),
-                    frame.size(),
-                ),
-            );
-            let name = format!("{stem}.{}", config.save.image_format().extension());
-            let (path, placeholder) = reserve_unique_path(&dir, &name)
-                .map_err(|e| fill!(tr!("预留输出文件失败：{}"), e))?;
-            // 路径已由 create_new 原子占住；关闭占位句柄，随后 save_as 写入同一路径。
-            drop(placeholder);
-            reserved_placeholder = Some(path.clone());
-            path
-        }
+/// 解析输出路径；未指定 `--out` 时在保存目录里原子预占一个唯一名字。
+fn reserve_headless_output(
+    cli: &Cli,
+    config: &Config,
+    frame: &Frame,
+) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>), String> {
+    let Some(path) = &cli.out else {
+        let dir = config.save.resolved_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| fill!(tr!("创建目录失败：{}"), e))?;
+        // 无界面路径没有"前台程序"这个概念，用最小上下文（`{app}` 会是空串）。
+        let stem = cuter_core::config::render_filename(
+            &config.save.filename_pattern,
+            &cuter_core::config::NameContext::minimal(
+                cuter_core::config::LocalTime::now(),
+                frame.size(),
+            ),
+        );
+        let name = format!("{stem}.{}", config.save.image_format().extension());
+        let (path, placeholder) =
+            reserve_unique_path(&dir, &name).map_err(|e| fill!(tr!("预留输出文件失败：{}"), e))?;
+        // 路径已由 create_new 原子占住；关闭占位句柄，随后 save_as 写入同一路径。
+        drop(placeholder);
+        let placeholder_path = path.clone();
+        return Ok((path, Some(placeholder_path)));
     };
+    Ok((std::path::PathBuf::from(path), None))
+}
 
-    // 与界面里的保存共用同一条规则：**扩展名优先，质量来自配置**。
-    // 直接用 `Frame::save` 会从扩展名反推一个内置质量，把 `save.quality` 吃掉。
-    let format = cuter_core::frame::ImageFormat::from_path(&path)
-        .unwrap_or_else(|| config.save.image_format())
-        .with_quality(config.save.quality);
-    if let Err(err) = frame.save_as(&path, format) {
-        let message = fill!(tr!("保存失败：{}"), err);
-        if let Some(placeholder) = reserved_placeholder
-            && let Err(remove_err) = std::fs::remove_file(&placeholder)
-        {
-            log::warn!(
-                "清理未完成的输出占位失败（{}）：{remove_err}",
-                placeholder.display()
-            );
-        }
-        return Err(message);
+/// 保存失败时清理未完成的输出占位；清理失败只记日志，不覆盖原始错误。
+fn cleanup_placeholder(placeholder: Option<&std::path::Path>) {
+    let Some(placeholder) = placeholder else {
+        return;
+    };
+    if let Err(remove_err) = std::fs::remove_file(placeholder) {
+        log::warn!(
+            "清理未完成的输出占位失败（{}）：{remove_err}",
+            placeholder.display()
+        );
     }
-    println!("已保存：{}", path.display());
-    Ok(())
 }
 
 fn run_gui(cli: Cli) -> ExitCode {
@@ -595,73 +679,89 @@ fn run_gui(cli: Cli) -> ExitCode {
     // （托盘程序 panic 之后是"闪一下消失"，用户完全不知道发生了什么）。
     logging::enable_panic_dialog();
 
-    // 单实例守卫必须在**创建窗口之前**拿到：全局热键是进程独占的，
-    // 第二个实例注册不上它，用户看到的是「按了热键没反应」。
-    // 无界面子命令不走这里（它们本来就允许并行），所以守卫只覆盖 GUI 路径。
-    let instance = match Guard::acquire() {
-        Acquire::First(guard) => Some(guard),
-        Acquire::AlreadyRunning => {
-            // 把「用户又启动了一次」这件事转交给已经在跑的实例，然后自己退出。
-            // `--tray` 的语义就是“只驻留，不显示窗口”。已有一个实例在托盘里时已经满足，
-            // 既不能转发 `Show` 把设置窗口弹出来，也没有必要再发别的激活请求。
-            if cli.tray {
-                println!("Cuter 已经在运行（托盘里），无需重复启动。");
-                return ExitCode::SUCCESS;
-            }
-            let request = if cli.capture {
-                Activation::Capture
-            } else if cli.pin {
-                Activation::Pin
-            } else if cli.history {
-                Activation::History
-            } else if cli.tray_menu {
-                Activation::TrayMenu
-            } else if cli.about {
-                Activation::About
-            } else if cli.toggle_pins {
-                Activation::TogglePins
-            } else if cli.next_pin_group {
-                Activation::NextPinGroup
-            } else if cli.clear_pin_click_through {
-                Activation::ClearPinClickThrough
-            } else {
-                // 只有没有指定任何激活动作的普通启动才把已有实例叫到前台。
-                Activation::Show
-            };
-            if Guard::forward(request) {
-                println!("Cuter 已经在运行（托盘里），已把这次启动转交给它。");
-                return ExitCode::SUCCESS;
-            }
-            // 转交失败只有一种常见原因：那个实例正在退出。如实报告，不假装成功。
-            eprintln!("Cuter 已经在运行，但没能把这次启动转交给它，请稍后再试。");
-            return ExitCode::FAILURE;
-        }
-        Acquire::Unavailable(err) => {
-            // 宁可多开一个实例，也不能因为创建不了内核对象就不让用户用
-            log::warn!("单实例守卫不可用（{err}），本次启动没有重复实例保护");
-            None
-        }
+    let instance = match acquire_instance(&cli) {
+        Ok(instance) => instance,
+        Err(code) => return code,
     };
-
-    // `--clear-pin-click-through` 的"本进程就是活着的那个实例"分支：
-    // 没有活着的贴图要救，但配置里那一格必须清掉——否则下次贴图一打开又是
-    // "收不到任何鼠标消息"的状态（那条出口就失去意义了）。
-    if instance.is_some() && cli.clear_pin_click_through {
-        let mut cfg = Config::load();
-        if cfg.pin.click_through {
-            cfg.pin.click_through = false;
-            if let Err(err) = cfg.save() {
-                log::warn!("取消贴图鼠标穿透时保存配置失败：{err}");
-            }
-        }
-    }
+    clear_click_through_for_first_instance(&cli, &instance);
 
     log::info!(
         "启动时间线[单实例守卫就绪]：+{} ms",
         desktop::since_process_start_ms()
     );
 
-    let options = eframe::NativeOptions {
+    let options = build_native_options(&cli, &config);
+    let launch = build_launch_options(&cli, &config, instance);
+
+    log::info!(
+        "启动时间线[交给 eframe（含窗口与 GL 上下文）]: +{} ms",
+        desktop::since_process_start_ms()
+    );
+    let result = eframe::run_native(
+        "Cuter",
+        options,
+        Box::new(move |cc| Ok(Box::new(CuterApp::new_with(cc, launch)?))),
+    );
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("界面启动失败：{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// 拿到单实例守卫；若已有实例在跑，则把这次启动转交过去并返回退出码。
+fn acquire_instance(cli: &Cli) -> Result<Option<Guard>, ExitCode> {
+    // 单实例守卫必须在**创建窗口之前**拿到：全局热键是进程独占的，
+    // 第二个实例注册不上它，用户看到的是「按了热键没反应」。
+    // 无界面子命令不走这里（它们本来就允许并行），所以守卫只覆盖 GUI 路径。
+    match Guard::acquire() {
+        Acquire::First(guard) => Ok(Some(guard)),
+        Acquire::AlreadyRunning => {
+            // 把「用户又启动了一次」这件事转交给已经在跑的实例，然后自己退出。
+            // `--tray` 的语义就是“只驻留，不显示窗口”。已有一个实例在托盘里时已经满足，
+            // 既不能转发 `Show` 把设置窗口弹出来，也没有必要再发别的激活请求。
+            if cli.tray {
+                println!("Cuter 已经在运行（托盘里），无需重复启动。");
+                return Err(ExitCode::SUCCESS);
+            }
+            if Guard::forward(cli.activation()) {
+                println!("Cuter 已经在运行（托盘里），已把这次启动转交给它。");
+                return Err(ExitCode::SUCCESS);
+            }
+            // 转交失败只有一种常见原因：那个实例正在退出。如实报告，不假装成功。
+            eprintln!("Cuter 已经在运行，但没能把这次启动转交给它，请稍后再试。");
+            Err(ExitCode::FAILURE)
+        }
+        Acquire::Unavailable(err) => {
+            // 宁可多开一个实例，也不能因为创建不了内核对象就不让用户用
+            log::warn!("单实例守卫不可用（{err}），本次启动没有重复实例保护");
+            Ok(None)
+        }
+    }
+}
+
+/// `--clear-pin-click-through` 的“本进程就是活着的那个实例”分支：
+/// 没有活着的贴图要救，但配置里那一格必须清掉——否则下次贴图一打开又是
+/// “收不到任何鼠标消息”的状态（那条出口就失去意义了）。
+fn clear_click_through_for_first_instance(cli: &Cli, instance: &Option<Guard>) {
+    if instance.is_none() || !cli.clear_pin_click_through {
+        return;
+    }
+    let mut cfg = Config::load();
+    if cfg.pin.click_through {
+        cfg.pin.click_through = false;
+        if let Err(err) = cfg.save() {
+            log::warn!("取消贴图鼠标穿透时保存配置失败：{err}");
+        }
+    }
+}
+
+/// 组装 eframe 原生窗口选项。
+fn build_native_options(cli: &Cli, config: &Config) -> eframe::NativeOptions {
+    eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Cuter")
             .with_app_id("cuter")
@@ -688,11 +788,14 @@ fn run_gui(cli: Cli) -> ExitCode {
         // `NativeOptions` 已经没有这个字段了；实测 eframe→第一帧 稳定在 ~140 ms，
         // 那一段是 winit + GL 上下文创建，不是交换缓冲的等待（见 HANDOFF 第 34 节）。
         ..Default::default()
-    };
+    }
+}
 
+/// 组装交给 `CuterApp` 的启动选项（含单实例守卫与首屏动作）。
+fn build_launch_options(cli: &Cli, config: &Config, instance: Option<Guard>) -> LaunchOptions {
     // 守卫随 `LaunchOptions` 进入 `CuterApp`，因此**活得和窗口一样久**；
     // 进程退出时随 app 一起析构，互斥体自动释放。
-    let launch = LaunchOptions {
+    LaunchOptions {
         start_request: cli.capture.then_some(CaptureRequest::Region),
         start_pin: cli.pin,
         start_history: cli.history,
@@ -707,24 +810,6 @@ fn run_gui(cli: Cli) -> ExitCode {
             || cli.tray_menu
             || cli.about,
         instance,
-    };
-
-    log::info!(
-        "启动时间线[交给 eframe（含窗口与 GL 上下文）]: +{} ms",
-        desktop::since_process_start_ms()
-    );
-    let result = eframe::run_native(
-        "Cuter",
-        options,
-        Box::new(move |cc| Ok(Box::new(CuterApp::new_with(cc, launch)?))),
-    );
-
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("界面启动失败：{err}");
-            ExitCode::FAILURE
-        }
     }
 }
 
@@ -736,7 +821,8 @@ fn run_gui(cli: Cli) -> ExitCode {
 ///
 /// 两处状态都要**核对一遍**再返回成功：安装器拿到的退出码就是安装成功与否的依据，
 /// 悄悄只改一半是最糟的结果。
-fn apply_autostart(enabled: bool) -> Result<(), String> {
+fn apply_autostart(request: desktop::AutostartRequest) -> Result<(), String> {
+    let enabled = request == desktop::AutostartRequest::Enable;
     let mut config = Config::load();
     let previous = config.general.autostart;
     config.general.autostart = enabled;
@@ -747,30 +833,7 @@ fn apply_autostart(enabled: bool) -> Result<(), String> {
 
     // 先让 desktop 做完整的写入 + 回读校验（错误不再被吞掉），这里再做一次独立核对。
     // 任何一步失败都要把刚写入的配置恢复，避免留下“配置开、注册表关”的半状态。
-    let verified = (|| -> Result<String, String> {
-        desktop::reconcile_autostart_checked(enabled)?;
-        let exe = std::env::current_exe().map_err(|e| fill!(tr!("取不到自身路径：{}"), e))?;
-        if enabled {
-            let want = desktop::autostart_command(&exe);
-            match desktop::autostart_entry() {
-                Some(command) if command == want => Ok(command),
-                Some(command) => Err(fill!(
-                    tr!("配置已写入，但注册表里的自启项没有指向当前程序：{}"),
-                    command
-                )),
-                None => Err("配置已写入，但注册表里没有出现自启项".to_owned()),
-            }
-        } else {
-            match desktop::autostart_entry() {
-                Some(command) if desktop::entry_targets(&command, &exe) => Err(fill!(
-                    tr!("配置已写入，但注册表里的自启项还在：{}"),
-                    command
-                )),
-                // 指向其它安装副本的项按约定不归本次操作删除。
-                _ => Ok(String::new()),
-            }
-        }
-    })();
+    let verified = verify_autostart(request);
 
     match verified {
         Ok(command) => {
@@ -786,6 +849,35 @@ fn apply_autostart(enabled: bool) -> Result<(), String> {
             match config.save() {
                 Ok(()) => Err(err),
                 Err(rollback) => Err(format!("{err}；同时恢复原自启配置失败：{}", rollback)),
+            }
+        }
+    }
+}
+
+/// 写完配置与注册表后做一次独立的回读核对；成功时返回当前自启命令（关闭时为空串）。
+fn verify_autostart(request: desktop::AutostartRequest) -> Result<String, String> {
+    desktop::reconcile_autostart_checked(request)?;
+    let exe = std::env::current_exe().map_err(|e| fill!(tr!("取不到自身路径：{}"), e))?;
+    match request {
+        desktop::AutostartRequest::Enable => {
+            let want = desktop::autostart_command(&exe);
+            match desktop::autostart_entry() {
+                Some(command) if command == want => Ok(command),
+                Some(command) => Err(fill!(
+                    tr!("配置已写入，但注册表里的自启项没有指向当前程序：{}"),
+                    command
+                )),
+                None => Err("配置已写入，但注册表里没有出现自启项".to_owned()),
+            }
+        }
+        desktop::AutostartRequest::Disable => {
+            match desktop::autostart_entry() {
+                Some(command) if desktop::entry_targets(&command, &exe) => Err(fill!(
+                    tr!("配置已写入，但注册表里的自启项还在：{}"),
+                    command
+                )),
+                // 指向其它安装副本的项按约定不归本次操作删除。
+                _ => Ok(String::new()),
             }
         }
     }
@@ -825,28 +917,37 @@ fn main() -> ExitCode {
         panic!("Cuter 自检：这是一次故意的 panic（用 --self-test-panic 触发）");
     }
 
+    dispatch(cli)
+}
+
+/// 按命令行参数选择无界面运维操作、无界面捕获或 GUI 启动。
+fn dispatch(cli: Cli) -> ExitCode {
     // 安装器/卸载器用的无界面开关：改配置 + 注册表，然后退出（不开窗口、不进 GUI 路径）。
     if let Some(enabled) = cli.set_autostart {
-        return match apply_autostart(enabled) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("错误：{err}");
-                ExitCode::FAILURE
-            }
+        let request = if enabled {
+            desktop::AutostartRequest::Enable
+        } else {
+            desktop::AutostartRequest::Disable
         };
+        return report_exit(apply_autostart(request));
     }
 
     if cli.headless() {
-        return match run_headless(&cli) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("错误：{err}");
-                ExitCode::FAILURE
-            }
-        };
+        return report_exit(run_headless(&cli));
     }
 
     run_gui(cli)
+}
+
+/// 把无界面操作的结果翻译成进程退出码。
+fn report_exit(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("错误：{err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

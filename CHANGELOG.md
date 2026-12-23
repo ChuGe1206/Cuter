@@ -7,6 +7,26 @@
 
 ---
 
+## 0.1.85 · 2026-12-23
+
+### 代码规范存量收口：全 workspace 非测试函数 ≤50 行、bool 位置参数清零、unsafe SAFETY 补齐
+
+- **app.rs 收口**：剩余 31 个 >50 行函数 → 15 → **0**（仅两个测试函数 >50 豁免）；logic/ui/section_*/perform_capture/
+  declare_overlay_viewport/apply_geometry_fix 等拆 helper；`ToggleState` 替换 28 个开关 bool 状态；`WindowChrome`/`NotificationSlot`
+  消除最后 bool 适配器；生产 `let _ =` 仅余 2 处带注释的 write-back 适配（+1 测试）。
+- **app 平台文件**：desktop/main/icon/single_instance 大函数拆分；`AutostartRequest`/`AutoScrollAxis`/`TrayNotifierState` 枚举化；
+  `TrayNotifier` 的 registered bool 包成 `NotificationSlot`；`icon::render_for` 86→14；CLI 帮助/退出/实例初始化拆分；
+  save_dialog 补 2 处 SAFETY；`cargo run -- --help` 验证正常。
+- **core/UI**：核心 FFI 之外函数长度清零、bool 清零；UI 非测试 >50 行清零/无 bool 位置参数；`toolbar::menu_row_with_toggle`
+  /`overlay::text_input_ui` 拆 helper、删除未用 `MovingEdges::left` 4-bool 构造器；`OcrPanel::new` 改 PlainTextMode、`OverlayInit`/
+  `TextMark`/`PointerButtons`/`OverlayScrollMode` 等由 root 全量适配。
+- **unsafe / env 审计**：生产 191 个 unsafe 站点缺 SAFETY 注释 **22 → 0**（update WinHTTP 10 处、dxgi 6、uia 3、desktop 2 回调、config 1）；
+  9 处环境变量读取逐项审计登记 RE-009（启动/平台配置，无密钥）。
+- **最终扫描**：非测试 >50 行 0（core 扫描器 FFI 声明/json 字符串误报除外）；bool 位置参数 core/UI/app 0；>4 参数仅剩 5 个外部
+  WinHTTP `unsafe extern "system"` 声明（逐条 Rule-Exception）；核心数据/UI 仍保留公开 API 文档 deny。
+验证：**488 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt --check 通过；i18n 483/499/0；CI f81761f run
+51360312199 五 job success；0.1.85 改动待新 CI run 验证。日志仍 `log`（RE-001）。
+
 ## 0.1.84 · 2026-12-23
 
 ### 托盘菜单重做为紧凑 root-host 菜单 + CI 门禁实测 + 规范存量大规模拆分

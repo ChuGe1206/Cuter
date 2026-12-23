@@ -1625,9 +1625,15 @@ fn menu_row_with_toggle(
             CheckState::Unchecked
         },
     );
+    paint_toggle_text(ui, theme, rect, &row);
+    response
+}
+
+/// 两行开关项的标题/说明文字（右边界避让 18px 勾选框与 10px 间距）。
+fn paint_toggle_text(ui: &egui::Ui, theme: &Theme, rect: Rect, row: &MenuToggleRow<'_>) {
     let clip = Rect::from_min_max(
         Pos2::new(rect.left() + TEXT_LEFT, rect.top()),
-        Pos2::new(box_rect.left() - 10.0, rect.bottom()),
+        Pos2::new(rect.right() - 39.0, rect.bottom()),
     );
     let text = ui.painter().with_clip_rect(clip);
     text.text(
@@ -1644,7 +1650,6 @@ fn menu_row_with_toggle(
         FontId::proportional(10.5),
         theme.on_surface_dim,
     );
-    response
 }
 
 /// 贴图不透明度：自定义高对比轨道 + 百分比读数；整行可点击/拖动。

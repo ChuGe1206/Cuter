@@ -5915,3 +5915,26 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   docs/audit/i18n 见 BUG-AUDIT 4.17。debug tray 实机测试通过。
 
 ---
+
+## 109. 0.1.85：代码规范存量收口（2026-12-23）
+
+- **app.rs**：app-debt-2 把 logic 348→13 helpers、ui→4 root 方法、section_about/general/hotkeys 拆开、nav_row/egui_theme bool→枚举、
+  let_ 18→2；app-debt-3 将 >50 行 31→15（nav_icon/section_* /settings_row/perform_capture/declare_overlay_viewport/
+  apply_geometry_fix/poll_ocr/paint_resize_border）；ToggleState 枚举替换 28 个开关 &mut bool；app-debt-4 将 15→0
+  （paint_control/new_with/declare_pin_viewports/open_overlay/scroll_worker/drain_overlay_results/handle_history_action/
+  paint_title_bar/deliver/open_pin_with_opacity/handle_scroll_action/start_scroll/ui_tray_root/advance_request/start_ocr）。
+  new_with 大结构体字面量用 `#[rustfmt::skip]` 语义分组；仅两个测试函数 >50 豁免。root 用 `toggle_state!` 宏替换展开 if/else，
+  WindowChrome 枚举替代 title button bool，ToggleState from_enabled/write_back 适配器删除。
+- **app 平台文件**：desktop/main/icon/single_instance 拆完；AutostartRequest/AutoScrollAxis/TrayNotifierState 枚举化；
+  TrayNotifier registered→NotificationSlot 结构；icon::render_for 86→14；save_dialog 2 处 SAFETY；`--help` 实际运行正常。
+- **UI**：overlay text_input_ui→show_text_input_area（TextInputDecision），toolbar menu_row_with_toggle→paint_toggle_text，
+  删除未用 MovingEdges::left 4-bool 构造器；UI 非测试 >50 行 0、bool 参数 0。
+- **unsafe/env**：生产 191 站点缺 SAFETY 22→0（update WinHTTP10、dxgi6、uia3、desktop2、config1）；env 读取 9 处审计登记 RE-009。
+- **最终口径**：非测试 >50 行 0（core FFI 声明/json 字符串扫描误报除外）；bool 位置参数 core/UI/app 0；>4 参数仅余
+  core update.rs 5 个外部 WinHTTP `unsafe extern "system"` 声明（Rule-Exception）；生产 let_ Result：app 2 处带注释写回适配。
+  数值字面量/绘图坐标常量仍有可选美化项，不影响强制规则口径。
+- **验证**：`cargo test --workspace --offline` 488 passed / 0 failed / 11 ignored；clippy -D warnings、fmt --check 通过；
+  i18n 483/499/0；docs 24/HANDOFF 109；CI f81761f run 51360312199 五 job success；0.1.85 提交后需观察新 run。
+  release exe 9,119,744 字节；zip 4,411,934 SHA256 77A7…F6BFB；setup 5,380,927 SHA256 DD77…214A（见 BUG-AUDIT 4.18）。
+
+---

@@ -134,9 +134,13 @@ fn deepest_child_at(
     let count = unsafe { children.Length() }.unwrap_or(0);
     let mut best: Option<(i64, IUIAutomationElement)> = None;
     for index in 0..count {
+        // SAFETY: `children` 是 `FindAll` 返回的有效元素数组，`index` 小于刚从同一个
+        // 数组读到的 `count`；`GetElement` 只读取该位置的元素，失败时直接跳过。
         let Ok(child) = (unsafe { children.GetElement(index) }) else {
             continue;
         };
+        // SAFETY: `child` 是刚取出的有效 UIA 元素引用，`CurrentBoundingRectangle`
+        // 是只读属性查询，失败只表示这个元素读不到矩形。
         let Ok(rect) = (unsafe { child.CurrentBoundingRectangle() }) else {
             continue;
         };
@@ -202,6 +206,8 @@ fn probe_control(element: &IUIAutomationElement) -> Option<ControlProbe> {
     let offscreen = unsafe { element.CurrentIsOffscreen() }
         .map(|flag| flag.as_bool())
         .unwrap_or(false);
+    // SAFETY: `element` 是调用方持有的有效 UIA 元素引用；`CurrentBoundingRectangle`
+    // 是只读属性查询，失败只记录日志并返回 `None`。
     let bounds = match unsafe { element.CurrentBoundingRectangle() } {
         Ok(rect) => rect,
         Err(err) => {

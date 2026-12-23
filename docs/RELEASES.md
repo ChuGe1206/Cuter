@@ -22,6 +22,13 @@
 
 ## 最近几个版本
 
+### 0.1.85 规范存量收口：全 workspace 函数体 ≤50 行、bool 位置参数清零、unsafe SAFETY 补齐
+
+- app.rs 剩余 31 个超长函数→0（测试豁免）；desktop/main/icon/single_instance 拆完；ToggleState/WindowChrome/NotificationSlot 等替代 bool 适配。
+- core/UI 非测试 >50 行清零、bool 位置参数清零；仅 5 个 WinHTTP FFI 声明 >4 参数（Rule-Exception）；unsafe 缺 SAFETY 22→0；
+  env 读取 9 处审计登记 RE-009。
+验证：488 passed / 0 failed / 11 ignored；clippy -D warnings、fmt --check 通过；i18n 483/499/0。
+
 ### 0.1.84 紧凑 root-host 托盘菜单、CI 门禁实测与规范存量拆分
 
 - 托盘菜单不再 deferred；248×306 紧凑面板借用根窗口 cloak-reveal-focus，保留全部动作。

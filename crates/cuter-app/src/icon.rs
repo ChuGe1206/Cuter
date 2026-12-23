@@ -137,89 +137,127 @@ pub fn window_icon_shared() -> Option<std::sync::Arc<egui::IconData>> {
 #[must_use]
 pub fn render_for(skin: IconSkin, size: u32) -> Vec<u8> {
     let palette = skin.palette();
-    let s = size as f32;
-    let k = s / 256.0;
+    let geometry = IconGeometry::for_size(size);
     let mut buffer = vec![0u8; (size * size * 4) as usize];
-
-    let badge_radius = 58.0 * k;
-    // 辉光：(内缩, 边长, 圆角, 描边宽)
-    let glow: [(f32, f32, f32, f32); 2] = [
-        (58.0 * k, 140.0 * k, 30.0 * k, 30.0 * k),
-        (66.0 * k, 124.0 * k, 24.0 * k, 20.0 * k),
-    ];
-    // 方框：(内缩, 边长, 圆角, 描边宽)
-    let frame = (76.0 * k, 104.0 * k, 18.0 * k, 15.0 * k);
-    let tick_width = 13.0 * k;
-    let ticks: [((f32, f32), (f32, f32)); 4] = [
-        ((76.0 * k, 44.0 * k), (76.0 * k, 64.0 * k)),
-        ((44.0 * k, 76.0 * k), (64.0 * k, 76.0 * k)),
-        ((180.0 * k, 44.0 * k), (180.0 * k, 64.0 * k)),
-        ((212.0 * k, 76.0 * k), (192.0 * k, 76.0 * k)),
-    ];
-    let dot_radius = 14.0 * k;
 
     for y in 0..size {
         for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-
-            // 圆角方块底色
-            let background = rounded_rect_coverage(px, py, s, badge_radius);
-            if background <= 0.0 {
-                continue;
-            }
-            // 从上到下的渐变
-            let t = (py / s).clamp(0.0, 1.0);
-            let mut color = mix(palette.bg_top, palette.bg_bottom, t);
-
-            // 辉光 / 柔影：两圈半透明描边
-            for (index, (inset, side, radius, width)) in glow.into_iter().enumerate() {
-                let coverage = rounded_rect_outline_coverage(
-                    px,
-                    py,
-                    OutlineShape {
-                        inset,
-                        size: side,
-                        radius,
-                        width,
-                    },
-                );
-                let alpha = palette.glow_alpha[index];
-                color = mix(color, palette.glow, (coverage * alpha).clamp(0.0, 1.0));
-            }
-
-            // 「甘」形取景框
-            let (inset, side, radius, width) = frame;
-            let mut line = rounded_rect_outline_coverage(
-                px,
-                py,
-                OutlineShape {
-                    inset,
-                    size: side,
-                    radius,
-                    width,
-                },
-            );
-            for (a, b) in ticks {
-                let d = distance_to_segment(px, py, a, b);
-                line = line.max((tick_width * 0.5 + 0.5 - d).clamp(0.0, 1.0));
-            }
-            color = mix(color, palette.line, line);
-
-            // 中心焦点
-            let d = ((px - s * 0.5).powi(2) + (py - s * 0.5).powi(2)).sqrt();
-            let dot = (dot_radius + 0.5 - d).clamp(0.0, 1.0);
-            color = mix(color, palette.dot, dot);
-
-            let alpha = (background * 255.0).round().clamp(0.0, 255.0) as u8;
             let offset = ((y * size + x) * 4) as usize;
-            buffer[offset] = color[0];
-            buffer[offset + 1] = color[1];
-            buffer[offset + 2] = color[2];
-            buffer[offset + 3] = alpha;
+            buffer[offset..offset + 4].copy_from_slice(&render_pixel(&palette, &geometry, x, y));
         }
     }
     buffer
+}
+
+/// 图标几何（256 网格按目标尺寸等比换算成像素量）。
+struct IconGeometry {
+    size: f32,
+    badge_radius: f32,
+    /// 辉光：(内缩, 边长, 圆角, 描边宽)
+    glow: [(f32, f32, f32, f32); 2],
+    /// 方框：(内缩, 边长, 圆角, 描边宽)
+    frame: (f32, f32, f32, f32),
+    tick_width: f32,
+    ticks: [((f32, f32), (f32, f32)); 4],
+    dot_radius: f32,
+}
+
+impl IconGeometry {
+    /// 按目标尺寸换算全部几何量。
+    fn for_size(size: u32) -> Self {
+        let s = size as f32;
+        let k = s / 256.0;
+        Self {
+            size: s,
+            badge_radius: 58.0 * k,
+            glow: [
+                (58.0 * k, 140.0 * k, 30.0 * k, 30.0 * k),
+                (66.0 * k, 124.0 * k, 24.0 * k, 20.0 * k),
+            ],
+            frame: (76.0 * k, 104.0 * k, 18.0 * k, 15.0 * k),
+            tick_width: 13.0 * k,
+            ticks: [
+                ((76.0 * k, 44.0 * k), (76.0 * k, 64.0 * k)),
+                ((44.0 * k, 76.0 * k), (64.0 * k, 76.0 * k)),
+                ((180.0 * k, 44.0 * k), (180.0 * k, 64.0 * k)),
+                ((212.0 * k, 76.0 * k), (192.0 * k, 76.0 * k)),
+            ],
+            dot_radius: 14.0 * k,
+        }
+    }
+}
+
+/// 计算一个像素的 RGBA；圆角之外完全透明。
+fn render_pixel(palette: &Palette, geometry: &IconGeometry, x: u32, y: u32) -> [u8; 4] {
+    let px = x as f32 + 0.5;
+    let py = y as f32 + 0.5;
+    // 圆角方块底色
+    let background = rounded_rect_coverage(px, py, geometry.size, geometry.badge_radius);
+    if background <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    // 从上到下的渐变
+    let t = (py / geometry.size).clamp(0.0, 1.0);
+    let mut color = mix(palette.bg_top, palette.bg_bottom, t);
+    color = apply_glow(color, palette, geometry, px, py);
+    // 「甘」形取景框
+    color = mix(color, palette.line, frame_coverage(geometry, px, py));
+    // 中心焦点
+    color = mix(color, palette.dot, dot_coverage(geometry, px, py));
+
+    let alpha = (background * 255.0).round().clamp(0.0, 255.0) as u8;
+    [color[0], color[1], color[2], alpha]
+}
+
+/// 叠加两圈半透明辉光 / 柔影描边。
+fn apply_glow(
+    mut color: [u8; 3],
+    palette: &Palette,
+    geometry: &IconGeometry,
+    px: f32,
+    py: f32,
+) -> [u8; 3] {
+    for (index, (inset, side, radius, width)) in geometry.glow.into_iter().enumerate() {
+        let coverage = rounded_rect_outline_coverage(
+            px,
+            py,
+            OutlineShape {
+                inset,
+                size: side,
+                radius,
+                width,
+            },
+        );
+        let alpha = palette.glow_alpha[index];
+        color = mix(color, palette.glow, (coverage * alpha).clamp(0.0, 1.0));
+    }
+    color
+}
+
+/// 「甘」形取景框：圆角方框描边再叠上四角刻度。
+fn frame_coverage(geometry: &IconGeometry, px: f32, py: f32) -> f32 {
+    let (inset, side, radius, width) = geometry.frame;
+    let mut line = rounded_rect_outline_coverage(
+        px,
+        py,
+        OutlineShape {
+            inset,
+            size: side,
+            radius,
+            width,
+        },
+    );
+    for (a, b) in geometry.ticks {
+        let d = distance_to_segment(px, py, a, b);
+        line = line.max((geometry.tick_width * 0.5 + 0.5 - d).clamp(0.0, 1.0));
+    }
+    line
+}
+
+/// 中心焦点的抗锯齿覆盖率。
+fn dot_coverage(geometry: &IconGeometry, px: f32, py: f32) -> f32 {
+    let d = ((px - geometry.size * 0.5).powi(2) + (py - geometry.size * 0.5).powi(2)).sqrt();
+    (geometry.dot_radius + 0.5 - d).clamp(0.0, 1.0)
 }
 
 /// 圆角矩形的有符号距离（左上角在原点、边长 `size`、圆角 `radius`）。

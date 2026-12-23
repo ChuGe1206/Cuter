@@ -303,6 +303,56 @@ struct TextInput {
     fresh: bool,
 }
 
+/// 文字输入浮层本帧的提交结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextInputDecision {
+    Commit,
+    Cancel,
+    Continue,
+}
+
+/// 画单行文字输入浮层并读取 Enter/Esc/失焦三态结果。
+fn show_text_input_area(
+    ctx: &egui::Context,
+    input: &mut TextInput,
+    size: f32,
+    color: Color32,
+) -> TextInputDecision {
+    let mut commit = false;
+    let mut cancel = false;
+    egui::Area::new(Id::new("cuter-text-input"))
+        .order(Order::Foreground)
+        .fixed_pos(input.pos)
+        .show(ctx, |ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut input.buffer)
+                    .desired_width(200.0)
+                    .font(egui::FontId::proportional(size))
+                    .text_color(color),
+            );
+            if input.fresh {
+                response.request_focus();
+                input.fresh = false;
+            }
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                commit = true;
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                cancel = true;
+            }
+            if response.lost_focus() {
+                commit = true;
+            }
+        });
+    if cancel {
+        TextInputDecision::Cancel
+    } else if commit {
+        TextInputDecision::Commit
+    } else {
+        TextInputDecision::Continue
+    }
+}
+
 /// 宿主用系统 `GetCursorPos/GetAsyncKeyState` 轮询到的一帧指针状态。
 ///
 /// winit 在新建的遮罩窗口/子视口上可能晚几秒才送来 PointerMoved/MouseInput；
@@ -1698,41 +1748,14 @@ impl Overlay {
 
     fn text_input_ui(&mut self, ctx: &egui::Context) -> Option<OverlayResult> {
         let mut input = self.text_input.take()?;
-        let mut commit = false;
-        let mut cancel = false;
         let size = self.settings.font_size;
         let color = self.settings.color;
-
-        egui::Area::new(Id::new("cuter-text-input"))
-            .order(Order::Foreground)
-            .fixed_pos(input.pos)
-            .show(ctx, |ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut input.buffer)
-                        .desired_width(200.0)
-                        .font(egui::FontId::proportional(size))
-                        .text_color(color),
-                );
-                if input.fresh {
-                    response.request_focus();
-                    input.fresh = false;
-                }
-                if ui.input(|i| i.key_pressed(Key::Enter)) {
-                    commit = true;
-                }
-                if ui.input(|i| i.key_pressed(Key::Escape)) {
-                    cancel = true;
-                }
-                if response.lost_focus() {
-                    commit = true;
-                }
-            });
-
-        if cancel {
+        let decision = show_text_input_area(ctx, &mut input, size, color);
+        if decision == TextInputDecision::Cancel {
             self.notify(tr!("已取消文字"));
             return None;
         }
-        if commit {
+        if decision == TextInputDecision::Commit {
             if !input.buffer.trim().is_empty() {
                 self.doc.push_text(TextMark {
                     pos: input.pos,

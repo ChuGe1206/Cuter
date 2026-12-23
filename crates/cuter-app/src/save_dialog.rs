@@ -361,6 +361,7 @@ mod win_dialog {
         // `SetOptions` 是整体替换而非按位追加。先读回系统给保存对话框的默认值，
         // 尤其要保留 `FOS_NOREADONLYRETURN`，否则只读文件会被对话框接受，
         // 关闭后才在 `save_as` 写文件时失败。
+        // SAFETY: `dialog` 是调用方传入的有效 IFileSaveDialog 接口指针，GetOptions 只读状态。
         let options = match unsafe { dialog.GetOptions() } {
             Ok(options) => options,
             Err(err) => {
@@ -785,6 +786,7 @@ mod win_dialog {
             // 必须用一根**全新**的接口：`SetFileTypes` 只允许调一次，第二次开始一律返回
             // `E_UNEXPECTED`（实测行为，见 `configure_filter` 的文档），而
             // `create_dialog` 里已经用掉那一次了。
+            // SAFETY: 文件保存对话框类工厂已注册，CoCreateInstance 无外部前置条件。
             let fresh: IFileSaveDialog =
                 match unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL) } {
                     Ok(fresh) => fresh,

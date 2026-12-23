@@ -135,6 +135,18 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const FORWARD_RETRY: Duration = Duration::from_millis(100);
 
+/// 关闭本模块拥有的内核句柄。
+///
+/// 句柄有效时 `CloseHandle` 不会失败；清理 / 析构路径里若真的失败也无从补救，
+/// 因此记一条 debug 日志后继续。
+#[cfg(windows)]
+fn close_handle(handle: windows::Win32::Foundation::HANDLE) {
+    // SAFETY: 调用方传入的是本模块拥有的有效句柄，且只关闭一次。
+    if let Err(err) = unsafe { windows::Win32::Foundation::CloseHandle(handle) } {
+        log::debug!("关闭单实例内核句柄失败：{err}");
+    }
+}
+
 /// 守卫与 waker 线程共享的等待资源。
 ///
 /// 句柄只在这里拥有并最终在这里关闭；线程通过 `Arc<WakerShared>` 保持这些数值有效，
@@ -157,19 +169,17 @@ struct WakerShared {
 #[cfg(windows)]
 impl Drop for WakerShared {
     fn drop(&mut self) {
-        // SAFETY: 这些句柄由 WakerShared 独占拥有；Guard::drop 已 join waker 线程，
+        // 这些句柄由 WakerShared 独占拥有；Guard::drop 已 join waker 线程，
         // 且最后一个 Arc 在这里析构，不会再有人等待这些句柄。
-        unsafe {
-            for raw in self
-                .semaphore_handles
-                .iter()
-                .copied()
-                .chain(std::iter::once(self.stop_handle))
-            {
-                let _ = windows::Win32::Foundation::CloseHandle(
-                    windows::Win32::Foundation::HANDLE(raw as *mut core::ffi::c_void),
-                );
-            }
+        for raw in self
+            .semaphore_handles
+            .iter()
+            .copied()
+            .chain(std::iter::once(self.stop_handle))
+        {
+            close_handle(windows::Win32::Foundation::HANDLE(
+                raw as *mut core::ffi::c_void,
+            ));
         }
     }
 }
@@ -181,13 +191,13 @@ impl Drop for WakerShared {
 #[cfg(windows)]
 mod imp {
     use super::{
-        Acquire, Activation, FORWARD_RETRY, FORWARD_TIMEOUT, Guard, WakerShared, mutex_name,
-        request_name,
+        Acquire, Activation, FORWARD_RETRY, FORWARD_TIMEOUT, Guard, WakerShared, close_handle,
+        mutex_name, request_name,
     };
     use std::sync::atomic::Ordering;
     use std::time::Instant;
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+        ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
     };
     use windows::Win32::System::Threading::{
         CreateEventW, CreateMutexW, CreateSemaphoreW, OpenSemaphoreW, ReleaseSemaphore,
@@ -200,62 +210,152 @@ mod imp {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// 创建并持有命名互斥体。
+    ///
+    /// `Ok(None)` 表示已有实例在跑；`Err` 是创建失败。
+    fn acquire_mutex(tag: &str) -> Result<Option<HANDLE>, String> {
+        let name = wide(&mutex_name(tag));
+        // SAFETY: name 是以 NUL 结尾的 UTF-16；要求初始所有权，失败时返回 Err。
+        let mutex = match unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) } {
+            Ok(handle) => handle,
+            Err(err) => return Err(fill!(tr!("创建互斥体失败：{}"), err)),
+        };
+        // 必须紧接着读：任何其它 Win32 调用都会覆盖 last error
+        // SAFETY: GetLastError 无参数、无副作用，只读当前线程的错误码。
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if existed {
+            // 「已存在」不等于「有人在跑」：上一个实例可能是崩溃退出的，
+            // 那时互斥体对象还在、但已经没人持有。官方信号是 WAIT_ABANDONED
+            // （持有者没释放就死了），此时我们自己接管。
+            // SAFETY: mutex 刚由本函数创建，等待 0 毫秒只查询所有权。
+            let state = unsafe { WaitForSingleObject(mutex, 0) };
+            if state != WAIT_OBJECT_0 && state != WAIT_ABANDONED {
+                close_handle(mutex);
+                return Ok(None);
+            }
+        }
+        Ok(Some(mutex))
+    }
+
+    /// 创建全部请求信号量；失败时先关闭已经创建的那些。
+    fn create_semaphores(tag: &str) -> Result<[HANDLE; Activation::ALL.len()], String> {
+        let mut semaphores = [HANDLE::default(); Activation::ALL.len()];
+        for (index, request) in Activation::ALL.iter().enumerate() {
+            let name = wide(&request_name(tag, *request));
+            // 初始计数 0、最大 i32::MAX：每次转发 ReleaseSemaphore(+1)，等待者
+            // 每消费一次 -1。与自动重置事件不同，连续多次转发不会合并。
+            // SAFETY: 名字是以 NUL 结尾的 UTF-16；无安全属性。
+            match unsafe { CreateSemaphoreW(None, 0, i32::MAX, PCWSTR(name.as_ptr())) } {
+                Ok(handle) => semaphores[index] = handle,
+                Err(err) => {
+                    for handle in semaphores.iter().take(index) {
+                        close_handle(*handle);
+                    }
+                    return Err(fill!(tr!("创建请求信号量失败：{}"), err));
+                }
+            }
+        }
+        Ok(semaphores)
+    }
+
+    /// 创建手动重置的停止事件：Guard 析构时置位，让 waker 从无限等待中退出。
+    fn create_stop_event() -> Result<HANDLE, String> {
+        // SAFETY: 无名字、无安全属性，初始无信号；成功返回的句柄由 WakerShared 拥有。
+        unsafe { CreateEventW(None, true, false, None) }
+            .map_err(|err| fill!(tr!("创建停止事件失败：{}"), err))
+    }
+
+    /// 把共享的 `isize` 句柄还原成 waker 线程中使用的 `HANDLE`。
+    ///
+    /// `HANDLE` 是 `*mut c_void`，不是 `Send`；线程里从共享的 `isize` 重建，
+    /// 但所有权仍由 WakerShared 的引用计数保证。
+    fn waker_handles(shared: &WakerShared) -> Vec<HANDLE> {
+        shared
+            .semaphore_handles
+            .iter()
+            .copied()
+            .chain(std::iter::once(shared.stop_handle))
+            .map(|value| HANDLE(value as *mut core::ffi::c_void))
+            .collect()
+    }
+
+    /// 记下一个待处理请求并回调唤醒 UI。
+    ///
+    /// 返回 `false` 表示已经收到停止信号，等待线程应当退出。
+    fn consume_request(
+        shared: &WakerShared,
+        index: usize,
+        post: &(dyn Fn() + Send + Sync),
+    ) -> bool {
+        // 与 Guard 的停止协议串行：若停止已经置位，不再记录/回调；
+        // 若回调已开始，Guard 会等它返回后才置 stopped。
+        let gate = shared
+            .callback_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shared.stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        // WaitForMultipleObjects 已经从对应信号量消费了一个计数；这里把
+        // 该请求的待处理数量加一，take_request 每取出一次减一。
+        // u32 足够承载实际可能积压的 UI 请求量（远大于信号量单次容量）。
+        shared.pending[index].fetch_add(1, Ordering::SeqCst);
+        if shared.watched.load(Ordering::SeqCst) {
+            post();
+        }
+        drop(gate);
+        true
+    }
+
+    /// 等待线程主体：消费到请求信号量就唤醒 UI；停止事件或等待失败则退出。
+    fn run_waker(
+        thread_shared: std::sync::Arc<WakerShared>,
+        post: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let handles = waker_handles(&thread_shared);
+        let request_count = thread_shared.semaphore_handles.len();
+        loop {
+            // SAFETY: `handles` 是栈上的有效数组，其底层句柄由
+            // `thread_shared` 的 Arc 保持存活；本线程退出前 Guard 的
+            // Drop 不会释放最后一个 Arc。
+            let state = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
+            let index = state.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+            if index >= request_count {
+                // stop 事件（下标 == request_count）或 WAIT_FAILED：退出。
+                break;
+            }
+            if !consume_request(&thread_shared, index, post.as_ref()) {
+                break;
+            }
+        }
+    }
+
     impl Guard {
         /// 用给定的命名后缀尝试拿到守卫。
         ///
         /// `tag` 是一个参数而不是直接读环境变量，是为了让测试能用**独立的命名对象**
         /// 跑——否则测试会和用户桌面上正在运行的 Cuter 抢同一个互斥体。
         pub(super) fn acquire_with(tag: &str) -> Acquire {
-            let name = wide(&mutex_name(tag));
-            // SAFETY: name 是以 NUL 结尾的 UTF-16；要求初始所有权，失败时返回 Err。
-            let mutex = match unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) } {
-                Ok(handle) => handle,
-                Err(err) => return Acquire::Unavailable(fill!(tr!("创建互斥体失败：{}"), err)),
+            let mutex = match acquire_mutex(tag) {
+                Ok(Some(mutex)) => mutex,
+                Ok(None) => return Acquire::AlreadyRunning,
+                Err(err) => return Acquire::Unavailable(err),
             };
-            // 必须紧接着读：任何其它 Win32 调用都会覆盖 last error
-            let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-            if existed {
-                // 「已存在」不等于「有人在跑」：上一个实例可能是崩溃退出的，
-                // 那时互斥体对象还在、但已经没人持有。官方信号是 WAIT_ABANDONED
-                // （持有者没释放就死了），此时我们自己接管。
-                let state = unsafe { WaitForSingleObject(mutex, 0) };
-                if state != WAIT_OBJECT_0 && state != WAIT_ABANDONED {
-                    // SAFETY: mutex 由本函数创建，且我们没能取得所有权，直接关闭。
-                    let _ = unsafe { CloseHandle(mutex) };
-                    return Acquire::AlreadyRunning;
-                }
-            }
-
-            let mut semaphores = [HANDLE::default(); Activation::ALL.len()];
-            for (index, request) in Activation::ALL.iter().enumerate() {
-                let name = wide(&request_name(tag, *request));
-                // 初始计数 0、最大 i32::MAX：每次转发 ReleaseSemaphore(+1)，等待者
-                // 每消费一次 -1。与自动重置事件不同，连续多次转发不会合并。
-                // SAFETY: 名字是以 NUL 结尾的 UTF-16；无安全属性。
-                match unsafe { CreateSemaphoreW(None, 0, i32::MAX, PCWSTR(name.as_ptr())) } {
-                    Ok(handle) => semaphores[index] = handle,
-                    Err(err) => {
-                        // SAFETY: 前面创建的句柄与互斥体都由本函数拥有，逐一回收。
-                        for handle in semaphores.iter().take(index) {
-                            let _ = unsafe { CloseHandle(*handle) };
-                        }
-                        let _ = unsafe { CloseHandle(mutex) };
-                        return Acquire::Unavailable(fill!(tr!("创建请求信号量失败：{}"), err));
-                    }
-                }
-            }
-
-            // 手动重置的停止事件：Guard 析构时置位，让 waker 从无限等待中退出。
-            // SAFETY: 无名字、无安全属性，初始无信号；成功返回的句柄由 WakerShared 拥有。
-            let stop = match unsafe { CreateEventW(None, true, false, None) } {
-                Ok(handle) => handle,
+            let semaphores = match create_semaphores(tag) {
+                Ok(semaphores) => semaphores,
                 Err(err) => {
-                    // SAFETY: 上面创建的信号量和互斥体均已归本函数所有，逐一回收。
+                    close_handle(mutex);
+                    return Acquire::Unavailable(err);
+                }
+            };
+            let stop = match create_stop_event() {
+                Ok(stop) => stop,
+                Err(err) => {
                     for handle in semaphores.iter().copied() {
-                        let _ = unsafe { CloseHandle(handle) };
+                        close_handle(handle);
                     }
-                    let _ = unsafe { CloseHandle(mutex) };
-                    return Acquire::Unavailable(fill!(tr!("创建停止事件失败：{}"), err));
+                    close_handle(mutex);
+                    return Acquire::Unavailable(err);
                 }
             };
             let semaphore_handles: [isize; Activation::ALL.len()] =
@@ -299,48 +399,7 @@ mod imp {
             let thread_shared = std::sync::Arc::clone(&shared);
             let spawned = std::thread::Builder::new()
                 .name("cuter-single-waker".to_owned())
-                .spawn(move || {
-                    // `HANDLE` 是 `*mut c_void`，不是 `Send`；线程里从共享的
-                    // `isize` 重建，但所有权仍由 WakerShared 的引用计数保证。
-                    let handles: Vec<windows::Win32::Foundation::HANDLE> = thread_shared
-                        .semaphore_handles
-                        .iter()
-                        .copied()
-                        .chain(std::iter::once(thread_shared.stop_handle))
-                        .map(|value| {
-                            windows::Win32::Foundation::HANDLE(value as *mut core::ffi::c_void)
-                        })
-                        .collect();
-                    let request_count = thread_shared.semaphore_handles.len();
-                    loop {
-                        // SAFETY: `handles` 是栈上的有效数组，其底层句柄由
-                        // `thread_shared` 的 Arc 保持存活；本线程退出前 Guard 的
-                        // Drop 不会释放最后一个 Arc。
-                        let state = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
-                        let index = state.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
-                        if index >= request_count {
-                            // stop 事件（下标 == request_count）或 WAIT_FAILED：退出。
-                            break;
-                        }
-                        // 与 Guard 的停止协议串行：若停止已经置位，不再记录/回调；
-                        // 若回调已开始，Guard 会等它返回后才置 stopped。
-                        let gate = thread_shared
-                            .callback_gate
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if thread_shared.stopped.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        // WaitForMultipleObjects 已经从对应信号量消费了一个计数；这里把
-                        // 该请求的待处理数量加一，take_request 每取出一次减一。
-                        // u32 足够承载实际可能积压的 UI 请求量（远大于信号量单次容量）。
-                        thread_shared.pending[index].fetch_add(1, Ordering::SeqCst);
-                        if thread_shared.watched.load(Ordering::SeqCst) {
-                            post();
-                        }
-                        drop(gate);
-                    }
-                });
+                .spawn(move || run_waker(thread_shared, post));
             match spawned {
                 Ok(handle) => *worker = Some(handle),
                 Err(err) => {
@@ -405,8 +464,8 @@ mod imp {
                     Ok(semaphore) => {
                         // SAFETY: 句柄来自 OpenSemaphoreW，每次调用给该请求计数加一。
                         let signaled = unsafe { ReleaseSemaphore(semaphore, 1, None) }.is_ok();
-                        // SAFETY: 我们自己打开的句柄，自己关闭。
-                        let _ = unsafe { CloseHandle(semaphore) };
+                        // 我们自己打开的句柄，自己关闭。
+                        close_handle(semaphore);
                         return signaled;
                     }
                     Err(_) if Instant::now() < deadline => {
@@ -435,7 +494,9 @@ mod imp {
                 );
                 // SAFETY: stop 句柄由 self.shared 拥有，此处仅置信号；即使 waker
                 // 从未启动，手动重置事件置位也无副作用。
-                let _ = unsafe { SetEvent(stop) };
+                if let Err(err) = unsafe { SetEvent(stop) } {
+                    log::warn!("置位单实例停止事件失败：{err}");
+                }
             }
 
             // 2. 先取出 JoinHandle、释放 worker 锁，再等待线程真正退出。
@@ -445,16 +506,16 @@ mod imp {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            if let Some(worker) = worker {
-                let _ = worker.join();
+            if let Some(worker) = worker
+                && let Err(err) = worker.join()
+            {
+                log::warn!("单实例请求等待线程异常退出：{err:?}");
             }
 
             // 3. waker 已退出，才关互斥体；事件/停止句柄由最后一个 WakerShared
             //    Arc 在该线程退出后（或字段析构时）统一关闭。
-            // SAFETY: mutex 只在这里关闭一次。
-            unsafe {
-                let _ = CloseHandle(self.mutex);
-            }
+            // mutex 只在这里关闭一次。
+            close_handle(self.mutex);
         }
     }
 }

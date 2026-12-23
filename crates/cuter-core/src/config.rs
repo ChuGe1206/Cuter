@@ -998,6 +998,8 @@ impl LocalTime {
         {
             use windows::Win32::Foundation::SYSTEMTIME;
             use windows::Win32::System::SystemInformation::GetLocalTime;
+            // SAFETY: `GetLocalTime` 没有指针参数，只把当前本地时间写入返回的 `SYSTEMTIME`
+            // 值；`SYSTEMTIME` 是可直接按值返回的普通 POD 结构。
             let st: SYSTEMTIME = unsafe { GetLocalTime() };
             Self {
                 year: st.wYear,

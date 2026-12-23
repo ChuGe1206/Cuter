@@ -565,6 +565,8 @@ mod winhttp {
     impl Drop for Handle_ {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: `Handle_` 独占这个非空的 WinHTTP 句柄，并且只在 Drop 中关闭一次，
+                // 关闭后不会再被使用；`WinHttpCloseHandle` 接受会话、连接和请求三种句柄。
                 unsafe { WinHttpCloseHandle(self.0) };
             }
         }
@@ -599,6 +601,8 @@ mod winhttp {
                 ));
             }
             let millis = i32::try_from(left.as_millis().max(1)).unwrap_or(i32::MAX);
+            // SAFETY: `handle` 是调用方持有的有效 WinHTTP 句柄；配置多个 i32 毫秒超时
+            // 不会解引用任何指针。
             if unsafe { WinHttpSetTimeouts(handle, millis, millis, millis, millis) } == 0 {
                 return Err(last_error("WinHttpSetTimeouts"));
             }
@@ -623,6 +627,8 @@ mod winhttp {
     /// 打开 WinHTTP 会话并应用总时限。
     fn open_session(deadline: Deadline) -> Result<Handle_, String> {
         let agent = wide(&format!("Cuter/{}", crate::VERSION));
+        // SAFETY: `agent` 是以 NUL 结尾的 UTF-16，且在调用期间存活；代理与旁路指针
+        // 传空是 WinHTTP 允许的写法，`access_type` 为自动代理模式。
         let session = Handle_(unsafe {
             WinHttpOpen(
                 agent.as_ptr(),
@@ -647,6 +653,8 @@ mod winhttp {
         deadline: Deadline,
     ) -> Result<Handle_, String> {
         let host_w = wide(host);
+        // SAFETY: `session` 是 `Handle_` 持有的有效会话句柄；`host_w` 以 NUL 结尾且
+        // 在调用期间存活。函数只复制主机名，不接管任何指针。
         let connect = Handle_(unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) });
         if connect.0.is_null() {
             return Err(last_error("WinHttpConnect"));
@@ -659,6 +667,8 @@ mod winhttp {
     fn open_request(connect: Handle, path: &str, deadline: Deadline) -> Result<Handle_, String> {
         let verb = wide("GET");
         let object = wide(path);
+        // SAFETY: `connect` 有效；`verb` / `object` 都是以 NUL 结尾的 UTF-16 且在调用期间
+        // 存活；版本、引用来源和接受类型传空，表示使用 WinHTTP 默认值。
         let request = Handle_(unsafe {
             WinHttpOpenRequest(
                 connect,
@@ -681,6 +691,8 @@ mod winhttp {
     fn expect_http_ok(request: Handle) -> Result<(), String> {
         let mut status: u32 = 0;
         let mut status_len = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+        // SAFETY: `request` 有效；状态码写入栈上的 `status`，`status_len` 说明它正好是
+        // 4 字节（`u32`），与查询级别 `WINHTTP_QUERY_FLAG_NUMBER` 要求的布局一致。
         let ok = unsafe {
             WinHttpQueryHeaders(
                 request,
@@ -706,6 +718,7 @@ mod winhttp {
         loop {
             deadline.apply_to(request)?;
             let mut available: u32 = 0;
+            // SAFETY: `request` 有效；`available` 指向栈上可写的 u32，由 API 写入可读字节数。
             if unsafe { WinHttpQueryDataAvailable(request, &mut available) } == 0 {
                 return Err(last_error("WinHttpQueryDataAvailable"));
             }
@@ -719,6 +732,9 @@ mod winhttp {
             let want = (available as usize).min(room);
             let mut chunk = vec![0u8; want];
             let mut read: u32 = 0;
+            // SAFETY: `request` 有效；`chunk` 已分配 `want` 字节且 `want <= available`，
+            // 读取上限 `want as u32` 与缓冲区一致；`read` 指向栈上的 u32。
+            // `available` 来自 WinHTTP，是 u32，因此 `want` 不会超过 u32::MAX。
             if unsafe {
                 WinHttpReadData(request, chunk.as_mut_ptr().cast(), want as u32, &mut read)
             } == 0
@@ -749,11 +765,14 @@ mod winhttp {
         let session = open_session(deadline)?;
         let connect = open_connection(session.0, host, port, deadline)?;
         let request = open_request(connect.0, path, deadline)?;
+        // SAFETY: `request` 有效；这是无附加请求头、无请求体的 GET，头指针与体指针传空
+        // 且长度均为 0，WinHTTP 不会解引用它们。
         if unsafe { WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) }
             == 0
         {
             return Err(last_error("WinHttpSendRequest"));
         }
+        // SAFETY: `request` 有效；第二个参数是保留参数，按文档要求传空。
         if unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) } == 0 {
             return Err(last_error("WinHttpReceiveResponse"));
         }

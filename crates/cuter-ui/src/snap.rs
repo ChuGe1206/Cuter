@@ -110,24 +110,6 @@ pub struct MovingEdges {
     pub bottom: bool,
 }
 
-impl MovingEdges {
-    /// 按四个手柄是否移动对应边构造边集合。
-    #[must_use]
-    pub fn left(
-        handle_moves_left: bool,
-        handle_moves_right: bool,
-        handle_moves_top: bool,
-        handle_moves_bottom: bool,
-    ) -> Self {
-        Self {
-            left: handle_moves_left,
-            right: handle_moves_right,
-            top: handle_moves_top,
-            bottom: handle_moves_bottom,
-        }
-    }
-}
-
 /// 在候选线里找离 `value` 最近、且距离不超过 `tolerance` 的那条。
 ///
 /// 返回 `(位移, 参考线坐标)`。距离相同时取**更小的坐标**，保证结果稳定可测。

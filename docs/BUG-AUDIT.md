@@ -1076,3 +1076,21 @@ doctest1）；clippy `-D warnings`、fmt `--check` 通过；release `--capture` 
 | 安装包 | `dist/cuter-0.1.84-x64-setup.exe` 5,391,264 字节（SHA-256 `5218D2A89371D6B3EB4470E465224DDEE4F7372BFAC6D8647FD78598DE354CEF`），FileVersion 0.1.84 |
 
 桌面探针未批量运行；0.1.84 的规范存量仍有剩余，目标继续 active。
+
+### 4.18 0.1.85：代码规范存量收口（函数长度 / bool / unsafe / env 审计）
+
+- 见 `CHANGELOG.md` 0.1.85、`HANDOFF.md` §109、`CODE-STANDARDS-COMPLIANCE.md` §8。
+- app.rs 剩余 31 个 >50 行函数→15→0（测试函数豁免）；app 平台文件 desktop/main/icon/single_instance 拆完；
+  core/UI/app 非测试 >50 行 0（core FFI 声明/json 字符串启发式误报除外）；bool 位置参数 core/UI/app 0；
+  >4 参数仅 5 个外部 WinHTTP FFI 声明（Rule-Exception）；生产 let_ Result 仅 2 处带注释写回适配；
+  unsafe 生产 191 站点缺 SAFETY 22→0；9 处 env 读取审计登记 RE-009。
+- 验证：**488 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt --check 通过；i18n 483/499/0；
+  docs 24 文件/HANDOFF 109 节；CI f81761f run 51360312199 全绿；0.1.85 变更新 CI run 待观察。
+
+| 项目 | 结果 |
+|---|---|
+| release | `target/release/cuter.exe` 9,119,744 字节，FileVersion 0.1.85 |
+| 便携包 | `dist/cuter-0.1.85-portable-x64.zip` 4,411,934 字节（SHA-256 `77A7B7A21886284F7AC4099370B13DF812392F211F15C41AF60ABBC5F48F6BFB`），自检 PASS，per-user log untouched=True |
+| 安装包 | `dist/cuter-0.1.85-x64-setup.exe` 5,380,927 字节（SHA-256 `DD7733535289B8FDDD05E0AC73B4C60CBF8FF9BBD0084A166B657603BD83214A`），FileVersion 0.1.85 |
+
+数值字面量常量化/绘图坐标常量仍可作为后续美化项；桌面探针未批量运行；日志仍 `log`（RE-001）。目标仅剩 DPI/DXGI 真机待办与最终确认。

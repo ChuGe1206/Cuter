@@ -68,6 +68,16 @@
 - **结果**：已补齐 `cuter-core` 原有 158 条 + `cuter-ui` 113 条公共 API 文档；`cuter-core`、`cuter-ui` 根启用并保留 `#![deny(missing_docs)]`，`cuter-app` 根启用 `#![warn(missing_docs)]`。`cargo check --workspace --lib --bins` 三个 crate 全部零 `missing_docs` 告警，本例外关闭。
 - **说明**：为 widget/枚举变体/字段写的文档遵循“说明业务语义/单位/坐标约定”，没有用空注释或 `allow` 绕过。
 
+### RE-009 · 已审计的进程环境变量读取（`RUST-CONST-06` / AGENTS #9）
+
+- **清点（9 处，均在启动/平台适配边界）**：
+  - `app.rs` `CUTER_OVERLAY_DEFERRED`：构造时一次性读入字段的回退开关；
+  - `logging.rs` `CUTER_LOG` / `RUST_LOG` / `CUTER_LOG_SEQ`：日志子系统启动配置（probe 依赖，RE-001 配套）；
+  - `single_instance.rs` `USERNAME`：单实例内核对象命名隔离（启动即读，不写日志）；
+  - `crates/cuter-core/src/config.rs`：保存路径的 `%VAR%` 用户显式模板展开（按设计只读用户填写的变量名，不信任外部服务）；
+  - `crates/cuter-ui/src/fonts.rs` `WINDIR`/`LOCALAPPDATA`/`HOME`：平台字体目录探测，失败回退内置候选。
+- **裁决**：这些都是进程启动/平台环境查询，不含密钥、不在热路径重复读取；按现状保留并审计在案，不改成配置文件字段。新增环境变量读取需在此登记理由。
+
 ## 3. 0.1.83 先做的修复（新代码不欠账）
 
 1. `desktop.rs` root-host 辅助的 `bool` 位置参数 → `WindowLayer` / `WindowVisibility` / `CloakState` 枚举。
@@ -149,3 +159,31 @@
   生产 `let _ =` Result 丢弃 0；`cargo test -p cuter-core --locked --offline` 212 passed/10 ignored + doctest 1 passed；
   core clippy -D warnings、fmt check 通过。跨 crate 同步点：`HistoryStore::add(HistoryInsert)`、`OcrResult::plain_text(PlainTextMode)`
   及集成测试 4 处已由 root 适配（ocr_windows tests）。剩余 78 行数值字面量候选多为配置默认/夹取/alpha/日历算法常数，下一轮继续收窄。
+
+## 8. 第二波规范治理结果（0.1.85）
+
+- **app-debt-2**：logic 348→13 个 intrinsic helper；ui 149→root overlay/tray/settings 方法；section_about/general/hotkeys 拆分；
+  nav_row bool→SettingsPage/NavRowState；egui_theme bool→ViewportTheme；生产 let _ 18→2（带注释的 write-back 适配）；
+  OCR/更新 channel send、explorer spawn、create_dir_all、start_ocr Err 改日志；app 96 tests。
+- **app-platform-debt**：desktop/main/icon/single_instance 大函数拆分；AutostartRequest/AutoScrollAxis/TrayNotifierState 替代公共 bool；
+  icon::render_for 86→14；TrayNotifier::notify_windows registered bool→NotificationSlot 结构；其负责 7 文件无 >50 行/无 bool 参数；
+  save_dialog 补 SAFETY；CLI `--help` 真实运行正常。
+- **app-debt-3**：app.rs >50 行 31→15；section_save/capture/annotate/pin/ocr/scroll/history/font/diagnostics、nav_icon、settings_row、
+  perform_capture/declare_overlay_viewport/apply_geometry_fix/poll_ocr/paint_resize_border 等全拆；ToggleState 枚举替换 28 个开关状态参数。
+- **app-debt-4**：app.rs >50 行 15→**0**；paint_control、new_with、declare_pin_viewports、open_overlay、scroll_worker、
+  drain_overlay_results、handle_history_action、paint_title_bar、deliver、open_pin_with_opacity、handle_scroll_action、start_scroll、
+  ui_tray_root、advance_request、start_ocr 全拆（new_with 大结构体字面量用 `#[rustfmt::skip]` 语义分组并注明）。仅测试函数
+  pin_geometry_remembers.../select_pin_monitor_rect... >50，测试豁免。
+- **root 收尾**：ToggleState::from_enabled/write_back 删除，改为 `toggle_state!` 宏/直接 is_on；28 处单行化；WindowChrome 枚举替代
+  title button 的 maximized bool；TrayNotifier registered 包 NotificationSlot；UI text_input_ui/menu_row_with_toggle 拆 helper，删除
+  MovingEdges::left 4-bool 构造器。
+- **最终扫描**：非测试函数 >50 行：core 0（扫描器命中的 WinHttp extern 声明与 json 递归误报不计；FFI 声明除外）、UI 0、app 0；
+  bool 位置参数（含 &mut bool）：core 0、UI 0、app 0；生产 `let _ =` Result：core 0，app 2 处带注释的 write-back 适配；
+  其余 `let _ = title/ctx/origin` 为非 Result 占位/测试。>4 参数仅剩 core 更新模块的 5 个外部 WinHTTP `unsafe extern "system"` 声明
+  （Rule-Exception）；其他扫描候选为带 self 的方法/FFI 形状。数值字面量部分仍可作为后续美化项。
+- **验证（第二波）**：tests 488 passed/0 failed/11 ignored；clippy -D warnings、fmt --check 通过；i18n 483/499/0；
+  app / core / UI 子任务测试全绿。CI run 51360312199（f81761f）五 job 全 success；第二波提交后需再观察新 run。
+- **unsafe 审计收口**：全量扫描生产代码 191 个 unsafe 站点（178 block +11 fn +2 impl），缺注释 22 → **0**：
+  update.rs 10 处 WinHTTP SAFETY、config.rs GetLocalTime、dxgi.rs 6 个新拆 unsafe fn/块、uia.rs 3 处 COM 调用、
+  desktop.rs 2 个 unsafe extern 回调 `# Safety`。`cargo fmt`/`cargo check --workspace --all-targets` 通过。
+  env 读取 9 处已审计登记 RE-009（启动/平台边界）。
