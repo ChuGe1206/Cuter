@@ -5,51 +5,75 @@ use std::path::PathBuf;
 /// cuter-core 的错误类型。
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// 当前平台没有实现该功能。
     #[error("当前平台不支持该功能：{0}")]
     Unsupported(&'static str),
 
+    /// Win32 API 返回失败。
     #[error("Win32 调用 {api} 失败（错误码 {code}）")]
-    Win32 { api: &'static str, code: u32 },
+    Win32 {
+        /// 失败的 Win32 API 名称。
+        api: &'static str,
+        /// Win32 错误码（`GetLastError`）。
+        code: u32,
+    },
 
+    /// 没有枚举到任何可用显示器。
     #[error("没有找到可用的显示器")]
     NoMonitor,
 
+    /// 请求的显示器 id 不在当前桌面配置中。
     #[error("显示器不存在：{0}")]
     MonitorNotFound(u64),
 
+    /// 捕获区域为空或与虚拟桌面没有交集。
     #[error("区域为空或完全落在屏幕之外：{0:?}")]
     EmptyRegion(crate::geom::Rect),
 
+    /// 位图缓冲区长度与宽高推导出的期望值不一致。
     #[error("位图尺寸非法：{w}x{h}（期望缓冲区 {expected} 字节，实际 {actual} 字节）")]
     BadBufferSize {
+        /// 位图宽度（像素）。
         w: u32,
+        /// 位图高度（像素）。
         h: u32,
+        /// 按宽高与像素格式计算的期望字节数。
         expected: usize,
+        /// 实际传入的缓冲区字节数。
         actual: usize,
     },
 
+    /// 图片格式名不在支持范围内。
     #[error("不支持的图片格式：{0}")]
     UnsupportedFormat(String),
 
+    /// 无法从文件头或内容判断图片格式。
     #[error("无法识别的图片数据")]
     UnknownImageFormat,
 
+    /// 文件读写失败并带有目标路径。
     #[error("文件 IO 失败 {path}：{source}")]
     Io {
+        /// 出错的文件路径。
         path: PathBuf,
+        /// 原始 IO 错误。
         #[source]
         source: std::io::Error,
     },
 
+    /// 图片编解码失败。
     #[error("图片编解码失败：{0}")]
     Image(#[from] image::ImageError),
 
+    /// TOML 配置解析失败。
     #[error("配置解析失败：{0}")]
     ConfigParse(#[from] toml::de::Error),
 
+    /// TOML 配置序列化失败。
     #[error("配置序列化失败：{0}")]
     ConfigSerialize(#[from] toml::ser::Error),
 
+    /// OCR 识别或结果解析失败。
     #[error("OCR 失败：{0}")]
     Ocr(String),
 

@@ -14,6 +14,8 @@
 //! 所有屏幕坐标一律为 **物理像素**，坐标系为 **虚拟桌面坐标系**（左上角屏幕的
 //! 左上角为原点可能为负值）。逻辑坐标只在 egui 交互的最外层出现一次。
 
+#![deny(missing_docs)]
+
 pub mod capture;
 pub mod config;
 pub mod error;

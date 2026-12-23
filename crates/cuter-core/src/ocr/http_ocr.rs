@@ -50,6 +50,7 @@ impl HttpOcr {
         }
     }
 
+    /// 设置最低置信度（夹取到 0.0–1.0），低于阈值的结果在解析时丢弃。
     #[must_use]
     pub fn with_min_score(mut self, min_score: f32) -> Self {
         self.min_score = min_score.clamp(0.0, 1.0);
@@ -70,23 +71,43 @@ impl HttpOcr {
             payload.len()
         );
 
-        let address = resolve(&host, port)?;
-        let mut stream = TcpStream::connect_timeout(&address, self.timeout)
-            .map_err(|err| Error::Ocr(format!("连不上 OCR 接口 {host}:{port}：{err}")))?;
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
-        stream
-            .write_all(request.as_bytes())
-            .and_then(|()| stream.write_all(payload.as_bytes()))
+        // `connect` / `write` / `read` 共用同一个起点；socket 超时只是单次系统调用的
+        // 上限，每轮都必须按剩余预算重设，否则慢滴响应可以无限延长总耗时。
+        let started = Instant::now();
+        let mut stream = connect_any(
+            &resolve_addresses(&host, port)?,
+            &host,
+            port,
+            started,
+            self.timeout,
+        )?;
+        let write_err = |err: std::io::Error| {
+            let reason = if is_timeout(&err) {
+                format!("超过总时限 {} ms", self.timeout.as_millis())
+            } else {
+                err.to_string()
+            };
+            Error::Ocr(format!("把图片发给 OCR 接口时失败：{reason}"))
+        };
+        write_all_before(&mut stream, request.as_bytes(), started, self.timeout)
+            .and_then(|()| write_all_before(&mut stream, payload.as_bytes(), started, self.timeout))
             .and_then(|()| stream.flush())
-            .map_err(|err| Error::Ocr(format!("把图片发给 OCR 接口时失败：{err}")))?;
+            .map_err(write_err)?;
 
-        let mut raw = Vec::new();
-        stream
-            .take(MAX_BODY as u64)
-            .read_to_end(&mut raw)
-            .map_err(|err| Error::Ocr(format!("读 OCR 接口的响应时失败：{err}")))?;
-        let (status, body) = split_response(&String::from_utf8_lossy(&raw))?;
+        let raw = read_limited_before(&mut stream, started, self.timeout).map_err(|err| {
+            let reason = if is_timeout(&err) {
+                format!("超过总时限 {} ms", self.timeout.as_millis())
+            } else {
+                err.to_string()
+            };
+            Error::Ocr(format!("读 OCR 接口的响应时失败：{reason}"))
+        })?;
+        if raw.len() > MAX_BODY {
+            return Err(Error::Ocr(format!(
+                "OCR 接口的响应超过 {MAX_BODY} 字节上限"
+            )));
+        }
+        let (status, body) = split_response_bytes(&raw)?;
         if status != 200 {
             let head: String = body.trim().chars().take(200).collect();
             return Err(Error::Ocr(format!(
@@ -100,6 +121,114 @@ impl HttpOcr {
         }
         Ok(body)
     }
+}
+
+fn remaining(started: Instant, budget: Duration) -> Option<Duration> {
+    let left = budget.saturating_sub(started.elapsed());
+    (!left.is_zero()).then_some(left)
+}
+
+fn is_timeout(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
+/// 解析主机名的全部地址；连接时逐个尝试，不能只取第一个（`localhost` 常常先给 ::1，
+/// 而服务只监听 127.0.0.1）。
+pub(crate) fn resolve_addresses(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    let addresses: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| Error::Ocr(format!("解析 OCR 接口主机名 {host} 失败：{err}")))?
+        .collect();
+    if addresses.is_empty() {
+        return Err(Error::Ocr(format!("OCR 接口主机名 {host} 没有解析出地址")));
+    }
+    Ok(addresses)
+}
+
+fn connect_any(
+    addresses: &[SocketAddr],
+    host: &str,
+    port: u16,
+    started: Instant,
+    budget: Duration,
+) -> Result<TcpStream> {
+    let mut last = "没有可用地址".to_owned();
+    for (index, address) in addresses.iter().enumerate() {
+        let Some(left) = remaining(started, budget) else {
+            last = format!("连接超过总时限 {} ms", budget.as_millis());
+            break;
+        };
+        // 一个解析地址连不上（拒绝或黑洞）时，后面的地址也必须拿到时间片。
+        // Windows 上被拒绝的 connect_timeout 可能用满自己的时间片，若直接给第一个地址
+        // 全部剩余预算，第二个本来可达的地址永远没有机会尝试。
+        let attempts_left = u32::try_from(addresses.len() - index).unwrap_or(1).max(1);
+        let attempt = (left / attempts_left)
+            .max(Duration::from_millis(1))
+            .min(left);
+        match TcpStream::connect_timeout(address, attempt) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                last = if is_timeout(&err) {
+                    format!("连接到 {address} 超时（总时限 {} ms）", budget.as_millis())
+                } else {
+                    format!("{address}：{err}")
+                };
+            }
+        }
+    }
+    Err(Error::Ocr(format!("连不上 OCR 接口 {host}:{port}：{last}")))
+}
+
+fn write_all_before(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    started: Instant,
+    budget: Duration,
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let left = remaining(started, budget)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "超过总时限"))?;
+        stream.set_write_timeout(Some(left))?;
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "连接已关闭，未能写入数据",
+                ));
+            }
+            Ok(written) => data = &data[written..],
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// 最多读到 `MAX_BODY + 1` 字节；多读出的那一个字节只用于判定“超限”，绝不静默截断。
+fn read_limited_before(
+    stream: &mut TcpStream,
+    started: Instant,
+    budget: Duration,
+) -> std::io::Result<Vec<u8>> {
+    let cap = MAX_BODY + 1;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    while raw.len() < cap {
+        let left = remaining(started, budget)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "超过总时限"))?;
+        stream.set_read_timeout(Some(left))?;
+        let room = (cap - raw.len()).min(buf.len());
+        match stream.read(&mut buf[..room]) {
+            Ok(0) => break,
+            Ok(read) => raw.extend_from_slice(&buf[..read]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(raw)
 }
 
 impl OcrEngine for HttpOcr {
@@ -154,21 +283,20 @@ pub fn split_endpoint(url: &str) -> Result<(String, u16, String)> {
     Ok((host, port, path.to_owned()))
 }
 
-/// 解析主机名（`127.0.0.1` 直接过，域名走系统解析）。
-fn resolve(host: &str, port: u16) -> Result<SocketAddr> {
-    (host, port)
-        .to_socket_addrs()
-        .map_err(|err| Error::Ocr(format!("解析 OCR 接口主机名 {host} 失败：{err}")))?
-        .next()
-        .ok_or_else(|| Error::Ocr(format!("OCR 接口主机名 {host} 没有解析出地址")))
-}
-
 /// 把 HTTP 响应拆成状态码与正文。
 pub fn split_response(raw: &str) -> Result<(u16, String)> {
-    let Some(split) = raw.find("\r\n\r\n") else {
+    split_response_bytes(raw.as_bytes())
+}
+
+/// 字节版本：先按 HTTP 线格式拆头、按字节解 chunk，最后才做 UTF-8 解码。
+///
+/// 不能先 `from_utf8_lossy` 再 dechunk：chunk 可以合法地切在 UTF-8 多字节字符中间，
+/// 提前解码会把字符破坏成 U+FFFD，随后按字节长度切 `String` 还可能直接 panic。
+pub fn split_response_bytes(raw: &[u8]) -> Result<(u16, String)> {
+    let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
         return Err(Error::Ocr("OCR 接口的响应不是合法的 HTTP".to_owned()));
     };
-    let (head, body) = (&raw[..split], &raw[split + 4..]);
+    let head = String::from_utf8_lossy(&raw[..split]);
     let status = head
         .lines()
         .next()
@@ -176,34 +304,105 @@ pub fn split_response(raw: &str) -> Result<(u16, String)> {
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| Error::Ocr("OCR 接口的响应里没有状态码".to_owned()))?;
     // 分块传输：小服务一般直接给 Content-Length，但 Python/Flask 也常分块，顺手解开
-    let chunked = head
-        .lines()
-        .skip(1)
-        .any(|line| line.to_ascii_lowercase().starts_with("transfer-encoding:")
-            && line.to_ascii_lowercase().contains("chunked"));
-    let body = if chunked {
-        dechunk(body).ok_or_else(|| Error::Ocr("OCR 接口的响应分块格式不对".to_owned()))?
+    let chunked = head.lines().skip(1).any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && line.to_ascii_lowercase().contains("chunked")
+    });
+    let decoded = if chunked {
+        dechunk_bytes(&raw[split + 4..])
+            .map_err(|why| Error::Ocr(format!("OCR 接口的响应分块格式不对：{why}")))?
     } else {
-        body.to_owned()
+        raw[split + 4..].to_vec()
     };
+    let body = String::from_utf8(decoded)
+        .map_err(|_| Error::Ocr("OCR 接口的响应正文不是合法的 UTF-8".to_owned()))?;
     Ok((status, body))
 }
 
-/// 解开 HTTP/1.1 的分块编码；格式不对时返回 `None`。
-fn dechunk(body: &str) -> Option<String> {
-    let mut out = String::new();
+fn find_crlf(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(2).position(|window| window == b"\r\n")
+}
+
+fn parse_chunk_size(line: &[u8]) -> Option<usize> {
+    let size_part = line.split(|byte| *byte == b';').next()?;
+    let text = std::str::from_utf8(size_part).ok()?.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    usize::from_str_radix(text, 16).ok()
+}
+
+fn is_token(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+    )
+}
+
+/// trailer 行至少必须是合法的 `field-name: field-value`，不能是任意垃圾/裸换行。
+fn is_valid_trailer_line(line: &[u8]) -> bool {
+    let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+        return false;
+    };
+    colon > 0
+        && line[..colon].iter().all(|byte| is_token(*byte))
+        && line[colon + 1..]
+            .iter()
+            .all(|byte| *byte == b'\t' || (*byte >= 0x20 && *byte != 0x7f))
+}
+
+/// 按字节解开 HTTP/1.1 分块编码；严格校验每块后的 CRLF、终止块以及 trailer 结尾。
+fn dechunk_bytes(body: &[u8]) -> std::result::Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
     let mut rest = body;
     loop {
-        let (size_line, tail) = rest.split_once("\r\n")?;
-        let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
+        let line_end = find_crlf(rest).ok_or("chunk 大小行没有以 CRLF 结尾")?;
+        let size_line = &rest[..line_end];
+        let size = parse_chunk_size(size_line).ok_or("chunk 大小不是合法的十六进制数")?;
+        rest = &rest[line_end + 2..];
         if size == 0 {
-            return Some(out);
+            loop {
+                let trailer_end = find_crlf(rest).ok_or("chunk trailer 没有以 CRLF 结尾")?;
+                let line = &rest[..trailer_end];
+                rest = &rest[trailer_end + 2..];
+                if line.is_empty() {
+                    break;
+                }
+                if !is_valid_trailer_line(line) {
+                    return Err("chunk trailer 不是合法的 HTTP 头字段");
+                }
+            }
+            if !rest.is_empty() {
+                return Err("chunk 终止符之后还有多余字节");
+            }
+            return Ok(out);
         }
-        if tail.len() < size {
-            return None;
+        let needed = size.checked_add(2).ok_or("chunk 大小溢出")?;
+        if rest.len() < needed {
+            return Err("chunk 数据不完整或缺少结尾 CRLF");
         }
-        out.push_str(&tail[..size]);
-        rest = tail[size..].strip_prefix("\r\n").unwrap_or(&tail[size..]);
+        let (data, tail) = rest.split_at(size);
+        if &tail[..2] != b"\r\n" {
+            return Err("chunk 数据之后缺少 CRLF");
+        }
+        out.extend_from_slice(data);
+        rest = &tail[2..];
     }
 }
 
@@ -249,7 +448,23 @@ pub fn base64_encode(bytes: &[u8]) -> String {
 /// 兼容两种箱子写法：`[text, score, [[x,y] × 4]]`（PaddleOCR 原样）与把四个点摊平在
 /// 后面的 `[text, score, [x,y], [x,y], [x,y], [x,y]]`（有些封装会这么给）。
 pub fn parse_paddle_response(body: &str, min_score: f32) -> Result<OcrResult> {
-    let root = json::parse(body).map_err(|err| Error::Ocr(format!("OCR 接口返回的不是 JSON：{err}")))?;
+    let root =
+        json::parse(body).map_err(|err| Error::Ocr(format!("OCR 接口返回的不是 JSON：{err}")))?;
+    validate_paddle_status(&root)?;
+    let items = paddle_result_items(&root)?;
+    let blocks = items
+        .iter()
+        .filter_map(|item| parse_paddle_block(item, min_score))
+        .collect();
+    Ok(OcrResult {
+        blocks,
+        elapsed_ms: 0,
+    }
+    .in_reading_order())
+}
+
+/// 校验 PaddleOCR hubserving 的状态字段；非 `000` 转成带服务端原因的 `Error::Ocr`。
+fn validate_paddle_status(root: &json::Json) -> Result<()> {
     if let Some(status) = root.get("status").and_then(json::Json::as_str)
         && status != "000"
     {
@@ -257,66 +472,69 @@ pub fn parse_paddle_response(body: &str, min_score: f32) -> Result<OcrResult> {
             .get("msg")
             .and_then(json::Json::as_str)
             .unwrap_or("服务端没有给出原因");
-        return Err(Error::Ocr(format!("OCR 服务返回失败（{status}）：{message}")));
+        return Err(Error::Ocr(format!(
+            "OCR 服务返回失败（{status}）：{message}"
+        )));
     }
-    let items = root
-        .get("results")
+    Ok(())
+}
+
+/// 取出响应中的 `results[0]` 文本项数组；形状不符返回 `Error::Ocr`。
+fn paddle_result_items(root: &json::Json) -> Result<&[json::Json]> {
+    root.get("results")
         .and_then(json::Json::as_array)
         .and_then(|outer| outer.first())
         .and_then(json::Json::as_array)
         .ok_or_else(|| {
-            Error::Ocr("OCR 接口的响应里没有 results[0] 数组（期望 PaddleOCR hubserving 形状）".to_owned())
-        })?;
+            Error::Ocr(
+                "OCR 接口的响应里没有 results[0] 数组（期望 PaddleOCR hubserving 形状）".to_owned(),
+            )
+        })
+}
 
-    let mut blocks = Vec::new();
-    for item in items {
-        let Some(entry) = item.as_array() else {
+/// 解析一个 `[text, score, corners...]` 项；置信度不足、文本为空或四边形不足 4 点返回 None。
+fn parse_paddle_block(item: &json::Json, min_score: f32) -> Option<TextBlock> {
+    let entry = item.as_array()?;
+    let text = entry
+        .first()
+        .and_then(json::Json::as_str)
+        .unwrap_or_default()
+        .trim();
+    let score = entry.get(1).and_then(json::Json::as_f64).unwrap_or(0.0) as f32;
+    if text.is_empty() || score < min_score {
+        return None;
+    }
+    let quad = parse_paddle_quad(entry)?;
+    Some(TextBlock::from_quad(quad, text.to_owned(), score))
+}
+
+/// 读取四角坐标；兼容嵌套 `[[x,y] × 4]` 与摊平的 `[x,y] × 4` 两种写法。
+fn parse_paddle_quad(entry: &[json::Json]) -> Option<[Point; 4]> {
+    let corners: Vec<&json::Json> = match entry.get(2).and_then(json::Json::as_array) {
+        Some(points) if points.first().is_some_and(|p| p.as_array().is_some()) => {
+            points.iter().collect()
+        }
+        _ => entry.iter().skip(2).collect(),
+    };
+    let mut quad = [Point::ZERO; 4];
+    let mut found = 0;
+    for corner in corners {
+        if found == 4 {
+            break;
+        }
+        let Some(pair) = corner.as_array() else {
             continue;
         };
-        let text = entry
-            .first()
-            .and_then(json::Json::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let score = entry.get(1).and_then(json::Json::as_f64).unwrap_or(0.0) as f32;
-        if text.is_empty() || score < min_score {
+        let (Some(x), Some(y)) = (
+            pair.first().and_then(json::Json::as_f64),
+            pair.get(1).and_then(json::Json::as_f64),
+        ) else {
             continue;
-        }
-        let corners: Vec<&json::Json> = match entry.get(2).and_then(json::Json::as_array) {
-            Some(points) if points.first().is_some_and(|p| p.as_array().is_some()) => {
-                points.iter().collect()
-            }
-            _ => entry.iter().skip(2).collect(),
         };
-        let mut quad = [Point::ZERO; 4];
-        let mut found = 0;
-        for corner in corners {
-            if found == 4 {
-                break;
-            }
-            let Some(pair) = corner.as_array() else {
-                continue;
-            };
-            let (Some(x), Some(y)) = (
-                pair.first().and_then(json::Json::as_f64),
-                pair.get(1).and_then(json::Json::as_f64),
-            ) else {
-                continue;
-            };
-            quad[found] = Point::new(x.round() as i32, y.round() as i32);
-            found += 1;
-        }
-        if found < 4 {
-            continue;
-        }
-        blocks.push(TextBlock::from_quad(quad, text, score));
+        quad[found] = Point::new(x.round() as i32, y.round() as i32);
+        found += 1;
     }
-    Ok(OcrResult {
-        blocks,
-        elapsed_ms: 0,
-    }
-    .in_reading_order())
+    (found == 4).then_some(quad)
 }
 
 #[cfg(test)]
@@ -385,20 +603,30 @@ mod tests {
         );
         assert_eq!(
             split_endpoint("http://192.168.1.9:8866/predict/ocr_system").expect("split"),
-            ("192.168.1.9".to_owned(), 8866, "/predict/ocr_system".to_owned())
+            (
+                "192.168.1.9".to_owned(),
+                8866,
+                "/predict/ocr_system".to_owned()
+            )
         );
         // https 必须给出明确理由，而不是握手失败
         let err = split_endpoint("https://example.com/ocr").expect_err("https");
         assert!(err.to_string().contains("http"), "{err}");
         assert!(split_endpoint("127.0.0.1:8866").is_err(), "缺协议头要报错");
-        assert!(split_endpoint("http://host:notaport/ocr").is_err(), "端口要能解析");
+        assert!(
+            split_endpoint("http://host:notaport/ocr").is_err(),
+            "端口要能解析"
+        );
     }
 
     #[test]
     fn multipart_body_carries_the_field_and_the_payload() {
         let body = multipart_body("BOUND", "image", "QUJD");
         assert!(body.starts_with("--BOUND\r\n"), "{body}");
-        assert!(body.contains("Content-Disposition: form-data; name=\"image\""), "{body}");
+        assert!(
+            body.contains("Content-Disposition: form-data; name=\"image\""),
+            "{body}"
+        );
         assert!(body.contains("\r\n\r\nQUJD\r\n"), "{body}");
         assert!(body.ends_with("--BOUND--\r\n"), "{body}");
     }
@@ -429,22 +657,149 @@ mod tests {
         assert!(err.to_string().contains("image decode error"), "{err}");
 
         let wrong = r#"{"hello":"world"}"#;
-        assert!(parse_paddle_response(wrong, 0.0).is_err(), "没有 results 要报错");
-        assert!(parse_paddle_response("<html>500</html>", 0.0).is_err(), "不是 JSON 要报错");
+        assert!(
+            parse_paddle_response(wrong, 0.0).is_err(),
+            "没有 results 要报错"
+        );
+        assert!(
+            parse_paddle_response("<html>500</html>", 0.0).is_err(),
+            "不是 JSON 要报错"
+        );
     }
 
     #[test]
     fn response_splitting_handles_chunked_bodies() {
         let plain = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
-        assert_eq!(split_response(plain).expect("plain"), (200, "{}".to_owned()));
+        assert_eq!(
+            split_response(plain).expect("plain"),
+            (200, "{}".to_owned())
+        );
 
-        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n";
+        let chunked =
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n";
         assert_eq!(
             split_response(chunked).expect("chunked"),
             (200, "{\"a\":1}".to_owned())
         );
 
         assert!(split_response("not http at all").is_err());
+    }
+
+    #[test]
+    fn chunked_utf8_is_reassembled_as_bytes_before_decoding() {
+        let body = r#"{"status":"000","results":[[["中文",0.99,[[0,0],[10,0],[10,10],[0,10]]]]]}"#;
+        // 每 1 字节一个 chunk：中文字符的 UTF-8 字节必然被 chunk 边界切开。
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for byte in body.as_bytes() {
+            raw.extend_from_slice(b"1\r\n");
+            raw.push(*byte);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"0\r\nX-Trailer: ok\r\n\r\n");
+
+        let (status, text) = split_response_bytes(&raw).expect("合法分块必须能还原中文");
+        assert_eq!(status, 200);
+        assert_eq!(text, body);
+        let result = parse_paddle_response(&text, 0.0).expect("还原后的 JSON 应可解析");
+        assert_eq!(result.blocks[0].text, "中文");
+    }
+
+    #[test]
+    fn chunked_framing_and_trailers_are_validated() {
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let with = |tail: &[u8]| {
+            let mut raw = head.to_vec();
+            raw.extend_from_slice(tail);
+            raw
+        };
+        // chunk 数据后必须是 CRLF，不能是任意分隔符。
+        assert!(split_response_bytes(&with(b"3\r\nabcX\r\n0\r\n\r\n")).is_err());
+        // trailer 必须是合法头字段。
+        assert!(split_response_bytes(&with(b"3\r\nabc\r\n0\r\nBad Trailer\r\n\r\n")).is_err());
+        // trailer 段必须由空行收尾。
+        assert!(split_response_bytes(&with(b"3\r\nabc\r\n0\r\nX-Trailer: ok\r\n")).is_err());
+        // 终止符后不能还有被静默忽略的数据。
+        assert!(split_response_bytes(&with(b"3\r\nabc\r\n0\r\n\r\nEXTRA")).is_err());
+        // 合法扩展/Trailer 通过。
+        assert_eq!(
+            split_response_bytes(&with(b"3;name=value\r\nabc\r\n0\r\nX-Trailer: ok\r\n\r\n"))
+                .expect("合法 chunk 扩展与 trailer"),
+            (200, "abc".to_owned())
+        );
+    }
+
+    #[test]
+    fn connect_any_tries_all_resolved_addresses() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind good");
+        let good = listener.local_addr().expect("good addr");
+        let dead = TcpListener::bind("127.0.0.1:0").expect("bind dead");
+        let dead_addr = dead.local_addr().expect("dead addr");
+        drop(dead);
+
+        let stream = connect_any(
+            &[dead_addr, good],
+            "localhost",
+            good.port(),
+            Instant::now(),
+            Duration::from_secs(2),
+        )
+        .expect("第一个地址拒绝后应尝试第二个可达地址");
+        assert_eq!(stream.peer_addr().expect("peer"), good);
+    }
+
+    #[test]
+    fn an_oversized_response_is_an_explicit_error_not_truncated_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            // 不读走请求就关闭会在 Windows 上向客户端发 RST，并可能丢掉已入接收队列的
+            // 响应数据；真实 HTTP 服务都会先读请求。这里必须让测试服务器忠实一点。
+            let _ = read_request(&mut stream);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                MAX_BODY + 1
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&vec![b' '; MAX_BODY + 1]);
+        });
+        let engine = HttpOcr::new(format!("http://127.0.0.1:{port}/ocr"));
+        let err = engine.recognize(&frame()).expect_err("超过上限必须报错");
+        let text = err.to_string();
+        assert!(text.contains("超过") && text.contains("上限"), "{text}");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn slow_drip_response_hits_the_total_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            if stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .is_err()
+            {
+                return;
+            }
+            for _ in 0..40 {
+                if stream.write_all(b"1\r\n{\r\n").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let mut engine = HttpOcr::new(format!("http://127.0.0.1:{port}/ocr"));
+        engine.timeout = Duration::from_millis(120);
+        let started = Instant::now();
+        let err = engine.recognize(&frame()).expect_err("慢滴响应必须超时");
+        let elapsed = started.elapsed();
+        assert!(err.to_string().contains("总时限"), "{err}");
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "总时限 120ms 的请求耗时 {elapsed:?}，说明单次超时被不断重置"
+        );
+        server.join().expect("server");
     }
 
     /// 真发一次请求：本机起一个假服务端，断言请求里带着这张图的 base64、响应能读回来。
@@ -474,7 +829,10 @@ mod tests {
 
         let request = server.join().expect("join");
         assert!(request.starts_with("POST /ocr HTTP/1.1\r\n"), "{request}");
-        assert!(request.contains("Content-Type: multipart/form-data; boundary="), "{request}");
+        assert!(
+            request.contains("Content-Type: multipart/form-data; boundary="),
+            "{request}"
+        );
         assert!(request.contains("name=\"image\""), "{request}");
         assert!(
             request.contains(&base64_encode(&png)),

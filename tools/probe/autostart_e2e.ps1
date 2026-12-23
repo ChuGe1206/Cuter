@@ -75,7 +75,7 @@ if (Test-Path $configPath) { Copy-Item $configPath $configBackup -Force }
 trap {
     Write-Host "FAILED: $($_.Exception.Message)"
     Get-Process cuter -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    # 收尾必须自己拼路径：脚本前半段抛错时上面的变量可能还没赋值。
+    # Build cleanup paths here: when the script throws early, variables above may be unset.
     $cfg = Join-Path $env:APPDATA 'Cuter\config.toml'
     if ($configBackup -and (Test-Path $configBackup)) { Copy-Item $configBackup $cfg -Force }
     $bk = Join-Path ([System.IO.Path]::GetTempPath()) 'cuter-autostart-backup.txt'
@@ -116,7 +116,7 @@ engine = "disabled"
 # (killing instead of closing on purpose: we want to observe what STARTUP did, not what
 # a graceful exit might do).
 #
-# ⚠️ Four guards, all learned the hard way ("the app never ran" masquerades as
+# Four guards, all learned the hard way ("the app never ran" masquerades as
 # "the app ran and did nothing", and case A passes either way):
 #   1. refuse to start when another instance exists - the single-instance guard would
 #      hand our start over to it, our process would just exit, and nothing would be logged;

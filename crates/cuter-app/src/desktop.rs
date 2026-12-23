@@ -40,12 +40,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-};
-use tray_icon::{
-    MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use cuter_core::config::HotkeyConfig;
 use cuter_core::frame::Frame;
@@ -131,7 +127,9 @@ unsafe extern "system" fn overlay_wndproc(
 /// 所以不动样式，只换窗口过程。返回是否真的换过（窗口还没建出来时是 false）。
 #[cfg(windows)]
 fn own_hit_test(hwnd: windows::Win32::Foundation::HWND) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_WNDPROC, GetWindowLongPtrW, SetWindowLongPtrW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_WNDPROC, GetWindowLongPtrW, SetWindowLongPtrW,
+    };
 
     // SAFETY: 只查询/改写这个窗口的窗口过程，句柄来自我们自己的窗口枚举。
     let old = unsafe { GetWindowLongPtrW(hwnd, GWL_WNDPROC) };
@@ -145,6 +143,27 @@ fn own_hit_test(hwnd: windows::Win32::Foundation::HWND) -> bool {
     unsafe { SetWindowLongPtrW(hwnd, GWL_WNDPROC, ours) };
     true
 }
+/// 根窗口借用为遮罩时需要的 Win32 层级目标（代替 bool 位置参数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowLayer {
+    Normal,
+    TopMost,
+}
+
+/// 根窗口显示/隐藏意图（代替 bool 位置参数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowVisibility {
+    Hidden,
+    Visible,
+}
+
+/// DWM cloak 状态（代替 bool 位置参数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloakState {
+    Cloaked,
+    Uncloaked,
+}
+
 impl UiWake {
     #[must_use]
     pub fn new() -> Self {
@@ -263,102 +282,317 @@ impl UiWake {
         }
     }
 
+    /// 直接把这个标题的顶层窗口拉到前台并交给键盘焦点。
+    ///
+    /// 参考 sniplite：遮罩第一次画完后，eframe 的 `ViewportCommand::Focus` 可能恰好和
+    /// 排队输入/前台锁竞争；在首帧之后用 Win32 再确认一次更可靠。只查自己的窗口标题，
+    /// 找不到（已关闭/还没建）时返回 false，调用方不需要等。
+    #[must_use]
+    pub fn focus_window(title: &str) -> bool {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+            use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+            let Some(hwnd) = Self::find_visible_window(title) else {
+                return false;
+            };
+            // SAFETY: hwnd 来自本进程、刚枚举到的有效顶层窗口；失败只意味着前台锁不允许。
+            unsafe {
+                let foreground = SetForegroundWindow(hwnd).as_bool();
+                let _ = SetFocus(Some(hwnd));
+                foreground
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = title;
+            false
+        }
+    }
+
+    /// 恢复 [`Self::take_over_hit_test`] 换掉的原始 WndProc。
+    ///
+    /// 根窗口借用为遮罩时也必须摘掉 `HTCAPTION/HTTOP` 命中，否则从屏幕上沿拖动会变
+    /// 成移动窗口；遮罩结束必须还原，否则设置窗口的自定义拖动/八向缩放会坏掉。
+    pub fn restore_hit_test(raw: isize) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{GWL_WNDPROC, SetWindowLongPtrW};
+            if raw == 0 {
+                return;
+            }
+            let old = OVERLAY_OLD_PROC.swap(0, Ordering::Relaxed);
+            if old == 0 {
+                return;
+            }
+            // SAFETY: old 是 own_hit_test 保存的 winit 原始 WndProc，窗口仍属于本进程。
+            unsafe {
+                SetWindowLongPtrW(HWND(raw as *mut core::ffi::c_void), GWL_WNDPROC, old);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = raw;
+        }
+    }
+
     /// 在本进程的顶层窗口里找标题匹配且**可见**的那一个。
-///
-/// 只按标题 + 进程 id 匹配：我们自己的窗口标题是自己定的（"Cuter 截图" / "Cuter 贴图" / …），
-/// 不会和别的程序撞。枚举顶层窗口在真实桌面上约 1 ms（见 HANDOFF 第 7 节），
-/// 而它只在"截图前等自己窗口消失"这条路上被调用，代价可以接受。
-#[cfg(windows)]
-fn find_visible_window(title: &str) -> Option<windows::Win32::Foundation::HWND> {
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    };
-    use windows::core::BOOL;
+    ///
+    /// 只按标题 + 进程 id 匹配：我们自己的窗口标题是自己定的（"Cuter 截图" / "Cuter 贴图" / …），
+    /// 不会和别的程序撞。枚举顶层窗口在真实桌面上约 1 ms（见 HANDOFF 第 7 节），
+    /// 而它只在"截图前等自己窗口消失"这条路上被调用，代价可以接受。
+    #[cfg(windows)]
+    fn find_visible_window(title: &str) -> Option<windows::Win32::Foundation::HWND> {
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+            IsWindowVisible,
+        };
+        use windows::core::BOOL;
 
-    struct Search<'a> {
-        title: &'a str,
-        pid: u32,
-        found: Option<HWND>,
+        struct Search<'a> {
+            title: &'a str,
+            pid: u32,
+            found: Option<HWND>,
+        }
+
+        unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: lparam 是调用方传进来的 `&mut Search`，在整个枚举期间都活着。
+            let search = unsafe { &mut *(lparam.0 as *mut Search<'_>) };
+            let mut pid = 0u32;
+            // SAFETY: 只是查询这个窗口的进程 id。
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid != search.pid {
+                return BOOL(1);
+            }
+            // SAFETY: 窗口存活时查询可见性是安全的。
+            if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+                return BOOL(1);
+            }
+            // SAFETY: 先问长度再取文本，缓冲区按长度分配。
+            let len = unsafe { GetWindowTextLengthW(hwnd) };
+            if len <= 0 {
+                return BOOL(1);
+            }
+            let mut buffer = vec![0u16; len as usize + 1];
+            // SAFETY: 缓冲区长度是 len + 1，GetWindowTextW 最多写入这么多个 u16。
+            let written = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+            if written <= 0 {
+                return BOOL(1);
+            }
+            let text = String::from_utf16_lossy(&buffer[..written as usize]);
+            if text == search.title {
+                search.found = Some(hwnd);
+                return BOOL(0); // 找到了，停止枚举
+            }
+            BOOL(1)
+        }
+
+        let mut search = Search {
+            title,
+            pid: std::process::id(),
+            found: None,
+        };
+        // SAFETY: 回调只读 `search`，且 `search` 在调用期间一直有效。
+        let _ = unsafe {
+            EnumWindows(
+                Some(callback),
+                LPARAM((&raw mut search).cast::<core::ffi::c_void>() as isize),
+            )
+        };
+        search.found
     }
 
-    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: lparam 是调用方传进来的 `&mut Search`，在整个枚举期间都活着。
-        let search = unsafe { &mut *(lparam.0 as *mut Search<'_>) };
-        let mut pid = 0u32;
-        // SAFETY: 只是查询这个窗口的进程 id。
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid != search.pid {
-            return BOOL(1);
+    /// 这个窗口的矩形是否与虚拟桌面有交集（物理像素；我们的进程是 per-monitor-DPI 感知的，
+    /// 所以 `GetWindowRect` 给的直接就是物理像素，与截图坐标系一致）。
+    #[cfg(windows)]
+    fn window_intersects_desktop(hwnd: windows::Win32::Foundation::HWND) -> bool {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, GetWindowRect, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        };
+
+        let mut rect = RECT::default();
+        // SAFETY: 只是查询这个窗口的矩形。
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            // 查不到就当作"还在桌面上"：宁可多等一会儿，也不要把自己的窗口截进图里
+            return true;
         }
-        // SAFETY: 窗口存活时查询可见性是安全的。
-        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
-            return BOOL(1);
-        }
-        // SAFETY: 先问长度再取文本，缓冲区按长度分配。
-        let len = unsafe { GetWindowTextLengthW(hwnd) };
-        if len <= 0 {
-            return BOOL(1);
-        }
-        let mut buffer = vec![0u16; len as usize + 1];
-        // SAFETY: 缓冲区长度是 len + 1，GetWindowTextW 最多写入这么多个 u16。
-        let written = unsafe { GetWindowTextW(hwnd, &mut buffer) };
-        if written <= 0 {
-            return BOOL(1);
-        }
-        let text = String::from_utf16_lossy(&buffer[..written as usize]);
-        if text == search.title {
-            search.found = Some(hwnd);
-            return BOOL(0); // 找到了，停止枚举
-        }
-        BOOL(1)
+        // SAFETY: `GetSystemMetrics` 只读系统度量。
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        rect.left < vx + vw && rect.right > vx && rect.top < vy + vh && rect.bottom > vy
     }
 
-    let mut search = Search {
-        title,
-        pid: std::process::id(),
-        found: None,
-    };
-    // SAFETY: 回调只读 `search`，且 `search` 在调用期间一直有效。
-    let _ = unsafe {
-        EnumWindows(
-            Some(callback),
-            LPARAM((&raw mut search).cast::<core::ffi::c_void>() as isize),
-        )
-    };
-    search.found
-}
-
-/// 这个窗口的矩形是否与虚拟桌面有交集（物理像素；我们的进程是 per-monitor-DPI 感知的，
-/// 所以 `GetWindowRect` 给的直接就是物理像素，与截图坐标系一致）。
-#[cfg(windows)]
-fn window_intersects_desktop(hwnd: windows::Win32::Foundation::HWND) -> bool {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, GetWindowRect, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
-    };
-
-    let mut rect = RECT::default();
-    // SAFETY: 只是查询这个窗口的矩形。
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
-        // 查不到就当作"还在桌面上"：宁可多等一会儿，也不要把自己的窗口截进图里
-        return true;
+    /// 读取一个顶层窗口的外框（物理像素，per-monitor-DPI 感知坐标）。
+    #[cfg(windows)]
+    #[must_use]
+    pub(crate) fn window_rect(raw: isize) -> Option<cuter_core::geom::Rect> {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        if raw == 0 {
+            return None;
+        }
+        let mut rect = RECT::default();
+        // SAFETY: raw 来自本进程已经记录的根 HWND；查询失败返回 None。
+        if unsafe { GetWindowRect(HWND(raw as *mut core::ffi::c_void), &mut rect) }.is_err() {
+            return None;
+        }
+        let w = (rect.right - rect.left).max(1) as u32;
+        let h = (rect.bottom - rect.top).max(1) as u32;
+        Some(cuter_core::geom::Rect::new(rect.left, rect.top, w, h))
     }
-    // SAFETY: `GetSystemMetrics` 只读系统度量。
-    let (vx, vy, vw, vh) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        )
-    };
-    rect.left < vx + vw && rect.right > vx && rect.top < vy + vh && rect.bottom > vy
-}
 
-/// 记下根窗口句柄。读的是 eframe 缓存好的值，每帧调用也无所谓。
-    pub fn remember_window(&self, frame: &eframe::Frame) {        #[cfg(windows)]
+    /// 非 Windows：没有可借用的原生窗口几何。
+    #[cfg(not(windows))]
+    #[must_use]
+    pub(crate) fn window_rect(_raw: isize) -> Option<cuter_core::geom::Rect> {
+        None
+    }
+
+    /// 用 Win32 直接设置窗口物理几何与 topmost（不改变可见性）。
+    ///
+    /// root-as-overlay 在窗口已经隐藏/cloaked 时调用，因此无可见 resize 闪烁；不使用
+    /// eframe 的 `ViewportCommand::InnerSize/OuterPosition`（那些单位是 egui 点，在
+    /// `set_pixels_per_point(1.0)` 延迟生效的首个 pass 最容易出错，CUTER-037 即此）。
+    #[cfg(windows)]
+    #[must_use]
+    pub(crate) fn set_window_rect(
+        raw: isize,
+        bounds: cuter_core::geom::Rect,
+        layer: WindowLayer,
+    ) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SetWindowPos,
+        };
+        if raw == 0 {
+            return false;
+        }
+        let after = match layer {
+            WindowLayer::TopMost => HWND_TOPMOST,
+            WindowLayer::Normal => HWND_NOTOPMOST,
+        };
+        // SAFETY: raw 是当前进程的有效顶层 HWND；SWP_NOACTIVATE 不抢前台。
+        unsafe {
+            SetWindowPos(
+                HWND(raw as *mut core::ffi::c_void),
+                Some(after),
+                bounds.x,
+                bounds.y,
+                bounds.w as i32,
+                bounds.h as i32,
+                SWP_NOACTIVATE,
+            )
+        }
+        .is_ok()
+    }
+
+    /// 非 Windows：不提供 root-as-overlay 原生窗口路径。
+    #[cfg(not(windows))]
+    #[must_use]
+    pub(crate) fn set_window_rect(
+        _raw: isize,
+        _bounds: cuter_core::geom::Rect,
+        _layer: WindowLayer,
+    ) -> bool {
+        false
+    }
+
+    /// 显示/隐藏一个顶层窗口（显示时不激活；需要焦点由 [`UiWake::focus_window`] 再确认）。
+    #[cfg(windows)]
+    #[must_use]
+    pub(crate) fn show_window(raw: isize, visibility: WindowVisibility) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+        if raw == 0 {
+            return false;
+        }
+        let cmd = match visibility {
+            WindowVisibility::Visible => SW_SHOWNOACTIVATE,
+            WindowVisibility::Hidden => SW_HIDE,
+        };
+        // SAFETY: raw 是本进程有效 HWND；失败只会影响可见性，返回 false 让调用方重试。
+        let _ = unsafe { ShowWindow(HWND(raw as *mut core::ffi::c_void), cmd) };
+        true
+    }
+
+    /// 非 Windows。
+    #[cfg(not(windows))]
+    #[must_use]
+    pub(crate) fn show_window(_raw: isize, _visibility: WindowVisibility) -> bool {
+        false
+    }
+
+    /// 给窗口改标题（遮罩期间标题必须是 `Cuter 截图`，这样 `window_with_title_visible` 与
+    /// 焦点确认/命中测试都还能按既有约定找到它）。
+    #[cfg(windows)]
+    #[must_use]
+    pub(crate) fn set_window_title(raw: isize, title: &str) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+        use windows::core::PCWSTR;
+        if raw == 0 {
+            return false;
+        }
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: wide 以 NUL 结尾并活得比调用长。
+        unsafe { SetWindowTextW(HWND(raw as *mut core::ffi::c_void), PCWSTR(wide.as_ptr())) }
+            .is_ok()
+    }
+
+    /// 非 Windows。
+    #[cfg(not(windows))]
+    #[must_use]
+    pub(crate) fn set_window_title(_raw: isize, _title: &str) -> bool {
+        false
+    }
+
+    /// DWM cloak：窗口继续接收绘制/事件但完全不被合成显示；首帧画完后取消 cloak。
+    #[cfg(windows)]
+    #[must_use]
+    pub(crate) fn cloak_window(raw: isize, state: CloakState) -> bool {
+        use std::mem::size_of;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+        use windows::core::BOOL;
+        if raw == 0 {
+            return false;
+        }
+        let value = BOOL(match state {
+            CloakState::Cloaked => 1,
+            CloakState::Uncloaked => 0,
+        });
+        // SAFETY: 传的是 BOOL 的地址和准确大小；失败只表示系统不支持 cloak。
+        unsafe {
+            DwmSetWindowAttribute(
+                HWND(raw as *mut core::ffi::c_void),
+                DWMWA_CLOAK,
+                (&raw const value).cast(),
+                size_of::<BOOL>() as u32,
+            )
+        }
+        .is_ok()
+    }
+
+    /// 非 Windows。
+    #[cfg(not(windows))]
+    #[must_use]
+    pub(crate) fn cloak_window(_raw: isize, _state: CloakState) -> bool {
+        false
+    }
+
+    /// 记下根窗口句柄。读的是 eframe 缓存好的值，每帧调用也无所谓。
+    pub fn remember_window(&self, frame: &eframe::Frame) {
+        #[cfg(windows)]
         {
             use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
             if let Ok(handle) = frame.window_handle()
@@ -538,7 +772,8 @@ impl Hotkeys {
     ///
     /// `ctx` 只用来在事件到达时唤醒 UI；本类型不认识 egui 的其余部分。
     pub fn new(ctx: &egui::Context, wake: UiWake) -> Result<Self, String> {
-        let manager = GlobalHotKeyManager::new().map_err(|e| fill!(tr!("热键管理器初始化失败：{}"), e))?;
+        let manager =
+            GlobalHotKeyManager::new().map_err(|e| fill!(tr!("热键管理器初始化失败：{}"), e))?;
 
         let (tx, rx) = channel();
         let table = Arc::new(Mutex::new(Vec::new()));
@@ -595,7 +830,11 @@ impl Hotkeys {
                     match self.manager.register(hotkey) {
                         Ok(()) => self.registered.push((id, hotkey, command)),
                         Err(err) => {
-                            let reason = fill!(tr!("热键「{}」注册失败（可能被其它程序占用）：{}"), spec, err);
+                            let reason = fill!(
+                                tr!("热键「{}」注册失败（可能被其它程序占用）：{}"),
+                                spec,
+                                err
+                            );
                             log::warn!("{reason}");
                             warnings.push(reason.clone());
                             self.failures.push((spec.to_owned(), reason));
@@ -664,7 +903,8 @@ pub fn parse_hotkey(input: &str) -> Result<HotKey, String> {
                 if code.is_some() {
                     return Err(fill!(tr!("出现了多个主键（{}）"), other));
                 }
-                code = Some(parse_code(other).ok_or_else(|| fill!(tr!("无法识别的按键：{}"), other))?);
+                code =
+                    Some(parse_code(other).ok_or_else(|| fill!(tr!("无法识别的按键：{}"), other))?);
             }
         }
     }
@@ -842,13 +1082,7 @@ pub fn entry_targets(entry: &str, exe: &std::path::Path) -> bool {
 
 /// 读回自启项；不存在时返回 `None`。
 pub fn autostart_entry() -> Option<String> {
-    platform::autostart_read(AUTOSTART_VALUE)
-}
-
-/// 写入（`enabled = true`）或删除（`false`）自启项。
-pub fn set_autostart(enabled: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| fill!(tr!("取不到自身路径：{}"), e))?;
-    platform::autostart_write(AUTOSTART_VALUE, enabled.then(|| autostart_command(&exe)))
+    platform::autostart_read(AUTOSTART_VALUE).ok().flatten()
 }
 
 /// 启动时的对账：让注册表与配置一致，但**不越权**。
@@ -856,28 +1090,53 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 /// * 配置说开 → 把值写成当前 exe（用户把文件夹搬走之后也能自愈）；
 /// * 配置说关 → **只删指向本 exe 的那一条**，别人的自启项一根汗毛都不动。
 pub fn reconcile_autostart(enabled: bool) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let current = autostart_entry();
+    if let Err(err) = reconcile_autostart_checked(enabled) {
+        log::warn!("{err}");
+    }
+}
+
+/// 启动时对账的严格版本：任何读取、写入或写后校验失败都返回错误。
+///
+/// GUI 启动路径只需要尽力而为（[`reconcile_autostart`] 会记录错误后继续启动）；
+/// 安装器/卸载器调用的无界面路径必须根据返回值决定退出码，并在失败时回滚配置。
+pub fn reconcile_autostart_checked(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| fill!(tr!("取不到自身路径：{}"), e))?;
+    let current = platform::autostart_read(AUTOSTART_VALUE)?;
+
     if enabled {
         let want = autostart_command(&exe);
         if current.as_deref() != Some(want.as_str()) {
-            match set_autostart(true) {
-                Ok(()) => log::info!("已写入开机自启：{want}"),
-                Err(err) => log::warn!("写入开机自启失败：{err}"),
-            }
+            platform::autostart_write(AUTOSTART_VALUE, Some(want.clone()))?;
+            log::info!("已写入开机自启：{want}");
         }
-    } else if current.as_deref().is_some_and(|entry| entry_targets(entry, &exe))
-        && let Err(err) = set_autostart(false)
+    } else if current
+        .as_deref()
+        .is_some_and(|entry| entry_targets(entry, &exe))
     {
-        log::warn!("删除开机自启失败：{err}");
+        platform::autostart_write(AUTOSTART_VALUE, None)?;
+        log::info!("已删除指向当前程序的开机自启项");
     }
+
+    // 写注册表成功不等于目标状态已经成立：必须回读并按完整命令精确校验，
+    // 而不是只判断“存在某个 Cuter 值”。
+    let after = platform::autostart_read(AUTOSTART_VALUE)?;
+    if enabled {
+        let want = autostart_command(&exe);
+        if after.as_deref() != Some(want.as_str()) {
+            return Err(match after {
+                Some(command) => fill!(tr!("写入后校验开机自启失败：注册表仍指向 {}"), command),
+                None => "写入后校验开机自启失败：注册表中没有自启项".to_owned(),
+            });
+        }
+    } else if let Some(entry) = after.as_deref().filter(|entry| entry_targets(entry, &exe)) {
+        return Err(fill!(tr!("删除后校验开机自启失败：注册表项仍为 {}"), entry));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
 mod platform {
-    use windows::Win32::Foundation::WIN32_ERROR;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, WIN32_ERROR};
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
@@ -888,46 +1147,77 @@ mod platform {
     /// 自启项所在的位置。
     const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
-    /// 读回一个 REG_SZ 值。
-    pub(super) fn autostart_read(name: &str) -> Option<String> {
+    /// 读回一个 REG_SZ 值。值不存在返回 `Ok(None)`；读取失败返回 `Err`，
+    /// 供需要严格校验的调用方区分“没有这一项”和“读不到”。
+    pub(super) fn autostart_read(name: &str) -> Result<Option<String>, String> {
         let mut key = HKEY::default();
         // SAFETY: 只读查询；成功后句柄在下面关掉。
         let opened =
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_QUERY_VALUE, &mut key) };
-        if opened.is_err() {
-            return None;
+        if opened == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
         }
-        let wide = to_wide(name);
-        let mut kind = REG_SZ;
-        let mut buffer = vec![0u8; 1024];
-        let mut size = u32::try_from(buffer.len()).expect("缓冲区长度");
-        // SAFETY: `buffer`/`size` 成对传入，驱动最多写 `size` 字节。
-        let status = unsafe {
-            RegQueryValueExW(
-                key,
-                PCWSTR(wide.as_ptr()),
-                None,
-                Some(&mut kind),
-                Some(buffer.as_mut_ptr()),
-                Some(&mut size),
-            )
-        };
+        if opened.is_err() {
+            return Err(fill!(
+                tr!("打开开机自启注册表项失败：{}"),
+                opened.to_hresult().message()
+            ));
+        }
+
+        let result = (|| -> Result<Option<String>, String> {
+            let wide = to_wide(name);
+            let mut kind = REG_SZ;
+            let mut buffer = vec![0u8; 1024];
+            loop {
+                let mut size = u32::try_from(buffer.len())
+                    .map_err(|_| "自启项数据长度超出可处理范围".to_owned())?;
+                // SAFETY: `buffer`/`size` 成对传入，系统最多写 `size` 字节。
+                let status = unsafe {
+                    RegQueryValueExW(
+                        key,
+                        PCWSTR(wide.as_ptr()),
+                        None,
+                        Some(&mut kind),
+                        Some(buffer.as_mut_ptr()),
+                        Some(&mut size),
+                    )
+                };
+                if status == ERROR_MORE_DATA {
+                    let required = usize::try_from(size).unwrap_or(0);
+                    // 注册表字符串上限是 32767 个 UTF-16 单元；给足余量同时防止坏驱动
+                    // 返回异常大小时无限扩容。
+                    if required <= buffer.len() || required > 1024 * 1024 {
+                        return Err("读取开机自启项失败：缓冲区长度异常".to_owned());
+                    }
+                    buffer.resize(required, 0);
+                    continue;
+                }
+                if status == ERROR_FILE_NOT_FOUND {
+                    return Ok(None);
+                }
+                if status.is_err() {
+                    return Err(fill!(
+                        tr!("读取开机自启项失败：{}"),
+                        status.to_hresult().message()
+                    ));
+                }
+                let used = usize::try_from(size).unwrap_or(0).min(buffer.len());
+                let units: Vec<u16> = buffer[..used]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_le_bytes(*pair))
+                    .take_while(|unit| *unit != 0)
+                    .collect();
+                return Ok(Some(String::from_utf16_lossy(&units)));
+            }
+        })();
+
         // SAFETY: `key` 是上面成功打开的句柄。
         unsafe {
             let _ = RegCloseKey(key);
         }
-        if status.is_err() {
-            return None;
-        }
-        let used = usize::try_from(size).unwrap_or(0).min(buffer.len());
-        let units: Vec<u16> = buffer[..used]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .take_while(|unit| *unit != 0)
-            .collect();
-        Some(String::from_utf16_lossy(&units))
+        result
     }
 
     /// 写入（`Some`）或删除（`None`）一个 REG_SZ 值。
@@ -953,19 +1243,10 @@ mod platform {
         let result = match value {
             Some(text) => {
                 let wide = to_wide(&text);
-                let bytes: Vec<u8> = wide
-                    .iter()
-                    .flat_map(|unit| unit.to_le_bytes())
-                    .collect();
+                let bytes: Vec<u8> = wide.iter().flat_map(|unit| unit.to_le_bytes()).collect();
                 // SAFETY: `bytes` 是 UTF-16（含结尾 NUL）的字节表示，长度与内容一致。
                 let status = unsafe {
-                    RegSetValueExW(
-                        key,
-                        PCWSTR(wide_name.as_ptr()),
-                        None,
-                        REG_SZ,
-                        Some(&bytes),
-                    )
+                    RegSetValueExW(key, PCWSTR(wide_name.as_ptr()), None, REG_SZ, Some(&bytes))
                 };
                 check(status, "写入自启项")
             }
@@ -990,7 +1271,11 @@ mod platform {
         if status.is_ok() {
             Ok(())
         } else {
-            Err(fill!(tr!("{}失败：{}"), status.to_hresult().message(), what))
+            Err(fill!(
+                tr!("{}失败：{}"),
+                status.to_hresult().message(),
+                what
+            ))
         }
     }
 
@@ -1001,8 +1286,8 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    pub(super) fn autostart_read(_name: &str) -> Option<String> {
-        None
+    pub(super) fn autostart_read(_name: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
 
     pub(super) fn autostart_write(_name: &str, _value: Option<String>) -> Result<(), String> {
@@ -1016,7 +1301,8 @@ mod platform {
 
 /// 把一张图放进系统剪贴板。
 pub fn copy_image(frame: &Frame) -> Result<(), String> {
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| fill!(tr!("打开剪贴板失败：{}"), e))?;
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| fill!(tr!("打开剪贴板失败：{}"), e))?;
     clipboard
         .set_image(arboard::ImageData {
             width: frame.size().w as usize,
@@ -1029,7 +1315,8 @@ pub fn copy_image(frame: &Frame) -> Result<(), String> {
 
 /// 把文本放进剪贴板（OCR 结果复制用）。
 pub fn copy_text(text: &str) -> Result<(), String> {
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| fill!(tr!("打开剪贴板失败：{}"), e))?;
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| fill!(tr!("打开剪贴板失败：{}"), e))?;
     clipboard
         .set_text(text)
         .map_err(|e| fill!(tr!("写入剪贴板失败：{}"), e))
@@ -1037,7 +1324,8 @@ pub fn copy_text(text: &str) -> Result<(), String> {
 
 /// 从剪贴板取一张图。
 pub fn paste_image() -> Result<Frame, String> {
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| fill!(tr!("打开剪贴板失败：{}"), e))?;
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| fill!(tr!("打开剪贴板失败：{}"), e))?;
     let image = clipboard
         .get_image()
         .map_err(|e| fill!(tr!("剪贴板里没有图片：{}"), e))?;
@@ -1070,7 +1358,9 @@ pub fn prune_drag_temp_dir() {
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60);
     for entry in entries.flatten() {
         let Ok(meta) = entry.metadata() else { continue };
-        let Ok(modified) = meta.modified() else { continue };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
         if modified < cutoff && std::fs::remove_file(entry.path()).is_ok() {
             log::debug!("清掉旧的拖出临时文件：{:?}", entry.path());
         }
@@ -1091,15 +1381,17 @@ pub fn prune_drag_temp_dir() {
 pub fn drag_files(paths: &[std::path::PathBuf]) -> Result<String, String> {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{S_FALSE, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS};
+        use windows::Win32::Foundation::{
+            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_FALSE,
+        };
         use windows::Win32::System::Com::IDataObject;
         use windows::Win32::System::Ole::{
-            DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, DROPEFFECT, DROPEFFECT_COPY,
+            DROPEFFECT, DROPEFFECT_COPY, DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize,
         };
         use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
         use windows::Win32::UI::Shell::Common::ITEMIDLIST;
         use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHCreateDataObject};
-        use windows::core::{implement, PCWSTR, HRESULT};
+        use windows::core::{HRESULT, PCWSTR, implement};
 
         if paths.is_empty() {
             return Err("没有要拖出的文件".to_owned());
@@ -1141,12 +1433,18 @@ pub fn drag_files(paths: &[std::path::PathBuf]) -> Result<String, String> {
         std::thread_local! {
             static OLE_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
-        let already = OLE_READY.with(|flag| flag.replace(true));
+        let already = OLE_READY.with(|flag| flag.get());
         if !already {
             // SAFETY: 传 null 表示按默认初始化；S_FALSE 表示已经初始化过，同样可用。
             match unsafe { OleInitialize(None) } {
-                Ok(()) => {}
-                Err(err) if err.code() == S_FALSE => {}
+                Ok(()) => {
+                    // 只有初始化真正成功后才记下状态；否则下一次调用必须重试，
+                    // 不能跳过初始化直接进入 DoDragDrop。
+                    OLE_READY.with(|flag| flag.set(true));
+                }
+                Err(err) if err.code() == S_FALSE => {
+                    OLE_READY.with(|flag| flag.set(true));
+                }
                 Err(err) => return Err(fill!(tr!("初始化 OLE 失败：{}"), err)),
             }
         }
@@ -1179,8 +1477,7 @@ pub fn drag_files(paths: &[std::path::PathBuf]) -> Result<String, String> {
                 pidls.push(pidl);
             }
 
-            let data: Result<IDataObject, _> =
-                SHCreateDataObject(None, Some(&pidls), None);
+            let data: Result<IDataObject, _> = SHCreateDataObject(None, Some(&pidls), None);
             let data = match data {
                 Ok(data) => data,
                 Err(err) => {
@@ -1633,9 +1930,8 @@ impl TrayNotifier {
         {
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::Shell::{
-                NIF_ICON, NIF_INFO, NIF_STATE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
-                NIM_ADD,
-                NIM_MODIFY, NIS_HIDDEN, NOTIFYICONDATAW, Shell_NotifyIconW,
+                NIF_ICON, NIF_INFO, NIF_STATE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
+                NIM_DELETE, NIM_MODIFY, NIS_HIDDEN, NOTIFYICONDATAW, Shell_NotifyIconW,
             };
             use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
 
@@ -1649,17 +1945,22 @@ impl TrayNotifier {
                 uID: NOTIFY_ICON_ID,
                 ..Default::default()
             };
-            if !self.registered {
-                // 图标本身藏起来（`NIS_HIDDEN`）：它只是气泡的宿主，不该在通知区域多出一个图标。
+            // 图标本身藏起来（`NIS_HIDDEN`）：它只是气泡的宿主，不该在通知区域
+            // 多出一个图标。注册逻辑抽出来供 Explorer 重启后的重建复用。
+            let register_icon = |data: &mut NOTIFYICONDATAW| -> bool {
                 data.uFlags = NIF_ICON | NIF_TIP | NIF_STATE;
                 data.hIcon = icon;
                 data.dwState = NIS_HIDDEN;
                 data.dwStateMask = NIS_HIDDEN;
+                data.szTip.fill(0);
                 let tip: Vec<u16> = "Cuter".encode_utf16().collect();
-                data.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
+                let tip_len = tip.len().min(127);
+                data.szTip[..tip_len].copy_from_slice(&tip[..tip_len]);
                 // SAFETY: `data` 是本栈上的合法结构体，`cbSize` 已按结构体大小填好。
-                let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool();
-                if !added {
+                unsafe { Shell_NotifyIconW(NIM_ADD, data) }.as_bool()
+            };
+            if !self.registered {
+                if !register_icon(&mut data) {
                     log::warn!("托盘通知：注册辅助图标失败，本次不弹气泡");
                     return false;
                 }
@@ -1670,13 +1971,34 @@ impl TrayNotifier {
             let body: Vec<u16> = body.encode_utf16().collect();
             data.uFlags = NIF_INFO;
             data.szInfo[..body.len().min(255)].copy_from_slice(&body[..body.len().min(255)]);
-            data.szInfoTitle[..title.len().min(63)]
-                .copy_from_slice(&title[..title.len().min(63)]);
+            data.szInfoTitle[..title.len().min(63)].copy_from_slice(&title[..title.len().min(63)]);
             // 不额外发声：截图/保存的提示音由 `capture.play_sound` 单独控制，
             // 通知再响一次就成了噪音。
             data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
             // SAFETY: 同上，`data` 合法且 `hWnd`/`uID` 与注册时一致。
-            let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool();
+            let mut ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool();
+            if !ok {
+                // Explorer 重启后旧注册已经消失，`NIM_MODIFY` 会一直失败。先清掉
+                // 可能的残留，再走一次完整的 NIM_ADD + NIM_MODIFY；若此刻外壳仍
+                // 不可用，registered 保持 false，下一次通知会从 NIM_ADD 重试。
+                log::warn!("托盘通知：NIM_MODIFY 失败，清理并尝试重新注册辅助图标");
+                let mut delete_data = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: NOTIFY_ICON_ID,
+                    ..Default::default()
+                };
+                delete_data.uFlags = NIF_ICON;
+                // SAFETY: hWnd/uID 与第一次注册时一致，仅删除本模块持有的辅助图标。
+                let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &delete_data) };
+                self.registered = false;
+                if register_icon(&mut data) {
+                    self.registered = true;
+                    data.uFlags = NIF_INFO;
+                    // SAFETY: 同首次投放；szInfo/szInfoTitle/dwInfoFlags 仍保留在本栈结构里。
+                    ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool();
+                }
+            }
             if !ok {
                 log::warn!("托盘通知：气泡投放失败（{title:?}）");
             }
@@ -1744,7 +2066,10 @@ mod tests {
     fn parse_function_and_digit_keys() {
         assert_eq!(parse_hotkey("F12").unwrap().key, Code::F12);
         assert_eq!(parse_hotkey("Alt+1").unwrap().key, Code::Digit1);
-        assert_eq!(parse_hotkey("Ctrl+PrintScreen").unwrap().key, Code::PrintScreen);
+        assert_eq!(
+            parse_hotkey("Ctrl+PrintScreen").unwrap().key,
+            Code::PrintScreen
+        );
         assert_eq!(parse_hotkey("Alt+Left").unwrap().key, Code::ArrowLeft);
     }
 
@@ -1797,10 +2122,7 @@ mod tests {
     fn entry_targets_only_matches_our_own_exe() {
         let exe = std::path::Path::new(r"C:\Apps\Cuter\cuter.exe");
 
-        assert!(entry_targets(
-            r#""C:\Apps\Cuter\cuter.exe" --tray"#,
-            exe
-        ));
+        assert!(entry_targets(r#""C:\Apps\Cuter\cuter.exe" --tray"#, exe));
         assert!(entry_targets(r"C:\Apps\Cuter\cuter.exe --tray", exe));
         assert!(
             entry_targets(r#""c:\apps\cuter\CUTER.EXE""#, exe),

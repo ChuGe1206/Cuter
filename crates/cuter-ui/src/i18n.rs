@@ -206,9 +206,15 @@ mod tests {
                 }
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 let mut rest = text.as_str();
-                while let Some(index) = rest.find("tr!(\"") {
-                    // +5：跳过 `tr!(` 和那个开引号（少跳一个会把 key 读成空串）
-                    let after = &rest[index + 5..];
+                while let Some(index) = rest.find("tr!(") {
+                    // rustfmt 会把长字面量换行放到 `tr!(` 下一行：
+                    // `tr!(\n    "…"\n)`。这里必须跳过宏调用与字面量之间的空白，
+                    // 否则格式检查通过后这些键会被误报为「没有代码在用」。
+                    let after_call = &rest[index + 4..];
+                    let Some(after) = after_call.trim_start().strip_prefix('"') else {
+                        rest = after_call;
+                        continue;
+                    };
                     let Some(end) = after.find('"') else { break };
                     let key = &after[..end];
                     // 源码里写的是转义后的文本（`\n`、`\"`），运行时是真换行/真引号：
@@ -220,7 +226,10 @@ mod tests {
                         .replace(&format!("{backslash}{backslash}"), &backslash.to_string());
                     found.push((
                         key,
-                        path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string(),
                     ));
                     rest = &after[end..];
                 }

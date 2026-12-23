@@ -86,8 +86,8 @@ const MAX_TREE_DEPTH: usize = 12;
 fn window_under_overlay(point: crate::geom::Point) -> Option<HWND> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetTopWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        GW_HWNDNEXT,
+        GW_HWNDNEXT, GetTopWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible,
     };
 
     let my_pid = std::process::id();
@@ -137,7 +137,10 @@ fn deepest_child_at(
         let Ok(rect) = (unsafe { child.CurrentBoundingRectangle() }) else {
             continue;
         };
-        if point.x < rect.left || point.x >= rect.right || point.y < rect.top || point.y >= rect.bottom
+        if point.x < rect.left
+            || point.x >= rect.right
+            || point.y < rect.top
+            || point.y >= rect.bottom
         {
             continue;
         }

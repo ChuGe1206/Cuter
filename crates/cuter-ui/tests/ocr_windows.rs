@@ -101,17 +101,19 @@ fn rendered_latin_text_survives_a_roundtrip() {
 
     let result = engine.recognize(&image).expect("识别调用本身不应失败");
     let text = result.plain_text(false);
-    eprintln!("原图 {}x{}，识别到 {} 个文本块：{text}", image.size().w, image.size().h, result.blocks.len());
+    eprintln!(
+        "原图 {}x{}，识别到 {} 个文本块：{text}",
+        image.size().w,
+        image.size().h,
+        result.blocks.len()
+    );
 
     let lowered = text.to_lowercase();
     assert!(
         lowered.contains("hello"),
         "应当识别出 Hello，实际是：{text:?}"
     );
-    assert!(
-        text.contains("12345"),
-        "应当识别出 12345，实际是：{text:?}"
-    );
+    assert!(text.contains("12345"), "应当识别出 12345，实际是：{text:?}");
 
     // 文本块的位置必须落在图片内，否则说明「Frame → SoftwareBitmap」这一步尺寸/通道错了
     for block in &result.blocks {
@@ -147,7 +149,11 @@ fn rendered_chinese_text_survives_a_roundtrip() {
     };
 
     let result = engine.recognize(&image).expect("识别调用本身不应失败");
-    let text: String = result.plain_text(false).chars().filter(|c| !c.is_whitespace()).collect();
+    let text: String = result
+        .plain_text(false)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     eprintln!("中文识别结果：{text:?}（去掉空格后比较）");
 
     // Windows OCR 对中文常在字之间插空格，所以比较前先去空白

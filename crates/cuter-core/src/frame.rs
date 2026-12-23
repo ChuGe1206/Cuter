@@ -87,41 +87,49 @@ impl Frame {
         Ok(Self { size, data })
     }
 
+    /// 像素尺寸。
     #[must_use]
     pub fn size(&self) -> Size {
         self.size
     }
 
+    /// 位图宽度（像素）。
     #[must_use]
     pub fn width(&self) -> u32 {
         self.size.w
     }
 
+    /// 位图高度（像素）。
     #[must_use]
     pub fn height(&self) -> u32 {
         self.size.h
     }
 
+    /// 以自身左上角为原点的像素矩形。
     #[must_use]
     pub fn bounds(&self) -> Rect {
         Rect::new(0, 0, self.size.w, self.size.h)
     }
 
+    /// 宽高任一为 0 时为空帧。
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.size.is_empty()
     }
 
+    /// 只读 RGBA8 像素缓冲区（行主序）。
     #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
 
+    /// 可写 RGBA8 像素缓冲区（行主序）。
     #[must_use]
     pub fn data_mut(&mut self) -> &mut [u8] {
         &mut self.data
     }
 
+    /// 消耗帧并取得其 RGBA8 缓冲区。
     #[must_use]
     pub fn into_data(self) -> Vec<u8> {
         self.data
@@ -150,6 +158,7 @@ impl Frame {
         ]
     }
 
+    /// 在越界坐标写像素；越界时静默忽略（指针命中测试可安全调用）。
     pub fn set_pixel(&mut self, x: i32, y: i32, color: Rgba) {
         if x < 0 || y < 0 || x >= self.size.w as i32 || y >= self.size.h as i32 {
             return;
@@ -206,12 +215,7 @@ impl Frame {
             return;
         }
         let row_bytes = region.w as usize * 4;
-        let row_pattern: Vec<u8> = color
-            .iter()
-            .copied()
-            .cycle()
-            .take(row_bytes)
-            .collect();
+        let row_pattern: Vec<u8> = color.iter().copied().cycle().take(row_bytes).collect();
         for row in 0..region.h as usize {
             let start = ((region.y as usize + row) * self.size.w as usize + region.x as usize) * 4;
             self.data[start..start + row_bytes].copy_from_slice(&row_pattern);
@@ -228,10 +232,8 @@ impl Frame {
         let src_y = (dst.y - at.y) as usize;
         let row_bytes = dst.w as usize * 4;
         for row in 0..dst.h as usize {
-            let src_start =
-                ((src_y + row) * other.size.w as usize + src_x) * 4;
-            let dst_start =
-                ((dst.y as usize + row) * self.size.w as usize + dst.x as usize) * 4;
+            let src_start = ((src_y + row) * other.size.w as usize + src_x) * 4;
+            let dst_start = ((dst.y as usize + row) * self.size.w as usize + dst.x as usize) * 4;
             self.data[dst_start..dst_start + row_bytes]
                 .copy_from_slice(&other.data[src_start..src_start + row_bytes]);
         }
@@ -307,14 +309,33 @@ impl Frame {
             return;
         }
         let radius = radius.min(full.w.max(full.h)) as usize;
-        // 工作区向外扩张 radius，保证边缘取样不出现黑边
-        let work = region.inflate(radius as i32).intersect(full);
+        // 每一遍都会把有效支撑再向外扩 radius，所以 passes 遍需要
+        // radius * passes 的原始像素。只需保留到能覆盖整张图为止；
+        // 用 i64 计算扩张后的边界，避免大 radius/passes 或手工构造的
+        // 极端坐标在 `Rect::inflate` 的 i32 加减中溢出。
+        let full_span = u64::from(full.w.max(full.h));
+        let padding = (radius as u64)
+            .saturating_mul(u64::from(passes))
+            .min(full_span) as i64;
+        let full_left = i64::from(full.x);
+        let full_top = i64::from(full.y);
+        let full_right = full_left + i64::from(full.w);
+        let full_bottom = full_top + i64::from(full.h);
+        let left = (i64::from(region.x) - padding).max(full_left);
+        let top = (i64::from(region.y) - padding).max(full_top);
+        let right = (i64::from(region.x) + i64::from(region.w) + padding).min(full_right);
+        let bottom = (i64::from(region.y) + i64::from(region.h) + padding).min(full_bottom);
+        let work = Rect::new(
+            left as i32,
+            top as i32,
+            (right - left) as u32,
+            (bottom - top) as u32,
+        );
         let (w, h) = (work.w as usize, work.h as usize);
 
         let mut buf = vec![0u8; w * h * 4];
         for row in 0..h {
-            let src_start =
-                ((work.y as usize + row) * full.w as usize + work.x as usize) * 4;
+            let src_start = ((work.y as usize + row) * full.w as usize + work.x as usize) * 4;
             let dst_start = row * w * 4;
             buf[dst_start..dst_start + w * 4]
                 .copy_from_slice(&self.data[src_start..src_start + w * 4]);
@@ -387,8 +408,7 @@ impl Frame {
         }
         let src = self.to_rgba_image();
         let dst = image::imageops::resize(&src, target.w, target.h, filter);
-        Self::from_rgba(target, dst.into_raw())
-            .expect("resize 输出尺寸恒等于请求尺寸")
+        Self::from_rgba(target, dst.into_raw()).expect("resize 输出尺寸恒等于请求尺寸")
     }
 
     /// 按比例缩放（用于「截图美化」里的分辨率导出）。
@@ -412,6 +432,7 @@ impl Frame {
             .expect("Frame 不变量：data.len() == w * h * 4")
     }
 
+    /// 从 `image::RgbaImage` 构造帧（取得其 RGBA8 缓冲区所有权）。
     #[must_use]
     pub fn from_rgba_image(img: image::RgbaImage) -> Self {
         let size = Size::new(img.width(), img.height());
@@ -421,6 +442,7 @@ impl Frame {
         }
     }
 
+    /// 从任意受 `image` 支持的编码字节解码为 RGBA8 帧。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let img = image::load_from_memory(bytes)
             .map_err(|_| Error::UnknownImageFormat)?
@@ -433,8 +455,12 @@ impl Frame {
         let dyn_img = image::DynamicImage::ImageRgba8(self.to_rgba_image());
         let mut out = Vec::new();
         match format {
-            ImageFormat::Png => dyn_img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?,
-            ImageFormat::Bmp => dyn_img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Bmp)?,
+            ImageFormat::Png => {
+                dyn_img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?
+            }
+            ImageFormat::Bmp => {
+                dyn_img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Bmp)?
+            }
             ImageFormat::Jpeg { quality } => {
                 let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
                     std::io::Cursor::new(&mut out),
@@ -443,7 +469,8 @@ impl Frame {
                 dyn_img.to_rgb8().write_with_encoder(encoder)?;
             }
             ImageFormat::WebP => {
-                let encoder = image::codecs::webp::WebPEncoder::new_lossless(std::io::Cursor::new(&mut out));
+                let encoder =
+                    image::codecs::webp::WebPEncoder::new_lossless(std::io::Cursor::new(&mut out));
                 dyn_img.write_with_encoder(encoder)?;
             }
         }
@@ -478,13 +505,21 @@ impl Frame {
 /// 支持导出的图片格式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageFormat {
+    /// PNG 无损导出。
     Png,
-    Jpeg { quality: u8 },
+    /// JPEG 有损导出及质量（1–100）。
+    Jpeg {
+        /// JPEG 质量；数值越高体积越大、画质越好。
+        quality: u8,
+    },
+    /// WebP 无损导出（由 `image` 编码器实现）。
     WebP,
+    /// BMP 无损导出。
     Bmp,
 }
 
 impl ImageFormat {
+    /// 按扩展名解析格式；JPEG 使用默认质量 92，未知扩展名返回 `None`。
     #[must_use]
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
@@ -496,11 +531,13 @@ impl ImageFormat {
         }
     }
 
+    /// 按文件路径的扩展名解析格式。
     #[must_use]
     pub fn from_path(path: &Path) -> Option<Self> {
         Self::from_extension(path.extension()?.to_str()?)
     }
 
+    /// 该格式推荐的小写扩展名（JPEG 为 `jpg`）。
     #[must_use]
     pub fn extension(self) -> &'static str {
         match self {
@@ -651,6 +688,39 @@ mod tests {
     }
 
     #[test]
+    fn blur_region_matches_full_frame_crop_across_multiple_passes() {
+        let mut full = Frame::new(Size::new(41, 29));
+        for y in 0..full.height() {
+            for x in 0..full.width() {
+                let checker = if (x / 3 + y / 2) % 2 == 0 { 250 } else { 5 };
+                full.set_pixel(
+                    x as i32,
+                    y as i32,
+                    [
+                        checker,
+                        ((x * 37 + y * 19) % 256) as u8,
+                        ((x * 11 + y * 53) % 256) as u8,
+                        255,
+                    ],
+                );
+            }
+        }
+
+        let region = Rect::new(8, 7, 20, 14);
+        let mut local = full.clone();
+        local.blur(region, 3, 2);
+
+        let mut reference = full.clone();
+        reference.blur(reference.bounds(), 3, 2);
+
+        assert_eq!(
+            local.crop(region),
+            reference.crop(region),
+            "多 pass 局部模糊在紧贴 region 的边缘也必须有与整帧模糊一致的支撑范围"
+        );
+    }
+
+    #[test]
     fn mosaic_uses_block_average() {
         let mut f = Frame::new(Size::new(4, 4));
         f.fill_rect(Rect::new(0, 0, 2, 4), [0, 0, 0, 255]);
@@ -678,9 +748,18 @@ mod tests {
 
     #[test]
     fn with_quality_only_touches_lossy_formats() {
-        assert!(matches!(ImageFormat::Png.with_quality(10), ImageFormat::Png));
-        assert!(matches!(ImageFormat::WebP.with_quality(10), ImageFormat::WebP));
-        assert!(matches!(ImageFormat::Bmp.with_quality(10), ImageFormat::Bmp));
+        assert!(matches!(
+            ImageFormat::Png.with_quality(10),
+            ImageFormat::Png
+        ));
+        assert!(matches!(
+            ImageFormat::WebP.with_quality(10),
+            ImageFormat::WebP
+        ));
+        assert!(matches!(
+            ImageFormat::Bmp.with_quality(10),
+            ImageFormat::Bmp
+        ));
 
         assert!(matches!(
             ImageFormat::Jpeg { quality: 92 }.with_quality(37),
@@ -710,19 +789,11 @@ mod tests {
                 f.set_pixel(
                     x,
                     y,
-                    [
-                        (x * 2) as u8,
-                        (y * 2) as u8,
-                        ((x ^ y) * 2) as u8,
-                        255,
-                    ],
+                    [(x * 2) as u8, (y * 2) as u8, ((x ^ y) * 2) as u8, 255],
                 );
             }
         }
-        let high = f
-            .encode(ImageFormat::Jpeg { quality: 95 })
-            .unwrap()
-            .len();
+        let high = f.encode(ImageFormat::Jpeg { quality: 95 }).unwrap().len();
         let low = f.encode(ImageFormat::Jpeg { quality: 20 }).unwrap().len();
         assert!(
             low < high,
@@ -746,11 +817,19 @@ mod tests {
             .unwrap();
         let bytes = std::fs::read(&path).unwrap();
         // JPEG 的 SOI 标记；PNG 会是 89 50 4E 47
-        assert_eq!(&bytes[..2], &[0xFF, 0xD8], "扩展名是 .png 也必须按 JPEG 编码");
+        assert_eq!(
+            &bytes[..2],
+            &[0xFF, 0xD8],
+            "扩展名是 .png 也必须按 JPEG 编码"
+        );
 
         frame.save(&path).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&bytes[..4], &[0x89, 0x50, 0x4E, 0x47], "save 仍然按扩展名走");
+        assert_eq!(
+            &bytes[..4],
+            &[0x89, 0x50, 0x4E, 0x47],
+            "save 仍然按扩展名走"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

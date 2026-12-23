@@ -14,6 +14,9 @@ pub struct Theme {
     pub surface: Color32,
     /// 工具条上的次级背景（分组、悬停）。
     pub surface_hover: Color32,
+    /// 设置侧栏导航的悬停底色。侧栏本身是 `surface_sunken`，沿用 `surface_hover`
+    /// 在浅色主题下几乎同色、像没响应；单独给一档更明显的强调色浅铺底。
+    pub nav_hover: Color32,
     /// 工具条上的激活按钮背景。
     pub surface_active: Color32,
     /// 工具条前景色（图标）。
@@ -24,11 +27,13 @@ pub struct Theme {
     pub outline: Color32,
     /// 尺寸标签背景。
     pub label_bg: Color32,
+    /// 尺寸标签前景（文字）颜色。
     pub label_fg: Color32,
     /// 十字辅助线。
     pub crosshair: Color32,
     /// 控制点填充 / 描边。
     pub handle_fill: Color32,
+    /// 控制点描边颜色。
     pub handle_stroke: Color32,
     /// 放大镜边框。
     pub magnifier_border: Color32,
@@ -74,6 +79,7 @@ impl Theme {
             accent: Color32::from_rgb(76, 141, 255),
             surface: Color32::from_rgba_unmultiplied(38, 41, 49, 250),
             surface_hover: Color32::from_rgb(42, 45, 54),
+            nav_hover: Color32::from_rgb(45, 65, 102),
             // 强调按钮的按下态
             surface_active: Color32::from_rgb(58, 122, 232),
             on_surface: Color32::from_rgb(232, 234, 240),
@@ -110,6 +116,7 @@ impl Theme {
             accent: Color32::from_rgb(20, 168, 142),
             surface: Color32::from_rgba_unmultiplied(255, 255, 255, 250),
             surface_hover: Color32::from_rgb(234, 245, 241),
+            nav_hover: Color32::from_rgb(207, 236, 228),
             surface_active: Color32::from_rgb(14, 138, 116),
             on_surface: Color32::from_rgb(27, 29, 34),
             on_surface_dim: Color32::from_rgb(93, 99, 112),
@@ -144,7 +151,7 @@ impl Theme {
     /// 工具条的 egui `Visuals`。
     #[must_use]
     pub fn visuals(&self) -> Visuals {
-        let mut visuals = if self.on_surface.r() > 128 {
+        let mut visuals = if self.is_light() {
             Visuals::light()
         } else {
             Visuals::dark()
@@ -270,6 +277,22 @@ mod tests {
     }
 
     #[test]
+    fn visuals_use_the_matching_light_or_dark_base() {
+        // 自定义配色覆盖的是填充/描边，光标、打开的控件等仍继承基座。
+        // 基座选反会让深色主题拿到浅色光标、浅色主题拿到深色光标。
+        let dark = Theme::dark().visuals();
+        assert!(dark.dark_mode, "深色主题必须从 Visuals::dark() 起步");
+        assert_eq!(dark.text_cursor.stroke, Visuals::dark().text_cursor.stroke);
+
+        let light = Theme::light().visuals();
+        assert!(!light.dark_mode, "浅色主题必须从 Visuals::light() 起步");
+        assert_eq!(
+            light.text_cursor.stroke,
+            Visuals::light().text_cursor.stroke
+        );
+    }
+
+    #[test]
     fn visuals_panel_fill_matches_surface() {
         let t = Theme::dark();
         assert_eq!(t.visuals().panel_fill, t.surface);
@@ -285,10 +308,7 @@ mod tests {
     fn hover_tint_is_a_translucent_veil() {
         for (name, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
             let alpha = theme.hover_tint.a();
-            assert!(
-                alpha > 0,
-                "{name} 主题的悬停高亮完全透明，等于没画"
-            );
+            assert!(alpha > 0, "{name} 主题的悬停高亮完全透明，等于没画");
             assert!(
                 alpha < 128,
                 "{name} 主题的悬停高亮 alpha={alpha}，太实了——它盖在用户桌面上，\

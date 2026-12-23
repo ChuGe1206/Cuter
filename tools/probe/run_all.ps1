@@ -45,7 +45,9 @@ function Invoke-Probe($probe, [string]$logPath) {
     Start-Sleep -Milliseconds 1500
     $job = Start-Job -ScriptBlock {
         param($script, $log)
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $script *> $log
+        $probeShell = (Get-Command pwsh -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        if (-not $probeShell) { $probeShell = 'powershell' }
+        & $probeShell -NoProfile -ExecutionPolicy Bypass -File $script *> $log
         $LASTEXITCODE
     } -ArgumentList $probe.FullName, $logPath
     $code = $null

@@ -1,18 +1,20 @@
-# 日志完整性：一次启动只写一遍
+# Log integrity: a single startup should write each message once.
 #
-# 反复出现过"同一句话在 logs\cuter.log 里连着出现两遍"的现象（HANDOFF 第 88 节），
-# 但只有部分运行能复现。这支探针把判定变成可执行的一条：
+# In some runs the same message appeared twice in adjacent lines of logs\cuter.log
+# (HANDOFF sections 88 and 90), but only on some launches. This probe makes that visible:
 #
-#   连续启动 N 次，每次都要求
-#     1. 所有行的 pid 相同（一次启动只有一个进程）；
-#     2. 没有任何两条**相邻**日志的消息体完全相同（一模一样的两条意味着被写了两次）。
+#   launch N times and require, for each launch:
+#     1. every line has the same pid (one launch, one process);
+#     2. no two ADJACENT log lines have the same message body (that means it was written twice).
 #
-# 退出码：0 = 通过（重复行记为 WARN，见下），1 = 一个进程写了两套日志，2 = 环境不允许。
+# Exit codes: 0 = pass (duplicate lines are WARN, see below), 1 = one launch wrote two sets
+# of logs, 2 = environment cannot run it honestly.
 #
-# 关于"重复行算 WARN 不算 FAIL"：0.1.66 实测抓到过现行——同一个 pid、每条消息连着两行、
-# 相差 1 ms（`%TEMP%\cuter-log-integrity-*\run2`）。根因已定位并修于 0.1.68（见 docs\HANDOFF.md 第 90 节）
-# （HANDOFF 第 88 节），所以这支探针的职责是"抓证据 + 让现象可见"，不是"拦住发布"。
-# 真正该 FAIL 的是 pid 混乱：那说明一次启动写出了分属多个进程的日志。
+# Duplicate lines are WARN, not FAIL: version 0.1.66 observed them with one pid, two adjacent
+# copies of every message 1 ms apart (%TEMP%\cuter-log-integrity-*\run2). The root cause was
+# found and fixed in 0.1.68 (docs\HANDOFF.md section 90; background in section 88), so this
+# probe's job is to capture evidence, not to block a release. Mixed pids are the real FAIL:
+# that means one launch wrote logs belonging to several processes.
 
 param(
   [string]$Exe = '',

@@ -279,7 +279,7 @@ if ($overlay -eq [IntPtr]::Zero) { throw (Blocked-Message 'overlay did not appea
 $oRect = @(([CuterInputProbe]::Describe($overlay)) -split '\|')
 Say "overlay: x=$($oRect[1]) y=$($oRect[2]) w=$($oRect[3]) h=$($oRect[4])"
 
-# ⚠ The overlay window is created at `physical x system-scale` and only a pass or two later
+# The overlay window is created at `physical x system-scale` and only a pass or two later
 # does eframe's GeometryFix pin pixels_per_point to 1.0 (docs/HANDOFF.md 11.4). Dragging
 # during that transient maps screen pixels through the wrong scale - measured once as a
 # 735x524 saved image instead of 882x628. Wait until the reported size equals the screen.

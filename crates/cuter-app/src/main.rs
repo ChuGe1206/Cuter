@@ -15,14 +15,15 @@
 //! 无界面子命令不只是「顺带的功能」：它是**唯一能在没有交互桌面的环境里验证捕获
 //! 链路是否正确**的手段，因此所有捕获相关的能力都从这里暴露一份。
 
+#![warn(missing_docs)]
+
 mod app;
 mod desktop;
 mod icon;
 mod logging;
+mod overlay_host;
 mod save_dialog;
 mod single_instance;
-
-
 
 #[macro_use]
 extern crate cuter_ui;
@@ -149,6 +150,39 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
     if modes > 1 {
         return Err("--full / --monitor / --region / --capture 只能选一个".to_owned());
     }
+
+    // `--out` 和 `--copy` 只由无界面捕获路径消费；单独给出或跟 `--capture` 同用时，
+    // GUI 路径会静默忽略它们（甚至常驻不退出），所以必须在参数阶段拒绝。
+    let captures_headless = cli.full || cli.monitor || cli.region.is_some();
+    if (cli.copy || cli.out.is_some()) && !captures_headless {
+        return Err("--out / --copy 只能和 --full、--monitor 或 --region 一起使用".to_owned());
+    }
+    if cli.list_monitors && (cli.capture || captures_headless) {
+        return Err("--list-monitors 不能和截图模式同时使用".to_owned());
+    }
+
+    // 这些开关只由 GUI（或已运行 GUI 的 IPC）消费。无界面命令不会读取它们，
+    // 与其静默忽略，不如把写错的脚本直接挡在入口。
+    let gui_only = [
+        ("--tray", cli.tray),
+        ("--pin / -p", cli.pin),
+        ("--history", cli.history),
+        ("--tray-menu", cli.tray_menu),
+        ("--about", cli.about),
+        ("--toggle-pins", cli.toggle_pins),
+        ("--next-pin-group", cli.next_pin_group),
+        ("--clear-pin-click-through", cli.clear_pin_click_through),
+    ];
+    let gui_only: Vec<&str> = gui_only
+        .into_iter()
+        .filter_map(|(name, chosen)| chosen.then_some(name))
+        .collect();
+    if cli.headless() && !gui_only.is_empty() {
+        return Err(format!(
+            "无界面模式下不能使用仅 GUI 的开关：{}",
+            gui_only.join(" / ")
+        ));
+    }
     Ok(cli)
 }
 
@@ -229,6 +263,28 @@ fn parse_region(text: &str) -> Result<Rect, String> {
     Ok(Rect::new(x, y, w as u32, h as u32))
 }
 
+/// 这个标准句柄是否真的连在当前控制台上（而不是文件/管道/无效句柄）。
+#[cfg(windows)]
+fn is_console_stdio_handle(handle: windows::Win32::Foundation::HANDLE) -> bool {
+    use windows::Win32::System::Console::{CONSOLE_MODE, GetConsoleMode};
+    if handle.is_invalid() || handle.0.is_null() {
+        return false;
+    }
+    let mut mode = CONSOLE_MODE::default();
+    // SAFETY: `handle` 是刚查询到的标准句柄；`mode` 是本栈上的可写值。
+    unsafe { GetConsoleMode(handle, &mut mode).is_ok() }
+}
+
+/// 给即将失效的标准槽准备一个有效的空设备：写入丢弃、读取立即 EOF。
+/// 用 std 的 `File` 打开 `NUL`，不额外引入 Win32 文件 API feature。
+#[cfg(windows)]
+fn open_nul_stdio_file() -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("NUL")
+}
+
 /// 把「只属于我们自己的」控制台窗口丢掉。
 ///
 /// 程序刻意保持**控制台子系统**，因为 `cuter.exe --full --out x.png` 这类无界面
@@ -243,13 +299,20 @@ fn parse_region(text: &str) -> Result<Rect, String> {
 /// * `== 1`：这个控制台是专门给我们开的（双击 / 新进程组），立刻 `FreeConsole` 丢掉；
 /// * `>= 2`：它是 cmd / PowerShell 的控制台，**必须保留**，否则 CLI 输出会消失。
 ///
-/// 返回 0（调用失败）时什么都不做：宁可留一个控制台窗口，也不能把输出弄丢。
+/// `FreeConsole` 会关闭由它分配的控制台标准句柄，却不会清掉进程标准槽里的旧数值。
+/// 因此释放前要逐个判断 stdin/stdout/stderr 是否控制台句柄；释放后只替换这些槽为
+/// 进程生命期持有的 `NUL` 句柄。重定向到文件/管道的槽保持原样，输出不丢；已被释放
+/// 的控制台槽不再悬垂到可能被 `CreateFile` 复用的数值上，`println!` 写 `NUL` 成功，
+/// 也不会 panic 或写进 `cuter.log`。
+///
+/// 返回 0 或无法准备安全回退时什么都不做：宁可留一个控制台窗口，也不能把输出弄丢。
 #[cfg(windows)]
 fn detach_orphan_console() {
+    use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Console::{
-        CONSOLE_MODE, FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle,
-        STD_ERROR_HANDLE, SetStdHandle,
+        FreeConsole, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
     };
 
     let mut owners = [0u32; 4];
@@ -260,36 +323,51 @@ fn detach_orphan_console() {
         return;
     }
 
-    // 先看清 stderr 到底指向哪儿。重定向到文件或管道时（探针、脚本都这么启动我们），
-    // 那个句柄不是控制台的，`FreeConsole` 也不会关它——此时把槽清掉，只会把
-    // 调用方要读的那份 stderr 弄丢。`GetConsoleMode` 成功即说明这是控制台句柄。
-    // SAFETY: 两个调用都只读句柄，失败时返回错误，不影响内存安全。
-    let stderr_on_console = unsafe {
-        let mut mode = CONSOLE_MODE::default();
-        match GetStdHandle(STD_ERROR_HANDLE) {
-            Ok(handle) => !handle.is_invalid() && GetConsoleMode(handle, &mut mode).is_ok(),
+    let slots = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    let mut console_backed = [false; 3];
+    // 必须在 FreeConsole 之前分类：之后原来属于控制台的句柄已经失效。
+    for (index, slot) in slots.iter().enumerate() {
+        console_backed[index] = match unsafe { GetStdHandle(*slot) } {
+            Ok(handle) => is_console_stdio_handle(handle),
             Err(_) => false,
+        };
+    }
+
+    // 在释放控制台之前先准备好替代句柄。任何一个打不开就放弃 detach，保持原状：
+    // 绝不先关控制台、再留下无法写入的 stdout/stderr。
+    let mut nul_files: [Option<std::fs::File>; 3] = std::array::from_fn(|_| None);
+    for index in 0..slots.len() {
+        if !console_backed[index] {
+            continue;
         }
-    };
+        let Ok(file) = open_nul_stdio_file() else {
+            return;
+        };
+        nul_files[index] = Some(file);
+    }
 
-    // SAFETY: 无参数、无前置条件；即便失败也只是留下一个多余的控制台窗口。
-    let _ = unsafe { FreeConsole() };
-
-    if !stderr_on_console {
+    // SAFETY: 无参数、无前置条件；失败时仍连着原控制台，已打开的 NUL 文件随局部变量关闭。
+    if unsafe { FreeConsole() }.is_err() {
         return;
     }
-    // `FreeConsole` 关掉了三个标准句柄，但**进程环境块里存的还是那三个数值**。
-    // 之后任何 `CreateFile` 都可能拿到同一个数值（Windows 分配句柄时优先用最小的空槽），
-    // 于是「写 stderr」会写进那个文件——日志里"同一句话连着出现两遍"就是它：
-    // 一份来自控制台日志器、一份来自文件日志器，两份都落进了 cuter.log。
-    //
-    // 只清 stderr：那是日志唯一的控制台出口。stdout/stdin 故意留着不动——
-    // `println!` 在写失败时会 panic，清掉 stdout 会让 `cuter --version` 这类
-    // 命令行路径在一个"独占控制台"的父进程下直接崩掉，而它们本来就不该受影响。
-    let none = HANDLE::default();
-    // SAFETY: `SetStdHandle` 只写进程环境块里的一个数值。
-    unsafe {
-        let _ = SetStdHandle(STD_ERROR_HANDLE, none);
+
+    for index in 0..slots.len() {
+        let Some(file) = nul_files[index].take() else {
+            // 原本就是重定向的文件/管道：句柄未被 FreeConsole 关闭，保留不碰。
+            continue;
+        };
+        let raw = file.as_raw_handle();
+        let handle = HANDLE(raw);
+        // SAFETY: `file` 是有效的 NUL 设备句柄；SetStdHandle 只记录该数值。
+        if unsafe { SetStdHandle(slots[index], handle) }.is_ok() {
+            // 标准槽保存的是裸数值，文件对象必须活到进程结束，否则又变回悬垂句柄。
+            std::mem::forget(file);
+        } else {
+            // 极端失败下也不要保留旧的已关闭数值，免得之后被复用后发生串写。
+            // SAFETY: 与上面相同，仅写标准槽。
+            let _ = unsafe { SetStdHandle(slots[index], HANDLE::default()) };
+            // `file` 在此析构并关闭；该槽最多退化为不可写，而不是写进无关文件。
+        }
     }
 }
 
@@ -352,7 +430,10 @@ fn headless_backend() -> Result<Box<dyn cuter_core::capture::ScreenCapture>, Str
             Ok(backend)
         }
         Err(err) => {
-            log::warn!("{} 后端不可用（{err}），回退 GDI", config.capture.backend.label());
+            log::warn!(
+                "{} 后端不可用（{err}），回退 GDI",
+                config.capture.backend.label()
+            );
             desktop_capture().map_err(|e| fill!(tr!("捕获后端不可用：{}"), e))
         }
     }
@@ -361,7 +442,9 @@ fn headless_backend() -> Result<Box<dyn cuter_core::capture::ScreenCapture>, Str
 fn print_monitors() -> Result<(), String> {
     let backend = desktop_capture().map_err(|e| fill!(tr!("捕获后端不可用：{}"), e))?;
     println!("捕获后端：{}", backend.backend_name());
-    let monitors = backend.monitors().map_err(|e| fill!(tr!("枚举显示器失败：{}"), e))?;
+    let monitors = backend
+        .monitors()
+        .map_err(|e| fill!(tr!("枚举显示器失败：{}"), e))?;
     for monitor in &monitors {
         println!(
             "  {} 位置=({},{}) 物理={}×{} 逻辑={:.0}×{:.0} 缩放={:.0}%{}",
@@ -377,6 +460,49 @@ fn print_monitors() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// 无界面自动保存的第 `index` 个候选路径：0 是原名，之后沿用 GUI 的 `_1`、`_2`
+/// 后缀并把序号放在扩展名之前（`shot_1.png`，不变成 `shot.png_1`）。
+fn next_unique_path(dir: &std::path::Path, name: &str, index: u64) -> std::path::PathBuf {
+    if index == 0 {
+        return dir.join(name);
+    }
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+            dir.join(format!("{stem}_{index}.{extension}"))
+        }
+        _ => dir.join(format!("{name}_{index}")),
+    }
+}
+
+/// 用 `create_new` 原子占住一个当前不存在的输出路径，避免并发无界面截图在同一秒
+/// 选中同一个默认文件名后互相截断。返回的占位文件必须保留到保存开始/结束，由调用方
+/// 负责在保存失败时删除占位。
+fn reserve_unique_path(
+    dir: &std::path::Path,
+    name: &str,
+) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    let mut index = 0u64;
+    loop {
+        let candidate = next_unique_path(dir, name, index);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                index = index.checked_add(1).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "同名输出文件过多，无法再生成序号",
+                    )
+                })?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// 无界面捕获。
@@ -417,6 +543,7 @@ fn run_headless(cli: &Cli) -> Result<(), String> {
     }
 
     let config = Config::load();
+    let mut reserved_placeholder = None;
     let path = match &cli.out {
         Some(path) => std::path::PathBuf::from(path),
         None => {
@@ -430,7 +557,13 @@ fn run_headless(cli: &Cli) -> Result<(), String> {
                     frame.size(),
                 ),
             );
-            dir.join(format!("{stem}.{}", config.save.image_format().extension()))
+            let name = format!("{stem}.{}", config.save.image_format().extension());
+            let (path, placeholder) = reserve_unique_path(&dir, &name)
+                .map_err(|e| fill!(tr!("预留输出文件失败：{}"), e))?;
+            // 路径已由 create_new 原子占住；关闭占位句柄，随后 save_as 写入同一路径。
+            drop(placeholder);
+            reserved_placeholder = Some(path.clone());
+            path
         }
     };
 
@@ -439,9 +572,18 @@ fn run_headless(cli: &Cli) -> Result<(), String> {
     let format = cuter_core::frame::ImageFormat::from_path(&path)
         .unwrap_or_else(|| config.save.image_format())
         .with_quality(config.save.quality);
-    frame
-        .save_as(&path, format)
-        .map_err(|e| fill!(tr!("保存失败：{}"), e))?;
+    if let Err(err) = frame.save_as(&path, format) {
+        let message = fill!(tr!("保存失败：{}"), err);
+        if let Some(placeholder) = reserved_placeholder
+            && let Err(remove_err) = std::fs::remove_file(&placeholder)
+        {
+            log::warn!(
+                "清理未完成的输出占位失败（{}）：{remove_err}",
+                placeholder.display()
+            );
+        }
+        return Err(message);
+    }
     println!("已保存：{}", path.display());
     Ok(())
 }
@@ -460,6 +602,12 @@ fn run_gui(cli: Cli) -> ExitCode {
         Acquire::First(guard) => Some(guard),
         Acquire::AlreadyRunning => {
             // 把「用户又启动了一次」这件事转交给已经在跑的实例，然后自己退出。
+            // `--tray` 的语义就是“只驻留，不显示窗口”。已有一个实例在托盘里时已经满足，
+            // 既不能转发 `Show` 把设置窗口弹出来，也没有必要再发别的激活请求。
+            if cli.tray {
+                println!("Cuter 已经在运行（托盘里），无需重复启动。");
+                return ExitCode::SUCCESS;
+            }
             let request = if cli.capture {
                 Activation::Capture
             } else if cli.pin {
@@ -468,6 +616,8 @@ fn run_gui(cli: Cli) -> ExitCode {
                 Activation::History
             } else if cli.tray_menu {
                 Activation::TrayMenu
+            } else if cli.about {
+                Activation::About
             } else if cli.toggle_pins {
                 Activation::TogglePins
             } else if cli.next_pin_group {
@@ -475,6 +625,7 @@ fn run_gui(cli: Cli) -> ExitCode {
             } else if cli.clear_pin_click_through {
                 Activation::ClearPinClickThrough
             } else {
+                // 只有没有指定任何激活动作的普通启动才把已有实例叫到前台。
                 Activation::Show
             };
             if Guard::forward(request) {
@@ -585,23 +736,56 @@ fn run_gui(cli: Cli) -> ExitCode {
 /// 悄悄只改一半是最糟的结果。
 fn apply_autostart(enabled: bool) -> Result<(), String> {
     let mut config = Config::load();
+    let previous = config.general.autostart;
     config.general.autostart = enabled;
     config.sanitize();
-    config.save().map_err(|e| fill!(tr!("保存配置失败：{}"), e))?;
+    config
+        .save()
+        .map_err(|e| fill!(tr!("保存配置失败：{}"), e))?;
 
-    desktop::reconcile_autostart(enabled);
+    // 先让 desktop 做完整的写入 + 回读校验（错误不再被吞掉），这里再做一次独立核对。
+    // 任何一步失败都要把刚写入的配置恢复，避免留下“配置开、注册表关”的半状态。
+    let verified = (|| -> Result<String, String> {
+        desktop::reconcile_autostart_checked(enabled)?;
+        let exe = std::env::current_exe().map_err(|e| fill!(tr!("取不到自身路径：{}"), e))?;
+        if enabled {
+            let want = desktop::autostart_command(&exe);
+            match desktop::autostart_entry() {
+                Some(command) if command == want => Ok(command),
+                Some(command) => Err(fill!(
+                    tr!("配置已写入，但注册表里的自启项没有指向当前程序：{}"),
+                    command
+                )),
+                None => Err("配置已写入，但注册表里没有出现自启项".to_owned()),
+            }
+        } else {
+            match desktop::autostart_entry() {
+                Some(command) if desktop::entry_targets(&command, &exe) => Err(fill!(
+                    tr!("配置已写入，但注册表里的自启项还在：{}"),
+                    command
+                )),
+                // 指向其它安装副本的项按约定不归本次操作删除。
+                _ => Ok(String::new()),
+            }
+        }
+    })();
 
-    match (enabled, desktop::autostart_entry()) {
-        (true, Some(command)) => {
-            println!("开机自启已打开：{command}");
+    match verified {
+        Ok(command) => {
+            if enabled {
+                println!("开机自启已打开：{command}");
+            } else {
+                println!("开机自启已关闭");
+            }
             Ok(())
         }
-        (true, None) => Err("配置已写入，但注册表里没有出现自启项".to_owned()),
-        (false, None) => {
-            println!("开机自启已关闭");
-            Ok(())
+        Err(err) => {
+            config.general.autostart = previous;
+            match config.save() {
+                Ok(()) => Err(err),
+                Err(rollback) => Err(format!("{err}；同时恢复原自启配置失败：{}", rollback)),
+            }
         }
-        (false, Some(command)) => Err(fill!(tr!("配置已写入，但注册表里的自启项还在：{}"), command)),
     }
 }
 
@@ -710,6 +894,47 @@ mod tests {
     }
 
     #[test]
+    fn output_flags_require_a_headless_capture_mode() {
+        for bad in [
+            vec!["--copy"],
+            vec!["--out", "a.png"],
+            vec!["--capture", "--copy"],
+            vec!["--capture", "--out", "a.png"],
+            vec!["--list-monitors", "--copy"],
+            vec!["--list-monitors", "--out=a.png"],
+        ] {
+            assert!(args(&bad).is_err(), "{bad:?} 应当被拒绝");
+        }
+        for good in [
+            vec!["--full", "--copy"],
+            vec!["--monitor", "--out", "a.png"],
+            vec!["--region", "0,0,2,2", "--out=b.png", "--copy"],
+        ] {
+            assert!(args(&good).is_ok(), "{good:?} 应当允许");
+        }
+    }
+
+    #[test]
+    fn headless_modes_reject_gui_only_switches() {
+        for gui_only in [
+            "--tray",
+            "--pin",
+            "--history",
+            "--tray-menu",
+            "--about",
+            "--toggle-pins",
+            "--next-pin-group",
+            "--clear-pin-click-through",
+        ] {
+            let bad = ["--full", gui_only];
+            assert!(args(&bad).is_err(), "{bad:?} 应当被拒绝");
+        }
+        assert!(args(&["--list-monitors", "--full"]).is_err());
+        assert!(args(&["--list-monitors", "--capture"]).is_err());
+        assert!(args(&["--list-monitors"]).is_ok());
+    }
+
+    #[test]
     fn pin_goes_through_gui_path() {
         let cli = args(&["--pin"]).unwrap();
         assert!(cli.pin);
@@ -721,14 +946,26 @@ mod tests {
         let cli = args(&["--clear-pin-click-through"]).unwrap();
         assert!(cli.clear_pin_click_through);
         // 和 `--toggle-pins` 同一条路：要转交给活着的实例，所以走 GUI 路径而不是无界面子命令
-        assert!(!cli.headless(), "--clear-pin-click-through 要把请求转交给运行中的实例");
+        assert!(
+            !cli.headless(),
+            "--clear-pin-click-through 要把请求转交给运行中的实例"
+        );
     }
 
     #[test]
     fn parse_region_accepts_comma_and_x_separators() {
-        assert_eq!(parse_region("10,20,30,40").unwrap(), Rect::new(10, 20, 30, 40));
-        assert_eq!(parse_region("10,20,30x40").unwrap(), Rect::new(10, 20, 30, 40));
-        assert_eq!(parse_region(" -5 , -5 , 100 , 100 ").unwrap(), Rect::new(-5, -5, 100, 100));
+        assert_eq!(
+            parse_region("10,20,30,40").unwrap(),
+            Rect::new(10, 20, 30, 40)
+        );
+        assert_eq!(
+            parse_region("10,20,30x40").unwrap(),
+            Rect::new(10, 20, 30, 40)
+        );
+        assert_eq!(
+            parse_region(" -5 , -5 , 100 , 100 ").unwrap(),
+            Rect::new(-5, -5, 100, 100)
+        );
     }
 
     #[test]
@@ -737,5 +974,87 @@ mod tests {
         assert!(parse_region("a,b,c,d").is_err());
         assert!(parse_region("1,2,0,10").is_err(), "宽为 0 应当报错");
         assert!(parse_region("1,2,10,-1").is_err(), "高为负应当报错");
+    }
+
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "cuter-main-test-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        dir
+    }
+
+    #[test]
+    fn next_unique_path_puts_the_sequence_before_the_extension() {
+        let dir = std::path::Path::new("screenshots");
+        assert_eq!(next_unique_path(dir, "shot.png", 0), dir.join("shot.png"));
+        assert_eq!(next_unique_path(dir, "shot.png", 1), dir.join("shot_1.png"));
+        assert_eq!(
+            next_unique_path(dir, "name.with.dots.png", 12),
+            dir.join("name.with.dots_12.png")
+        );
+        assert_eq!(next_unique_path(dir, "shot", 2), dir.join("shot_2"));
+    }
+
+    #[test]
+    fn reserve_unique_path_skips_existing_files_without_overwriting_them() {
+        let dir = temp_test_dir("existing");
+        std::fs::write(dir.join("shot.png"), b"first").unwrap();
+        std::fs::write(dir.join("shot_1.png"), b"second").unwrap();
+
+        let (reserved, placeholder) = reserve_unique_path(&dir, "shot.png").expect("预占成功");
+        assert_eq!(reserved, dir.join("shot_2.png"));
+        assert_eq!(placeholder.metadata().unwrap().len(), 0);
+        assert_eq!(
+            std::fs::read(dir.join("shot.png")).unwrap(),
+            b"first",
+            "不能被同名输出截断"
+        );
+        assert_eq!(std::fs::read(dir.join("shot_1.png")).unwrap(), b"second");
+        drop(placeholder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserve_unique_path_atomically_assigns_distinct_names_to_parallel_writers() {
+        let dir = temp_test_dir("parallel");
+        let (first_path, first_placeholder) =
+            reserve_unique_path(&dir, "cuter.png").expect("第一个预占成功");
+        // 模拟另一个进程在第一个发布者还没保存完时同时抢占。
+        let (second_path, second_placeholder) =
+            reserve_unique_path(&dir, "cuter.png").expect("第二个预占成功");
+        let (third_path, third_placeholder) =
+            reserve_unique_path(&dir, "cuter.png").expect("第三个预占成功");
+
+        assert_eq!(first_path, dir.join("cuter.png"));
+        assert_eq!(second_path, dir.join("cuter_1.png"));
+        assert_eq!(third_path, dir.join("cuter_2.png"));
+        assert!(first_path != second_path && second_path != third_path);
+        assert!(first_placeholder.metadata().unwrap().len() == 0);
+        assert!(second_placeholder.metadata().unwrap().len() == 0);
+        assert!(third_placeholder.metadata().unwrap().len() == 0);
+        drop((first_placeholder, second_placeholder, third_placeholder));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn nul_stdio_fallback_is_writable_and_not_itself_a_console_handle() {
+        use std::io::Write as _;
+        use std::os::windows::io::AsRawHandle;
+
+        let mut file = open_nul_stdio_file().expect("应能打开 NUL 设备");
+        file.write_all(b"cuter console fallback\n")
+            .expect("写 NUL 应成功丢弃");
+        file.flush().expect("刷新 NUL 应成功");
+        let handle = windows::Win32::Foundation::HANDLE(file.as_raw_handle());
+        assert!(
+            !is_console_stdio_handle(handle),
+            "NUL 是文件设备，FreeConsole 不会关闭它"
+        );
     }
 }

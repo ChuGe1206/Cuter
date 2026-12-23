@@ -288,10 +288,11 @@ impl Output {
                 tries += 1;
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource: Option<IDXGIResource> = None;
-                match self
-                    .duplication
-                    .AcquireNextFrame(ACQUIRE_TIMEOUT_MS, &mut info, &mut resource)
-                {
+                match self.duplication.AcquireNextFrame(
+                    ACQUIRE_TIMEOUT_MS,
+                    &mut info,
+                    &mut resource,
+                ) {
                     Ok(()) => {
                         let texture: ID3D11Texture2D = match resource
                             .ok_or_else(|| Error::Unavailable("桌面复制没有返回资源".to_owned()))?
@@ -423,9 +424,7 @@ unsafe fn adapter_has_output(adapter: &IDXGIAdapter1) -> bool {
 ///
 /// # Safety
 /// 调用方保证 `adapter` 是有效的 DXGI 适配器。
-unsafe fn create_device(
-    adapter: &IDXGIAdapter1,
-) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+unsafe fn create_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device: Option<ID3D11Device> = None;
     let mut context: Option<ID3D11DeviceContext> = None;
     let levels = [D3D_FEATURE_LEVEL(0xb000), D3D_FEATURE_LEVEL(0xa000)];
@@ -511,7 +510,7 @@ mod tests {
     #[test]
     #[ignore = "需要交互式桌面，且要独占屏幕；只在手动验证后端时跑"]
     fn dxgi_vs_gdi_matches_and_times() {
-        use crate::capture::{desktop_capture, desktop_capture_with, CaptureBackend};
+        use crate::capture::{CaptureBackend, desktop_capture, desktop_capture_with};
         use std::time::Instant;
 
         let gdi = desktop_capture().expect("GDI 后端");
@@ -540,7 +539,10 @@ mod tests {
                 dxgi_shot.frame.width(),
                 dxgi_shot.frame.height()
             );
-            assert_eq!(gdi_shot.bounds, dxgi_shot.bounds, "两种后端的虚拟桌面范围必须一致");
+            assert_eq!(
+                gdi_shot.bounds, dxgi_shot.bounds,
+                "两种后端的虚拟桌面范围必须一致"
+            );
             let (mean, close_ratio, worst) = compare(&gdi_shot.frame, &dxgi_shot.frame);
             println!(
                 "          平均偏差 {mean:.2} · ≤8 的占比 {:.1}% · 最大 {worst}",
@@ -579,7 +581,11 @@ mod tests {
             gdi_ms += gdi_elapsed;
             dxgi_ms += dxgi_elapsed;
 
-            assert_eq!(gdi_frame.size(), dxgi_frame.size(), "两种后端给的尺寸必须一致");
+            assert_eq!(
+                gdi_frame.size(),
+                dxgi_frame.size(),
+                "两种后端给的尺寸必须一致"
+            );
             assert!(
                 dxgi_frame.data().chunks(4).all(|px| px[3] == 255),
                 "DXGI 帧的 alpha 必须是不透明的"
@@ -632,7 +638,11 @@ mod tests {
         if total == 0 {
             return (0.0, 1.0, 0);
         }
-        (sum as f64 / total as f64, close as f64 / total as f64, worst)
+        (
+            sum as f64 / total as f64,
+            close as f64 / total as f64,
+            worst,
+        )
     }
 
     #[test]

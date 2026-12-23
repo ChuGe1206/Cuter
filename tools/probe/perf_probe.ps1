@@ -187,8 +187,9 @@ if ([PerfProbe]::InputSize() -ne $expectedInputSize) {
 
 Write-Host ''
 Write-Host '--- hotkey -> overlay latency, clean tray instance (no window of ours on screen) ---'
-# stderr is captured so the internal stage timings ("截图链路[...]：+N ms") end up in
-# the same report as the wall-clock latency - that is how you tell WHERE the time goes.
+# stderr is captured so the internal stage timings (the Chinese capture-chain lines ending
+# in "+N ms") end up in the same report as the wall-clock latency - that is how you tell
+# WHERE the time goes.
 $trayLog = Join-Path $root 'target\smoke\perf-tray.log'
 $tray = Start-Process -FilePath $exe -PassThru -RedirectStandardError $trayLog
 Start-Sleep -Seconds 3
@@ -286,7 +287,7 @@ Stop-AllCuter
 Write-Host ''
 Write-Host '--- where the time goes (app stderr, last 8 stage lines) ---'
 if (Test-Path $trayLog) {
-    # Stage lines look like: "<ts> INFO cuter_app::app] <stage>：+123 ms" - matched on
+    # Stage lines look like: "<ts> INFO cuter_app::app] <stage>: +123 ms" - matched on
     # the ASCII tail so this file can stay pure ASCII. The log itself is UTF-8, so it
     # must be read as UTF-8 or the Chinese stage names come out as mojibake.
     $stages = Select-String -Path $trayLog -Pattern ' ms$' -Encoding UTF8 | Select-Object -Last 8

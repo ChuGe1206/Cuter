@@ -8,11 +8,20 @@
 
 ```
 cargo build --release                        # 产物 target/release/cuter.exe
-cargo test --workspace                       # 348 个单测，全部无头
+cargo test --workspace                       # 484 个默认测试通过；另有 11 个 ignored
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\ci\check.ps1 -WithProbes
 ```
 
-最后一条是提交门禁：clippy（`-D warnings`）、单测、i18n 表完整性、release 构建，再加一遍桌面探针，任何一步失败都非零退出。文档里的每个数字都是这样跑出来的。
+最后一条是提交门禁：clippy（`-D warnings`）、默认单测、i18n 表完整性（先生成
+`target\i18n-keys.json`，再运行 `en_table.py` 并保留真实退出码）、文档引用、release 构建；
+加 `-WithProbes` 后再跑 `run_all.ps1 -Quick` 的 26 条快速探针（全量共 32 条，慢的 6 条不在
+Quick 中）。任何步骤抛错、启动失败或返回非零都会使最终退出码非零；探针 SKIP 会单列，
+不算通过。`-SkipBuild` 可临时跳过 release 构建，`-WithProbes` 不等同于跑全量。
+
+**当前证据口径（0.1.83，2026-12-23）**：默认无头测试实跑 **488 passed / 0 failed / 11 ignored**，
+clippy exit 0，release 与便携包构建成功；`-WithProbes` 的 32 条全量/26 条 Quick **未批量运行**，
+所以不能把本手册的命令清单当作“桌面探针已全绿”。逐项结果与未做边界见
+`docs/BUG-AUDIT.md` 的修复验收记录。
 
 ### 分支
 
@@ -42,6 +51,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\ci\check.ps1 -WithPr
 %LOCALAPPDATA%\Cuter\history\            截图历史（原图、缩略图、index.toml）
 ```
 
+日志从 0.1.71 起在运行中按单次写入量滚动（2 MiB，最多保留 `cuter.log`、`.1`、`.2` 共三份，失败不吞旧日志）；
+这是**单进程单写入者**保证。多个无界面进程与 GUI 同时滚动同一日志没有跨进程锁/单写者，
+仍可能分散或丢失（BUG-AUDIT APP-082 待后续），排查日志时先看进程是否并发写入。
+
 ## 规矩
 
 每条都附上当初怎么发现的。没有代价的规矩守不住。
@@ -54,13 +67,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\ci\check.ps1 -WithPr
 
 ### 数字要量出来
 
-文档、提交信息、CHANGELOG 里出现的每个数字，都要能在 HANDOFF 里找到怎么量的、量了几次。不要把任务管理器上瞟一眼的数字写进文档，不要把一次跑得漂亮的数字当成稳定值，要写中位数和范围。
+文档、提交信息、CHANGELOG 里出现的每个数字，都要能在 HANDOFF 或 BUG-AUDIT 的验收记录里找到
+怎么量的、量了几次、测的是哪个版本/产物。不要把任务管理器上瞟一眼的数字写进文档，不要把
+一次跑得漂亮的数字当成稳定值；延迟写中位数和范围，未复测的旧数保留版本标注而非冒充当前。
 
 ### 注释、文档、日志一律简体中文
 
 包括日志文案、状态栏、提交信息。界面文案是 i18n 的键。
 
-### `tools/probe/*.ps1` 必须是纯 ASCII
+### `tools/probe/*.ps1` 必须是纯 ASCII（含注释；当前全目录已按此检查）
 
 PowerShell 5.1 会把无 BOM 的脚本按 GBK 读，中文注释会让解析失败，或者吞掉换行把下一行并进注释里。所以：
 
@@ -80,7 +95,12 @@ PowerShell 5.1 会把无 BOM 的脚本按 GBK 读，中文注释会让解析失�
 
 另外两条是两次假回归换来的（见 HANDOFF 第 69 节）：
 
-- 合成输入的时序：`CuterInputProbe.Drag()` 在 `MoveTo` 之后等 150 ms 再按下。不等的话遮罩会拿上一条消息里的旧坐标当拖拽起点，700×320 的选区变成 584×267
+- 合成输入的时序：`CuterInputProbe.Drag()` 现在依次做 `MoveTo` → 等 250 ms → 按下 →
+  等 200 ms → 同坐标重锚 → 等 120 ms → 12 步移动 → 松手前等 150 ms。按下前的等待防
+  遮罩拿上一条移动消息的旧坐标当起点（700×320 曾变成 584×267）；按下后的零距离重锚
+  把起点固定在 `(x0,y0)`（缺它曾得到 642×294）；松手前的沉降防最后一帧移动还在队列
+  里（曾量成 380×235 而不是 380×230）。这些等待和重锚不是冗余，别只按旧文档的
+  “150 ms”删掉其中任何一段。
 - 先抢焦点再操作：对遮罩或浮动窗口发按键、拖拽之前先 `Activate(那个窗口)`，否则输入落到下面的记事本里，现象是应用什么都没做
 
 ### 不要跑 `cargo fmt --all`
@@ -111,7 +131,8 @@ PowerShell 5.1 会把无 BOM 的脚本按 GBK 读，中文注释会让解析失�
 
 1. 找一个已知能过的产物：解开上一版的 `dist\*-portable-x64.zip`，跑同一个探针。旧产物也失败就是环境问题，不是回归
 2. 同一时刻跑一个用别的热键的探针（`latency_probe` 用 `Alt+C`）。它能过说明热键通道没问题，是这次合成的输入没送到
-3. 看日志里的实测耗时：`截图链路[遮罩首帧可见]：+xxx ms`。平时 143~332 ms，变成 2.4 s 就是机器被压满了
+3. 看日志里的实测耗时：`截图链路[遮罩首帧可见]：+xxx ms`。历史记录里平时 143~332 ms，变成
+   2.4 s 常是机器被压满；这是旧版本实测量级，不是 0.1.71 重测值，判断回归应同机/同产物对照
 4. 同一个探针单独复跑。单独过、一起不过就是级联干扰
 
 三条证据都指向环境就不要改代码。"看起来像随机抖动"的错，往往是配置漏了一项。`scroll_e2e` 曾报 `width mismatch 756 vs 840`，真因是它的配置漏了 `snap_controls = false`，控件级吸附会改拖框边缘。
@@ -136,6 +157,10 @@ PowerShell 5.1 会把无 BOM 的脚本按 GBK 读，中文注释会让解析失�
 
 任务管理器的"内存"是工作集。释放出来的堆页在 Windows 上保持提交，私有内存不降，只是不再常驻。所以报"省了多少"时给工作集，同时也写私有内存的变化；反过来，看到私有内存不降不代表没释放（字体那次工作集 82.1 降到 55.8 MB，私有 53.2 升到 56.7 MB）。
 
+上面的字体数字是 0.1.56–0.1.65 允许卸载字体时的实测；0.1.66 起为根治偶发方框字，字体装一次
+后不再卸载，代价是开过窗口后约多 23 MB 私有提交（见 HANDOFF 第 88 节）。度量规则不变：
+工作集与私有提交要分开报，后者不降不等于前者没释放。
+
 ### 死锁与套间
 
 - `match lock(&x).foo() { ... }` 会让 `MutexGuard` 活到 `match` 结束，里面再 `lock(&x)` 就是自己等自己。贴图"一按动作就自锁死"就是这么来的。要 `let value = lock(&x).foo();` 再 `match value`
@@ -158,7 +183,7 @@ PowerShell 5.1 会把无 BOM 的脚本按 GBK 读，中文注释会让解析失�
 | 截图是黑的或内容不对 | `capture.backend`，DXGI 拿不到 duplication 会回退 GDI 并说明原因 |
 | 贴图没了或不显示 | `pin_should_show` 是唯一的可见性判据；日志里的 `release-hidden-pin-textures`；HANDOFF 第 22、41 节 |
 | 内存不降 | 先分工作集和私有（见上文）；`idle_gpu_probe.ps1` 与 `perf_probe.ps1` 给数 |
-| 内存一直涨 | `leak_probe.ps1`，120 次真实截图，量 GDI 和 USER 对象、句柄、私有内存 |
+| 内存一直涨 | `leak_probe.ps1`，默认 60 次真实截图（`-Cycles 120` 可跑 120 次），量 GDI 和 USER 对象、句柄、私有内存 |
 | 滚动截屏拼错 | 日志里的方向切换和 `滚动截屏完成：N 帧`；`scroll_e2e.ps1`、`scroll_horizontal_e2e.ps1`、`scroll_manual_e2e.ps1` |
 | 界面出现方框 | 字体没找到 CJK（日志 `界面字体已按需装载`、`has_cjk`），设置里的字体页可以手动指定 |
 | 探针大面积失败 | 先按上文三条证据排除环境；`run_all.ps1` 会在探针之间清场 |
@@ -167,7 +192,7 @@ PowerShell 5.1 会把无 BOM 的脚本按 GBK 读，中文注释会让解析失�
 
 1. 改 `Cargo.toml` 的版本号，每轮加一
 2. `CHANGELOG.md` 加一节，只写用户能感知的变化和实测数字
-3. `docs/roadmap.md` 把做完的项打勾，做不了的写清卡在哪
+3. 更新 `docs/roadmap.md`：已完成项从“还没做”移除，没做的写清卡在哪（现行文档不再使用勾选框）
 4. `docs/HANDOFF.md` 加一节，写怎么发现的、怎么验证的、哪些数字是量出来的
 5. 跑 `tools/ci/check.ps1 -WithProbes`
 6. 打包并自检：

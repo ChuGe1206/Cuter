@@ -215,7 +215,14 @@ fn rounded_rect_distance(x: f32, y: f32, size: f32, radius: f32) -> f32 {
 }
 
 /// 圆角矩形描边的抗锯齿覆盖率（`[0, 1]`）。
-fn rounded_rect_outline_coverage(x: f32, y: f32, inset: f32, size: f32, radius: f32, width: f32) -> f32 {
+fn rounded_rect_outline_coverage(
+    x: f32,
+    y: f32,
+    inset: f32,
+    size: f32,
+    radius: f32,
+    width: f32,
+) -> f32 {
     let d = rounded_rect_distance(x - inset, y - inset, size, radius);
     (width * 0.5 + 0.5 - d.abs()).clamp(0.0, 1.0)
 }
@@ -260,10 +267,7 @@ mod tests {
 
     #[test]
     fn render_produces_expected_buffer_size() {
-        assert_eq!(
-            render_for(IconSkin::Purple, 16).len(),
-            16 * 16 * 4
-        );
+        assert_eq!(render_for(IconSkin::Purple, 16).len(), 16 * 16 * 4);
         assert_eq!(tray_icon_rgba().len(), (TRAY_SIZE * TRAY_SIZE * 4) as usize);
     }
 
@@ -290,7 +294,10 @@ mod tests {
         };
         // 底色是很深的紫：整体很暗，且蓝通道明显高于红通道
         let top = at(size / 2, 3);
-        assert!(top[0] < 90 && top[1] < 90 && top[2] < 140, "底色应为深紫：{top:?}");
+        assert!(
+            top[0] < 90 && top[1] < 90 && top[2] < 140,
+            "底色应为深紫：{top:?}"
+        );
         assert!(top[2] > top[0] + 20, "底色应当偏紫蓝：{top:?}");
         // 中心是白色焦点
         let center = at(size / 2, size / 2);
@@ -306,7 +313,10 @@ mod tests {
                 best = p;
             }
         }
-        assert!(best[1] > 150 && best[2] > 180, "方框描边应为霓虹青：{best:?}");
+        assert!(
+            best[1] > 150 && best[2] > 180,
+            "方框描边应为霓虹青：{best:?}"
+        );
     }
 
     /// 浅色皮肤：奶白底 + 薄荷青框 + 深薄荷焦点。
@@ -362,7 +372,10 @@ mod tests {
 
     #[test]
     fn window_icon_matches_requested_size() {
-        assert_eq!(window_icon().rgba.len(), (WINDOW_SIZE * WINDOW_SIZE * 4) as usize);
+        assert_eq!(
+            window_icon().rgba.len(),
+            (WINDOW_SIZE * WINDOW_SIZE * 4) as usize
+        );
     }
 
     #[test]

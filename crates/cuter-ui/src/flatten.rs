@@ -12,11 +12,15 @@
 //!   因此 `1.0 == 1 像素`，栅格化时不存在任何缩放因子。
 //! * 像素 `(x, y)` 覆盖区域 `[x, x + 1] × [y, y + 1]`，采样点取**像素中心**
 //!   `(x + 0.5, y + 0.5)`。
-//! * [`Frame`] 的 RGBA8 与 `egui::Color32` 一样是**预乘**的，因此 source-over 为
-//!   `out_rgb = src_rgb·c + dst_rgb·(1 - src_a·c)`、
-//!   `out_a = src_a·c + dst_a·(1 - src_a·c)`（`c` 为覆盖率）。
-//!   注意 `Color32` 的分量**已经是预乘值**，所以只需再乘一次覆盖率，
-//!   **不要**再乘 alpha——那会把 alpha 算两遍，半透明荧光笔会变得过暗。
+//! * [`Frame`] 的 RGBA8 是**直通 alpha**（与 `Frame::blend` / PNG 导出一致），而
+//!   `egui::Color32` 是预乘值。source-over 先把 `Color32` 的预乘分量乘覆盖率得到
+//!   预乘源贡献，再按直通公式归一化：
+//!   `out_a = src_a·c + dst_a·(1 - src_a·c)`、
+//!   `out_rgb = (src_rgb·src_a·c + dst_rgb·dst_a·(1 - src_a·c)) / out_a`
+//!   （`c` 为覆盖率）。
+//!   `Color32` 分量已经预乘，**不要**再乘一次 alpha；但目标 `Frame` 的 RGB 必须先按
+//!   `dst_a` 加权并除以 `out_a`，否则半透明底图上会偏亮/出现幽灵色。目标不透明时
+//!   `dst_a == out_a == 1`，公式退化为旧的 `src_premul·c + dst·(1 - src_a·c)`。
 //!
 //! ## 抗锯齿
 //!
@@ -35,11 +39,12 @@ use ab_glyph::{Font, OutlinedGlyph, PxScale, ScaleFont};
 use cuter_core::frame::Frame;
 use egui::{Color32, Pos2, Rect as ERect, Vec2};
 
-use crate::annotate::Annotation;
+use crate::annotate::{Annotation, estimated_text_bounds};
 
 /// 用于栅格化文字的字体（由 `cuter_ui::fonts::LoadedFont` 提供）。
 #[derive(Clone, Copy, Debug)]
 pub struct FontRef<'a> {
+    /// 字体文件的原始字节（ttf/ttc）。
     pub bytes: &'a [u8],
     /// TrueType Collection 内的字体索引；普通 ttf 为 0。
     pub index: u32,
@@ -201,10 +206,7 @@ impl Baker<'_, '_> {
         if !drawn && !has_font {
             // 降级：画一个与 `Annotation::bounds()` 同尺寸的空心占位框。
             self.warn_missing_font();
-            let placeholder = ERect::from_min_size(
-                pos,
-                Vec2::new(text.chars().count() as f32 * size * 0.62, size * 1.35),
-            );
+            let placeholder = estimated_text_bounds(pos, text, size);
             stroke_rect(self.frame, placeholder, 1.0, color, 0.0);
         }
     }
@@ -298,11 +300,14 @@ fn to_u8(v: f32) -> u8 {
     (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
-/// 以 `coverage` 的覆盖率把 `color` 混合到像素 `(x, y)` 上（source-over）。
+/// 以 `coverage` 的覆盖率把 `color` 混合到像素 `(x, y)` 上（直通 alpha 的 source-over，
+/// 与 `Frame::blend` 同义）。
 ///
-/// * `color` 是 egui 的**预乘** `Color32`，其分量只需再乘一次覆盖率；
-/// * 目标像素自身的 alpha 参与运算，因此半透明底图（贴图、透明 PNG）也正确：
-///   `out_a = src_a·c + dst_a·(1 - src_a·c)`。
+/// * `color` 是 egui 的**预乘** `Color32`，其分量再乘一次覆盖率就是预乘源贡献；
+/// * 目标 `Frame` 存的是**直通 alpha**：先算
+///   `out_a = src_a·c + dst_a·(1 - src_a·c)`，再按
+///   `out_rgb = (src_premul·c + dst_rgb·dst_a·(1 - src_a·c)) / out_a` 还原直通颜色。
+///   目标不透明时与旧公式逐像素一致；半透明底图（贴图、透明 PNG）不再偏亮。
 ///
 /// 越界坐标、零覆盖率、`NaN` 一律静默忽略——越界写入必须绝对避免。
 fn blend_pixel(frame: &mut Frame, x: i32, y: i32, color: Color32, coverage: f32) {
@@ -324,15 +329,20 @@ fn blend_pixel(frame: &mut Frame, x: i32, y: i32, color: Color32, coverage: f32)
         sg as f32 / 255.0 * coverage,
         sb as f32 / 255.0 * coverage,
     ];
-    let inv = 1.0 - src_a;
     let off = (y as usize * frame.width() as usize + x as usize) * 4;
     let data = frame.data_mut();
+    let inv = 1.0 - src_a;
+    let dst_a = data[off + 3] as f32 / 255.0;
+    let out_a = src_a + dst_a * inv;
+    if out_a <= 0.0 {
+        return;
+    }
+    let dst_weight = dst_a * inv;
     for channel in 0..3 {
         let dst = data[off + channel] as f32 / 255.0;
-        data[off + channel] = to_u8(src[channel] + dst * inv);
+        data[off + channel] = to_u8((src[channel] + dst * dst_weight) / out_a);
     }
-    let dst_a = data[off + 3] as f32 / 255.0;
-    data[off + 3] = to_u8(src_a + dst_a * inv);
+    data[off + 3] = to_u8(out_a);
 }
 
 // ============================================================================
@@ -512,10 +522,12 @@ fn stroke_line(frame: &mut Frame, a: Pos2, b: Pos2, width: f32, color: Color32, 
     }
 }
 
-/// 折线描边：逐段画胶囊，并在**拐点补圆**消除缺口。
+/// 折线描边：整条折线（逐段胶囊 + 拐点圆帽）先累计**最大覆盖率**，再对目标帧混合一次。
 ///
-/// 手绘曲线可能有上千个点，所以这里只做一遍线性扫描（O(n)），
-/// 每个点的补圆只覆盖自己那一小块包围盒。
+/// 不能逐段直接混合：source-over 对同一笔迹不幂等，半透明荧光笔在每段圆帽与拐点补圆
+/// 重叠处会被叠加 2–3 次，接点明显发黑（alpha≈110 时单层 0.43，三层约 0.82）。
+/// 这里在一个受限的包围盒缓冲里对每个像素取 `max(coverage)`，最后统一混合，既消除
+/// 重叠暗斑，也让抗锯齿边缘只合成一次。
 fn stroke_polyline(frame: &mut Frame, points: &[Pos2], width: f32, color: Color32) {
     if !is_positive(width) || points.is_empty() {
         return;
@@ -524,11 +536,101 @@ fn stroke_polyline(frame: &mut Frame, points: &[Pos2], width: f32, color: Color3
         fill_circle(frame, points[0], width * 0.5, color);
         return;
     }
-    for pair in points.windows(2) {
-        stroke_line(frame, pair[0], pair[1], width, color, true);
+    let half = width * 0.5;
+    let reach = half + 1.0;
+
+    // 所有有限点的总包围盒，再外扩线宽与抗锯齿余量。
+    let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
+    let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for p in points {
+        if p.x.is_finite() && p.y.is_finite() {
+            min.x = min.x.min(p.x);
+            min.y = min.y.min(p.y);
+            max.x = max.x.max(p.x);
+            max.y = max.y.max(p.y);
+        }
     }
+    if !min.x.is_finite() || !min.y.is_finite() || !max.x.is_finite() || !max.y.is_finite() {
+        return;
+    }
+    let pad = Vec2::splat(reach);
+    let Some(clip) = clip_bounds(frame, min - pad, max + pad) else {
+        return;
+    };
+    let bw = (clip.x1 - clip.x0) as usize;
+    let bh = (clip.y1 - clip.y0) as usize;
+    let mut coverage = vec![0.0f32; bw * bh];
+
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let Some(seg) = clip_bounds(
+            frame,
+            a.min(b) - Vec2::splat(reach),
+            a.max(b) + Vec2::splat(reach),
+        ) else {
+            continue;
+        };
+        // 与整条折线的总包围盒求交，保证索引落在缓冲里。
+        let (x0, y0) = (seg.x0.max(clip.x0), seg.y0.max(clip.y0));
+        let (x1, y1) = (seg.x1.min(clip.x1), seg.y1.min(clip.y1));
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let p = Pos2::new(x as f32 + 0.5, py);
+                let cov = half + 0.5 - distance_to_segment(p, a, b);
+                if cov > 0.0 {
+                    let index = (y - clip.y0) as usize * bw + (x - clip.x0) as usize;
+                    let cov = cov.min(1.0);
+                    if cov > coverage[index] {
+                        coverage[index] = cov;
+                    }
+                }
+            }
+        }
+    }
+    // 拐点圆帽：与相邻线段的圆帽落在同一缓冲区里取 max，不再额外叠加一层。
     for joint in &points[1..points.len() - 1] {
-        fill_circle(frame, *joint, width * 0.5, color);
+        if !joint.x.is_finite() || !joint.y.is_finite() {
+            continue;
+        }
+        let Some(round) = clip_bounds(
+            frame,
+            *joint - Vec2::splat(reach),
+            *joint + Vec2::splat(reach),
+        ) else {
+            continue;
+        };
+        let (x0, y0) = (round.x0.max(clip.x0), round.y0.max(clip.y0));
+        let (x1, y1) = (round.x1.min(clip.x1), round.y1.min(clip.y1));
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let p = Pos2::new(x as f32 + 0.5, py);
+                let distance = (p - *joint).length();
+                let cov = half + 0.5 - distance;
+                if cov > 0.0 {
+                    let index = (y - clip.y0) as usize * bw + (x - clip.x0) as usize;
+                    let cov = cov.min(1.0);
+                    if cov > coverage[index] {
+                        coverage[index] = cov;
+                    }
+                }
+            }
+        }
+    }
+    // 每个像素只做一次 source-over。
+    for (offset, &cov) in coverage.iter().enumerate() {
+        if cov > 0.0 {
+            let x = clip.x0 + (offset % bw) as i32;
+            let y = clip.y0 + (offset / bw) as i32;
+            blend_pixel(frame, x, y, color, cov);
+        }
     }
 }
 
@@ -954,9 +1056,9 @@ mod tests {
     }
 
     #[test]
-    fn source_over_respects_premultiplied_alpha() {
+    fn source_over_writes_straight_alpha_like_frame_blend() {
         let mut frame = Frame::new(Size::new(4, 4));
-        // egui 的 Color32 是预乘的：这里的分量已经是 128 而不是 255
+        // egui Color32 的 RGB 是预乘值；Frame 输出必须是直通 alpha。
         let half_white = Color32::from_rgba_unmultiplied(255, 255, 255, 128);
         fill_rect(
             &mut frame,
@@ -970,10 +1072,20 @@ mod tests {
             "半透明白画到透明底上，alpha 应约为 128：{p:?}"
         );
         assert!(
-            p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3],
-            "必须满足预乘不变量 rgb <= a（否则 alpha 被算了两遍）：{p:?}"
+            p[0] >= 250 && p[1] >= 250 && p[2] >= 250,
+            "直通 alpha 下透明底上的半透明白应保持直通 RGB≈255（不能是预乘的 128）：{p:?}"
         );
         assert_eq!(frame.pixel(3, 3), [0, 0, 0, 0], "未覆盖的像素应保持全透明");
+
+        // 与 Frame::blend 的直通公式逐像素一致（半透明白覆盖透明底）。
+        let mut blended = Frame::new(Size::new(4, 4));
+        let patch = Frame::filled(Size::new(2, 2), [255, 255, 255, 128]);
+        blended.blend(&patch, cuter_core::geom::Point::ZERO);
+        assert_eq!(
+            frame.data(),
+            blended.data(),
+            "flatten 的直通 source-over 应与 Frame::blend 完全一致"
+        );
 
         // 不透明底图上的半覆盖：alpha 保持 255，颜色取中间值
         let mut opaque = Frame::filled(Size::new(2, 2), [0, 0, 0, 255]);
@@ -989,6 +1101,89 @@ mod tests {
         blend_pixel(&mut opaque, -1, -1, Color32::WHITE, 1.0);
         blend_pixel(&mut opaque, 2, 2, Color32::WHITE, 1.0);
         blend_pixel(&mut opaque, 0, 0, Color32::WHITE, f32::NAN);
+    }
+
+    #[test]
+    fn source_over_matches_frame_blend_on_translucent_target() {
+        // 半透明蓝底 + 半透明红源：旧预乘公式把 dst RGB 按 (1-src_a) 直接加入，
+        // 得到约 [178,75,99,192]；直通公式按 dst_a 加权并除以 out_a：
+        // out_a≈192，out_rgb≈[203,50,67]。
+        let target = [100u8, 150, 200, 128];
+        let mut expected = Frame::filled(Size::new(1, 1), target);
+        let source = Frame::filled(Size::new(1, 1), [255, 0, 0, 128]);
+        expected.blend(&source, cuter_core::geom::Point::ZERO);
+
+        let mut got = Frame::filled(Size::new(1, 1), target);
+        blend_pixel(
+            &mut got,
+            0,
+            0,
+            Color32::from_rgba_unmultiplied(255, 0, 0, 128),
+            1.0,
+        );
+        let e = expected.pixel(0, 0);
+        let g = got.pixel(0, 0);
+        for channel in 0..4 {
+            assert!(
+                (e[channel] as i32 - g[channel] as i32).abs() <= 2,
+                "通道 {channel}: flatten {g:?} 与 Frame::blend {e:?} 不一致"
+            );
+        }
+        assert!((g[3] as i32 - 192).abs() <= 2, "out alpha 应约 192：{g:?}");
+        assert!(g[0] > 195, "红通道应按直通公式归一化到约 203：{g:?}");
+        assert!(g[1] < 70, "绿通道应约 50（旧预乘错误值约 75）：{g:?}");
+    }
+
+    #[test]
+    fn translucent_highlighter_joints_are_not_double_blended() {
+        let base = Frame::filled(Size::new(64, 40), [255, 255, 255, 255]);
+        let color = Color32::from_rgba_unmultiplied(255, 255, 0, 110);
+        let highlighter = Annotation::Highlighter {
+            points: vec![
+                Pos2::new(10.0, 20.0),
+                Pos2::new(30.0, 20.0),
+                Pos2::new(50.0, 20.0),
+            ],
+            color,
+            width: 8.0,
+        };
+        let out = flatten(&base, &[highlighter], None);
+        let straight = out.pixel(20, 20);
+        let joint = out.pixel(30, 20);
+        assert_ne!(straight, [255, 255, 255, 255], "半透明高亮应真的着色");
+        assert!(
+            straight[2] < 240,
+            "半透明黄色叠加在白底上应降低蓝通道：{straight:?}"
+        );
+        assert_eq!(
+            joint, straight,
+            "拐点处三段几何重合，但同一笔迹只能合成一次：直段 {straight:?} vs 拐点 {joint:?}"
+        );
+
+        // 非共线折线、密集采样（每 3px 一个点）的多个接点同样保持与直段一致的着色。
+        let dense: Vec<Pos2> = (0..12)
+            .map(|i| Pos2::new(8.0 + i as f32 * 3.0, 10.0 + i as f32))
+            .collect();
+        let bent = Annotation::Highlighter {
+            points: dense,
+            color,
+            width: 8.0,
+        };
+        let out = flatten(&base, &[bent], None);
+        let mut inked = 0;
+        for y in 0..40 {
+            for x in 0..64 {
+                let p = out.pixel(x, y);
+                if p != [255, 255, 255, 255] {
+                    inked += 1;
+                    assert!(
+                        p[2] >= straight[2].saturating_sub(1),
+                        "接点被重复混合变深：{p:?} vs {straight:?}"
+                    );
+                }
+            }
+        }
+        assert!(inked > 40, "密集折线应当被绘制");
     }
 
     #[test]

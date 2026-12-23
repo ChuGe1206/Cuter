@@ -73,17 +73,15 @@ mod win_dialog {
     use core::ffi::c_void;
     use std::path::{Path, PathBuf};
 
-    use windows::Win32::Foundation::{
-        E_ABORT, ERROR_CANCELLED, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
-    };
+    use windows::Win32::Foundation::{E_ABORT, ERROR_CANCELLED, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize, IBindCtx,
     };
     use windows::Win32::UI::Shell::{
-        Common, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
-        FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN,
-        SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+        Common, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_NOREADONLYRETURN, FOS_OVERWRITEPROMPT,
+        FOS_PATHMUSTEXIST, FileSaveDialog, IFileSaveDialog, IShellItem,
+        SHCreateItemFromParsingName, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
     };
     use windows::core::{HRESULT, PCWSTR, PWSTR};
 
@@ -138,13 +136,11 @@ mod win_dialog {
         }
     }
 
-    /// COM 初始化状态的 RAII 守卫。
+    /// 一次成功 `CoInitializeEx(STA)` 的 RAII 守卫。
     ///
-    /// 只有**我们自己**成功初始化了套间，`drop` 时才调用 `CoUninitialize`。
-    struct ComGuard {
-        /// 是否需要在析构时反初始化。
-        uninitialize: bool,
-    }
+    /// 只有 `S_OK` / `S_FALSE` 才构造成功；析构时与那次调用配对
+    /// `CoUninitialize`。`RPC_E_CHANGED_MODE` 不算成功，不能构造这个守卫。
+    struct ComGuard;
 
     impl ComGuard {
         /// 把当前线程初始化成单线程套间（STA）。
@@ -152,23 +148,24 @@ mod win_dialog {
         /// * `S_OK` / `S_FALSE` —— 正常（`S_FALSE` 表示之前已经初始化过，引用计数 +1），
         ///   结束时必须配对调用 `CoUninitialize`。
         /// * `RPC_E_CHANGED_MODE` —— 当前线程**已经**是别的套间模型（多半是宿主程序
-        ///   自己建的 MTA）。这不是失败，文件对话框在这种线程上照样能弹出来；但此时
-        ///   我们**绝不能**调用 `CoUninitialize`，否则会把宿主已经建好的 COM 拆掉，
-        ///   之后宿主所有的 COM 调用都会失败。所以照常返回 `Some`，只把
-        ///   `uninitialize` 标成 `false`。
+        ///   自己建的 MTA），本次调用没有初始化 COM，也**绝不能**在这里调用
+        ///   `CoUninitialize`（否则会拆掉宿主建立的套间）。Common Item Dialog 要求
+        ///   UI 线程是 STA，MTA 线程不能直接承载它，所以这里按不可用处理并返回
+        ///   `None`。若将来要支持 MTA 宿主，应在独立 STA 线程创建/显示对话框。
         /// * 其它错误 —— 记录 `warn` 并返回 `None`。
         fn init() -> Option<Self> {
             // SAFETY: 第一个参数是保留参数，约定传 null；第二个参数是合法的套间枚举
             // 取值。`CoInitializeEx` 只改变当前线程的 COM 状态，不涉及内存所有权。
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr == S_OK || hr == S_FALSE {
-                return Some(Self { uninitialize: true });
+                return Some(Self);
             }
             if hr == RPC_E_CHANGED_MODE {
-                log::debug!(
-                    "当前线程已进入其它 COM 套间（RPC_E_CHANGED_MODE），沿用现成套间弹对话框"
+                log::warn!(
+                    "当前线程已初始化为其它 COM 套间（RPC_E_CHANGED_MODE），\
+                     另存为对话框需要 STA，本次无法显示"
                 );
-                return Some(Self { uninitialize: false });
+                return None;
             }
             log::warn!("COM 初始化失败（0x{:08X}），无法弹出另存为对话框", hr.0);
             None
@@ -177,9 +174,6 @@ mod win_dialog {
 
     impl Drop for ComGuard {
         fn drop(&mut self) {
-            if !self.uninitialize {
-                return;
-            }
             // SAFETY: 与上面返回 S_OK/S_FALSE 的那次 `CoInitializeEx` 一一配对，
             // 且每个守卫只析构一次，不会多调。
             unsafe { CoUninitialize() };
@@ -364,11 +358,23 @@ mod win_dialog {
 
     /// 设置对话框选项。
     fn configure_options(dialog: &IFileSaveDialog) {
-        let options = FOS_FORCEFILESYSTEM
+        // `SetOptions` 是整体替换而非按位追加。先读回系统给保存对话框的默认值，
+        // 尤其要保留 `FOS_NOREADONLYRETURN`，否则只读文件会被对话框接受，
+        // 关闭后才在 `save_as` 写文件时失败。
+        let options = match unsafe { dialog.GetOptions() } {
+            Ok(options) => options,
+            Err(err) => {
+                log::warn!("读取保存对话框选项失败：{err}");
+                FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR
+            }
+        };
+        let options = options
+            | FOS_FORCEFILESYSTEM
             | FOS_OVERWRITEPROMPT
+            | FOS_NOREADONLYRETURN
             | FOS_PATHMUSTEXIST
             | FOS_NOCHANGEDIR;
-        // SAFETY: 参数是四个标志位的按位或，`FILEOPENDIALOGOPTIONS` 只是 u32 的
+        // SAFETY: 参数是标志位的按位或，`FILEOPENDIALOGOPTIONS` 只是 u32 的
         // 透明包装，没有指针或所有权。
         if let Err(err) = unsafe { dialog.SetOptions(options) } {
             log::warn!("设置保存对话框选项失败：{err}");
@@ -701,7 +707,10 @@ mod win_dialog {
 
         #[test]
         fn decode_wide_round_trips_to_wide() {
-            assert_eq!(decode_wide(&to_wide("C:\\Users\\截图.png")), "C:\\Users\\截图.png");
+            assert_eq!(
+                decode_wide(&to_wide("C:\\Users\\截图.png")),
+                "C:\\Users\\截图.png"
+            );
             assert_eq!(decode_wide(&[]), "");
         }
 

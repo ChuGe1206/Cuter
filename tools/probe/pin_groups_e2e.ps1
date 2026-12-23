@@ -1,4 +1,4 @@
-# Pin groups end to end: the number of VISIBLE "Cuter 贴图" windows is the assertion.
+# Pin groups end to end: the number of VISIBLE Cuter pin windows is the assertion.
 #
 # ASCII only (see tools/probe/README.md).
 #
@@ -45,7 +45,7 @@ $logDir = Join-Path $env:APPDATA 'Cuter\logs'
 $logPath = Join-Path $logDir 'cuter.log'
 if (-not (Test-Path $configBackup)) { Copy-Item $configPath $configBackup -Force }
 
-$pinTitle = 'Cuter ' + [char]0x8D34 + [char]0x56FE     # "Cuter 贴图"
+$pinTitle = 'Cuter ' + [char]0x8D34 + [char]0x56FE     # "Cuter " plus the two pin-title code points
 $script:blocked = $false
 
 function Blocked-Message([string]$text) {

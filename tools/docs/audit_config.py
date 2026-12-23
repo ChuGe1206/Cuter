@@ -5,10 +5,12 @@
     python tools\\docs\\audit_config.py          # 每个配置字段被引用几次
     python tools\\docs\\audit_config.py --api    # cuter-core 里没有调用者的 pub fn
 
-「引用次数」只统计 config.rs 之外的 .rs 文件，所以次数为 0（或只有 config.rs 里那几处）
-就说明这个字段没人读——`docs/config-audit.md` 要求每个字段都有唯一作用点。
+「引用次数」只统计 config.rs 之外的 .rs 文件中的完整标识符出现次数。它是文本计数，
+不是 AST 语义分析：注释、测试代码、同名标识符也会计入。次数为 0 是没有读者的强线索，
+非零只说明“有人提到这个名字”，是否真的接到作用点仍须读代码并用真实进程验证。
 
-这不是万能的：它只能证明"有人读"，不能证明"行为对"（见文档第 6 节）。
+这不是万能的：它只能提示"有人提到"，不能证明"有人读"，更不能证明"行为对"
+（见 config-audit.md 第 5 节）。
 真正的背书仍然是真实进程里的探针。
 """
 
@@ -19,6 +21,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CRATES = ROOT / "crates"
 CONFIG = CRATES / "cuter-core/src/config.rs"
+# Only user-facing configuration structs belong in this audit. The file also contains
+# helper structs such as NameContext, LocalTime and Recovery; counting their fields as
+# settings produced noise such as NameContext.size having hundreds of "readers".
+CONFIG_STRUCTS = {
+    "Config",
+    "GeneralConfig",
+    "HotkeyConfig",
+    "CaptureConfig",
+    "AnnotateConfig",
+    "SaveConfig",
+    "PinConfig",
+    "OcrConfig",
+    "ScrollConfig",
+    "HistoryConfig",
+}
 
 
 def struct_fields(text: str) -> dict[str, list[str]]:
@@ -46,6 +63,8 @@ def audit_config() -> int:
     dead: list[tuple[str, str]] = []
     print(f"{'字段':44s} 引用次数")
     for struct, fields in struct_fields(text).items():
+        if struct not in CONFIG_STRUCTS:
+            continue
         for field in fields:
             uses = len(re.findall(rf"\b{re.escape(field)}\b", consumers))
             mark = "  <-- 没人读" if uses == 0 else ""

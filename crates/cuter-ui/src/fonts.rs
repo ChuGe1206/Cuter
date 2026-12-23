@@ -90,9 +90,13 @@ pub fn install_into_egui(ctx: &egui::Context, font: &LoadedFont) {
 /// 一个候选字体。
 #[derive(Clone, Debug)]
 pub struct Candidate {
+    /// 字体文件完整路径。
     pub path: PathBuf,
+    /// TTC 内字体索引（普通 TTF 为 0）。
     pub index: u32,
+    /// 用于设置界面展示的候选字体名称。
     pub name: &'static str,
+    /// 是否覆盖中文字符。
     pub has_cjk: bool,
 }
 
@@ -151,7 +155,12 @@ const CANDIDATE_FILES: &[(&str, u32, &str, bool)] = &[
     ("NotoSansCJK-Regular.ttc", 0, "Noto Sans CJK", true),
     ("NotoSansSC-Regular.otf", 0, "Noto Sans SC", true),
     ("SourceHanSansSC-Regular.otf", 0, "Source Han Sans SC", true),
-    ("wqy-microhei.ttc", 0, "WenQuanYi Micro Hei（文泉驿微米黑）", true),
+    (
+        "wqy-microhei.ttc",
+        0,
+        "WenQuanYi Micro Hei（文泉驿微米黑）",
+        true,
+    ),
     ("PingFang.ttc", 0, "PingFang SC（苹方）", true),
     // ---- 拉丁兜底 ----
     ("segoeui.ttf", 0, "Segoe UI", false),
@@ -182,9 +191,12 @@ pub fn candidates() -> Vec<Candidate> {
     out
 }
 
-/// 字体文件的魔数校验：避免把损坏文件或占位文件读进来。
+/// 字体容器的魔数校验：只放行 egui/ab_glyph 能直接解析的原始 sfnt 容器。
+///
+/// WOFF 等网页压缩封装即使魔数合法，底层字体解析器也不接受；这里不能把它们
+/// 当成可用字体交给 egui，否则会在下一帧排字时 panic。
 #[must_use]
-fn looks_like_font(bytes: &[u8]) -> bool {
+fn has_supported_font_header(bytes: &[u8]) -> bool {
     if bytes.len() < 12 {
         return false;
     }
@@ -193,9 +205,19 @@ fn looks_like_font(bytes: &[u8]) -> bool {
         [0x00, 0x01, 0x00, 0x00] // TrueType
             | b"true"             // Apple TrueType
             | b"OTTO"             // CFF / OpenType
-            | b"ttcf"             // TrueType Collection
-            | b"wOFF"             // Web Open Font Format
+            | b"ttcf" // TrueType Collection
     )
+}
+
+/// 校验字体不仅能读出表目录，还能真正解析指定 face。
+///
+/// 只验 4 字节魔数不够：截断、表目录越界或 TTC face 索引不存在的文件都能伪造
+/// 头部，随后 epaint 在构建字体图集时会直接 panic。这里复用导出路径已经在用的
+/// `ab_glyph`（底层 ttf-parser）完整解析一次，失败就让调用方继续尝试下一个候选。
+#[must_use]
+fn looks_like_font(bytes: &[u8], index: u32) -> bool {
+    has_supported_font_header(bytes)
+        && ab_glyph::FontRef::try_from_slice_and_index(bytes, index).is_ok()
 }
 
 /// 装载系统字体。
@@ -210,9 +232,10 @@ pub fn load_system_font(preferred: Option<&str>) -> Option<LoadedFont> {
     let candidates = candidates();
 
     if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(font) = try_load_preferred(pref) {
-            return Some(font);
-        }
+        && let Some(font) = try_load_preferred(pref)
+    {
+        return Some(font);
+    }
 
     for candidate in &candidates {
         if let Some(font) = try_load(candidate) {
@@ -262,10 +285,11 @@ fn try_load_preferred(preferred: &str) -> Option<LoadedFont> {
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         if (file_name.contains(&needle) || candidate.name.to_ascii_lowercase().contains(&needle))
-            && let Some(font) = try_load(&candidate) {
-                log::info!("按关键字「{preferred}」匹配到字体：{}", font.path.display());
-                return Some(font);
-            }
+            && let Some(font) = try_load(&candidate)
+        {
+            log::info!("按关键字「{preferred}」匹配到字体：{}", font.path.display());
+            return Some(font);
+        }
     }
 
     log::warn!("设置里指定的字体「{preferred}」没找到，回退到自动探测");
@@ -280,7 +304,7 @@ fn try_load(candidate: &Candidate) -> Option<LoadedFont> {
             return None;
         }
     };
-    if !looks_like_font(&bytes) {
+    if !looks_like_font(&bytes, candidate.index) {
         log::debug!("{} 不是有效的字体文件", candidate.path.display());
         return None;
     }
@@ -306,13 +330,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn magic_number_check_accepts_known_font_headers() {
-        assert!(looks_like_font(&[0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]));
-        assert!(looks_like_font(b"ttcf__________"));
-        assert!(looks_like_font(b"OTTO__________"));
-        assert!(!looks_like_font(b"not a font!!"));
-        assert!(!looks_like_font(b"short"));
-        assert!(!looks_like_font(&[]));
+    fn header_check_accepts_sfnt_and_rejects_woff_or_unknown_data() {
+        assert!(has_supported_font_header(&[
+            0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(has_supported_font_header(b"ttcf__________"));
+        assert!(has_supported_font_header(b"OTTO__________"));
+        assert!(!has_supported_font_header(b"wOFF__________"));
+        assert!(!has_supported_font_header(b"not a font!!"));
+        assert!(!has_supported_font_header(b"short"));
+        assert!(!has_supported_font_header(&[]));
+    }
+
+    #[test]
+    fn truncated_font_with_valid_magic_is_rejected() {
+        let mut truncated = vec![0u8; 64];
+        truncated[..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        assert!(has_supported_font_header(&truncated));
+        assert!(
+            !looks_like_font(&truncated, 0),
+            "只有合法魔数、缺少完整表目录的字体必须被拒绝，不能交给 egui panic"
+        );
+
+        let mut woff = vec![0u8; 64];
+        woff[..4].copy_from_slice(b"wOFF");
+        assert!(!looks_like_font(&woff, 0));
     }
 
     #[test]
@@ -332,7 +374,7 @@ mod tests {
             // 无字体环境（极端精简容器）不算失败
             return;
         };
-        assert!(looks_like_font(font.bytes));
+        assert!(looks_like_font(font.bytes, font.index));
         assert!(!font.name.is_empty());
         assert_eq!(
             font.font_ref().bytes.len(),

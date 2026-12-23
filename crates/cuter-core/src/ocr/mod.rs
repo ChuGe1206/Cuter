@@ -37,6 +37,7 @@ pub struct TextBlock {
     pub quad: [crate::geom::Point; 4],
     /// 轴对齐包围盒，方便直接拿来做高亮绘制。
     pub bounds: Rect,
+    /// 识别出的文本（保留引擎返回的原始换行）。
     pub text: String,
     /// 置信度 0.0-1.0。
     pub score: f32,
@@ -134,9 +135,19 @@ impl TextBlock {
     }
 }
 
+/// 前一段输出末尾与下一行开头是否都是拉丁字母/数字：是则重排成段时要补一个空格。
+fn needs_latin_word_gap(previous: &str, next: &str) -> bool {
+    matches!(
+        (previous.chars().last(), next.chars().next()),
+        (Some(left), Some(right))
+            if left.is_ascii_alphanumeric() && right.is_ascii_alphanumeric()
+    )
+}
+
 /// 一次识别的完整结果。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OcrResult {
+    /// 按引擎输出顺序排列的文本块。
     pub blocks: Vec<TextBlock>,
     /// 引擎耗时（毫秒），用于诊断。
     pub elapsed_ms: u64,
@@ -156,6 +167,11 @@ impl OcrResult {
             // 简单分段：以标点结尾的行视为段落结束
             let mut out = String::new();
             for line in lines.drain(..) {
+                // 无标点的英文/数字续行仍属于同一段，但直连会把两个词粘成一个
+                // （"Hello" + "world" → "Helloworld"）。中文之间则保持原有的直连行为。
+                if needs_latin_word_gap(&out, line) {
+                    out.push(' ');
+                }
                 out.push_str(line);
                 if line.ends_with(['。', '！', '？', '.', '!', '?', '；', ';']) {
                     out.push('\n');
@@ -170,6 +186,7 @@ impl OcrResult {
         }
     }
 
+    /// 是否没有识别出任何文本块。
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
@@ -242,9 +259,7 @@ fn vertical_columns(blocks: &[TextBlock]) -> Option<Vec<usize>> {
     for index in by_x {
         let bounds = blocks[index].bounds;
         match columns.last_mut() {
-            Some((left, right, members))
-                if bounds.x.max(*left) < bounds.right().min(*right) =>
-            {
+            Some((left, right, members)) if bounds.x.max(*left) < bounds.right().min(*right) => {
                 *left = (*left).min(bounds.x);
                 *right = (*right).max(bounds.right());
                 members.push(index);
@@ -351,9 +366,16 @@ mod tests {
         assert_eq!(block.bounds, Rect::new(0, 0, 100, 100));
         assert!(!block.is_axis_aligned(), "斜框不该被当成轴对齐");
         assert_eq!(block.area(), 5000, "菱形面积是包围盒的一半");
-        assert_eq!(block.top_left_corner(), Point::new(50, 0), "徽标挂在最上的角");
+        assert_eq!(
+            block.top_left_corner(),
+            Point::new(50, 0),
+            "徽标挂在最上的角"
+        );
         assert!(block.contains(Point::new(50, 50)), "中间必须在");
-        assert!(!block.contains(Point::new(5, 5)), "左上角在包围盒里、在四边形外");
+        assert!(
+            !block.contains(Point::new(5, 5)),
+            "左上角在包围盒里、在四边形外"
+        );
         assert!(!block.contains(Point::new(95, 95)), "右下角同理");
     }
 
@@ -389,17 +411,18 @@ mod tests {
             Some(1),
             "包围盒左上角那块只有小框真的覆盖"
         );
-        assert_eq!(result.block_at(Point::new(50, 50)), Some(0), "菱形中间是大框");
+        assert_eq!(
+            result.block_at(Point::new(50, 50)),
+            Some(0),
+            "菱形中间是大框"
+        );
     }
 
     #[test]
-    fn plain_text_paragraph_mode_breaks_on_punctuation() {        let result = OcrResult {
+    fn plain_text_paragraph_mode_breaks_on_punctuation() {
+        let result = OcrResult {
             blocks: vec![
-                TextBlock::from_quad(
-                    [Point::ZERO; 4],
-                    "第一句话。".into(),
-                    1.0,
-                ),
+                TextBlock::from_quad([Point::ZERO; 4], "第一句话。".into(), 1.0),
                 TextBlock::from_quad([Point::ZERO; 4], "第二句".into(), 1.0),
             ],
             elapsed_ms: 3,
@@ -409,10 +432,37 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_reflow_keeps_word_boundaries_between_latin_and_digit_blocks() {
+        let blocks = ["Hello", "world", "2025", "10"];
+        let result = OcrResult {
+            blocks: blocks
+                .into_iter()
+                .map(|text| TextBlock::from_quad([Point::ZERO; 4], text.into(), 1.0))
+                .collect(),
+            elapsed_ms: 1,
+        };
+        assert_eq!(result.plain_text(true), "Hello world 2025 10\n");
+
+        // 中文续行仍直连，不因修复英文而凭空插入空格。
+        let chinese = OcrResult {
+            blocks: vec![
+                TextBlock::from_quad([Point::ZERO; 4], "你好".into(), 1.0),
+                TextBlock::from_quad([Point::ZERO; 4], "世界".into(), 1.0),
+            ],
+            elapsed_ms: 1,
+        };
+        assert_eq!(chinese.plain_text(true), "你好世界\n");
+    }
+
+    #[test]
     fn disabled_engine_reports_error_and_not_ready() {
         let engine = DisabledEngine;
         assert!(!engine.is_ready());
-        assert!(engine.recognize(&Frame::new(crate::geom::Size::new(1, 1))).is_err());
+        assert!(
+            engine
+                .recognize(&Frame::new(crate::geom::Size::new(1, 1)))
+                .is_err()
+        );
     }
 
     /// 命中测试：重叠时给**最小**的那个（用户指的是那一小段，不是包着它的大块）。
@@ -443,8 +493,16 @@ mod tests {
             blocks: vec![big, small],
             elapsed_ms: 1,
         };
-        assert_eq!(result.block_at(Point::new(30, 20)), Some(1), "重叠处该给最小的");
-        assert_eq!(result.block_at(Point::new(150, 20)), Some(0), "只落在大块里");
+        assert_eq!(
+            result.block_at(Point::new(30, 20)),
+            Some(1),
+            "重叠处该给最小的"
+        );
+        assert_eq!(
+            result.block_at(Point::new(150, 20)),
+            Some(0),
+            "只落在大块里"
+        );
         assert_eq!(result.block_at(Point::new(300, 20)), None, "谁都不含这个点");
         // 边界是左闭右开（与 `Rect::contains` 一致）
         assert_eq!(result.block_at(Point::new(200, 20)), None);
@@ -467,7 +525,11 @@ mod tests {
     }
 
     fn texts_of(result: &OcrResult) -> Vec<&str> {
-        result.blocks.iter().map(|block| block.text.as_str()).collect()
+        result
+            .blocks
+            .iter()
+            .map(|block| block.text.as_str())
+            .collect()
     }
 
     /// 整页竖排：从右到左的列，列内从上到下；引擎给的左→右乱序要被纠正。
@@ -521,7 +583,11 @@ mod tests {
             0.9,
         );
         let result = OcrResult {
-            blocks: vec![vertical_box("左", 180, 60), horizontal, vertical_box("右", 420, 60)],
+            blocks: vec![
+                vertical_box("左", 180, 60),
+                horizontal,
+                vertical_box("右", 420, 60),
+            ],
             elapsed_ms: 1,
         }
         .in_reading_order();

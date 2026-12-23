@@ -109,6 +109,11 @@ impl ScreenCapture for WindowsCapture {
         if region.is_empty() {
             return Err(Error::EmptyRegion(region));
         }
+        // BitBlt 只保证在目标上裁剪，不会替我们拒绝桌外源区域；DIB 又是零初始化，
+        // 直接抓取会把未覆盖部分伪装成不透明纯黑。先确认整块区域都在虚拟桌面的
+        // 包围矩形内（部分越界也拒绝，保证返回 Frame 的尺寸/坐标与请求严格一致）。
+        let desktop = virtual_bounds(&self.monitors()?);
+        ensure_region_covered(region, desktop)?;
         capture_rect_impl(region)
     }
 
@@ -251,6 +256,14 @@ fn device_name(sz_device: &[u16]) -> String {
 /// `right <= left` 或 `bottom <= top` 会自动退化成空矩形。
 fn rect_from_win32(rect: &RECT) -> Rect {
     Rect::from_ltrb(rect.left, rect.top, rect.right, rect.bottom)
+}
+
+/// 捕获区域必须完整落在虚拟桌面内；空区域或任何部分越界都按 `EmptyRegion` 拒绝。
+fn ensure_region_covered(region: Rect, desktop: Rect) -> Result<()> {
+    if region.is_empty() || desktop.is_empty() || !desktop.contains_rect(region) {
+        return Err(Error::EmptyRegion(region));
+    }
+    Ok(())
 }
 
 /// 捕获瞬间的鼠标位置（全局物理坐标）；没有输入桌面（服务会话）时返回 `None`。
@@ -641,6 +654,29 @@ mod tests {
         assert!(matches!(err, Error::EmptyRegion(r) if r == Rect::ZERO));
     }
 
+    #[test]
+    fn region_coverage_rejects_outside_or_partial_rectangles() {
+        let desktop = Rect::new(-1920, 0, 4480, 1440);
+        // 负原点的左侧屏内区域合法。
+        assert!(ensure_region_covered(Rect::new(-100, 10, 100, 100), desktop).is_ok());
+        assert!(ensure_region_covered(desktop, desktop).is_ok());
+        for rejected in [
+            Rect::ZERO,
+            Rect::new(2560, 100, 10, 10),    // 完全在右侧之外
+            Rect::new(-2000, 10, 100, 100),  // 左侧部分越界
+            Rect::new(2500, 1400, 100, 100), // 右下部分越界
+            desktop.inflate(1),
+        ] {
+            let err =
+                ensure_region_covered(rejected, desktop).expect_err("空/桌外/部分越界必须拒绝");
+            assert!(
+                matches!(err, Error::EmptyRegion(region) if region == rejected),
+                "错误必须携带原始请求区域：{err}"
+            );
+        }
+        assert!(ensure_region_covered(Rect::new(0, 0, 1, 1), Rect::ZERO).is_err());
+    }
+
     /// `COLORREF`（`0x00BBGGRR`，注意与 RGB 相反）→ `(r, g, b)`。
     fn colorref_to_rgb(color: u32) -> (u8, u8, u8) {
         (
@@ -810,7 +846,8 @@ mod tests {
 
     #[test]
     #[ignore = "需要交互式桌面（无桌面会话 / CI 上会失败）"]
-    fn capture_desktop_smoke() {        let capture = WindowsCapture::new().unwrap();
+    fn capture_desktop_smoke() {
+        let capture = WindowsCapture::new().unwrap();
         let shot = capture.capture_desktop().unwrap();
 
         assert_eq!(

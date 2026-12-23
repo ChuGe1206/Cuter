@@ -42,6 +42,7 @@ use windows::Media::Ocr::OcrEngine as WinOcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::HSTRING;
+use windows_future::AsyncStatus;
 
 /// 在**当前线程**上初始化 WinRT。
 ///
@@ -110,13 +111,18 @@ impl WindowsOcr {
 
         let requested = language.map(str::trim).filter(|s| !s.is_empty());
         let engine = if let Some(tag) = requested {
-            match WinOcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from(tag))?)
-            {
+            match WinOcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from(
+                tag,
+            ))?) {
                 Ok(engine) => engine,
                 Err(err) => {
-                    let fallback = WinOcrEngine::TryCreateFromUserProfileLanguages()
-                        .map_err(|e| Error::Ocr(format!("系统未安装「{tag}」的 OCR 组件（{err}），\
-                             且无法回退到用户偏好语言：{e}")))?;
+                    let fallback =
+                        WinOcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| {
+                            Error::Ocr(format!(
+                                "系统未安装「{tag}」的 OCR 组件（{err}），\
+                             且无法回退到用户偏好语言：{e}"
+                            ))
+                        })?;
                     let fallback_tag = fallback.RecognizerLanguage()?.LanguageTag()?;
                     log::warn!("指定的 OCR 语言「{tag}」不可用（{err}），已回退到 {fallback_tag}");
                     fallback
@@ -196,31 +202,70 @@ fn wait_for_async<T>(operation: &windows_future::IAsyncOperation<T>) -> Result<T
 where
     T: windows::core::RuntimeType + 'static,
 {
-    use windows_future::AsyncStatus;
-
+    let started = std::time::Instant::now();
     loop {
         let status = operation
             .Status()
             .map_err(|err| Error::Ocr(format!("读取异步状态失败：{err}")))?;
-        if status == AsyncStatus::Completed {
-            break;
+        match classify_async_wait(status, started.elapsed()) {
+            AsyncWait::Completed => break,
+            AsyncWait::Canceled => return Err(Error::Ocr("识别操作被取消".into())),
+            AsyncWait::Failed => {
+                let code = operation
+                    .ErrorCode()
+                    .map_err(|err| Error::Ocr(format!("读取错误码失败：{err}")))?;
+                return Err(Error::Ocr(format!("识别失败：{code}")));
+            }
+            AsyncWait::Closed => return Err(Error::Ocr("识别操作已关闭，无法取回结果".into())),
+            AsyncWait::TimedOut => {
+                return Err(Error::Ocr(format!(
+                    "识别超时（超过 {} 秒仍未完成）",
+                    ASYNC_WAIT_TIMEOUT.as_secs()
+                )));
+            }
+            // Started：继续等。
+            AsyncWait::Pending => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
-        if status == AsyncStatus::Canceled {
-            return Err(Error::Ocr("识别操作被取消".into()));
-        }
-        if status == AsyncStatus::Error {
-            let code = operation
-                .ErrorCode()
-                .map_err(|err| Error::Ocr(format!("读取错误码失败：{err}")))?;
-            return Err(Error::Ocr(format!("识别失败：{code}")));
-        }
-        // Started / Closed：继续等
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
     operation
         .GetResults()
         .map_err(|err| Error::Ocr(format!("取回识别结果失败：{err}")))
+}
+
+/// 单次识别等待的硬上限：引擎/驱动卡死时不能让 `ocr_busy` 永远不释放。
+const ASYNC_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsyncWait {
+    Pending,
+    Completed,
+    Canceled,
+    Failed,
+    Closed,
+    TimedOut,
+}
+
+fn classify_async_wait(status: AsyncStatus, elapsed: std::time::Duration) -> AsyncWait {
+    if status == AsyncStatus::Completed {
+        AsyncWait::Completed
+    } else if status == AsyncStatus::Canceled {
+        AsyncWait::Canceled
+    } else if status == AsyncStatus::Error {
+        AsyncWait::Failed
+    } else if status == AsyncStatus::Started {
+        if elapsed >= ASYNC_WAIT_TIMEOUT {
+            AsyncWait::TimedOut
+        } else {
+            AsyncWait::Pending
+        }
+    } else {
+        // windows-future 0.3.2 没有投影 `Closed`（WinRT 原始值 4）；其它未知终态也按关闭
+        // 处理。Closed 永远等不到 Completed，以前把它当 Started 一样 sleep 会死循环。
+        AsyncWait::Closed
+    }
 }
 
 impl OcrEngine for WindowsOcr {
@@ -355,6 +400,37 @@ mod tests {
         // 这条不需要 OCR 组件，也不该 panic
         let empty = Frame::new(Size::ZERO);
         assert!(WindowsOcr::to_software_bitmap(&empty).is_err());
+    }
+
+    #[test]
+    fn async_wait_classifies_closed_and_timeout_instead_of_spinning_forever() {
+        use std::time::Duration;
+
+        assert_eq!(
+            classify_async_wait(AsyncStatus::Started, Duration::ZERO),
+            AsyncWait::Pending
+        );
+        assert_eq!(
+            classify_async_wait(AsyncStatus::Completed, Duration::ZERO),
+            AsyncWait::Completed
+        );
+        assert_eq!(
+            classify_async_wait(AsyncStatus::Canceled, Duration::ZERO),
+            AsyncWait::Canceled
+        );
+        assert_eq!(
+            classify_async_wait(AsyncStatus::Error, Duration::ZERO),
+            AsyncWait::Failed
+        );
+        assert_eq!(
+            classify_async_wait(AsyncStatus(4), Duration::ZERO),
+            AsyncWait::Closed,
+            "Closed 必须立刻失败，不能继续轮询"
+        );
+        assert_eq!(
+            classify_async_wait(AsyncStatus::Started, ASYNC_WAIT_TIMEOUT),
+            AsyncWait::TimedOut
+        );
     }
 
     /// 真机：系统至少要有一种 OCR 语言，且能创建引擎并识别出一张带文字的图。

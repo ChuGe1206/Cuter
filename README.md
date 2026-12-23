@@ -1,6 +1,6 @@
 # Cuter
 
-[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/ChuGe1206/Cuter)](https://github.com/ChuGe1206/Cuter/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078d4)](https://github.com/ChuGe1206/Cuter/releases/latest)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-dea584)](rust-toolchain.toml)
@@ -169,7 +169,7 @@ cargo run -p cuter-app --example dump_icon -- crates/cuter-app/assets/cuter.ico
 截图类软件的很多行为单元测试证明不了：像素内容是否正确、遮罩里会不会混进自己的窗口、托盘按 `Esc` 是否关闭、贴图拖进资源管理器对方能否收到。因此项目提供一组真实操作桌面的探针：开窗口、发按键、抓屏幕，对着像素和日志断言。
 
 ```shell
-cargo test --workspace                             # 348 个单元测试（另有 11 个需要桌面的被忽略）
+cargo test --workspace                             # 488 个默认测试通过（另有 11 个 ignored，需要桌面、外网或模态框）
 powershell -File .\tools\probe\run_all.ps1         # 32 个桌面探针，约 25 分钟
 powershell -File .\tools\probe\run_all.ps1 -Quick  # 26 个快速探针，约 5 分钟
 powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单测 + i18n + 文档引用 + release 构建
@@ -177,9 +177,28 @@ powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单
 
 探针退出码：`0` 通过，`1` 失败，`2` 环境不允许运行（例如键盘被其他程序占用）。跳过不等于通过，`run_all.ps1` 会单独列出。
 
+### 0.1.83 验收快照（2026-12-23）
+
+- `cargo test --workspace`：**488 passed / 0 failed / 11 ignored**（Windows x64 MSVC 目标；
+  ignored 是需要交互桌面、模态另存为对话框、外网或真实 Paddle 服务的既有测试，**不算通过**）。
+- `cargo clippy --workspace --all-targets -- -D warnings`：exit 0；`cargo build --release` 成功，
+  `target/release/cuter.exe` 为 **9,243,136 字节**，FileVersion **0.1.83**。
+  同版便携包 `dist/cuter-0.1.83-portable-x64.zip` 为 **4,434,954 字节**，
+  其解压自运行/日志隔离自检 PASS；安装包 `dist/cuter-0.1.83-x64-setup.exe` 约 5.14 MB，**没有**把安装包探针算作已跑。
+- i18n 为 keys 485 / entries 501 / MISSING 0；文档引用检查 24 个 Markdown 文件、HANDOFF 107 个
+  唯一小节；配置审计 exit 0；34 个探针脚本纯 ASCII 无 BOM。
+- **32 个探针 / Quick 26 个是当前套件的发现数量**，不是“全部通过”的数字。本次验证只跑无头
+  单测、clippy、构建及便携包自检，**未批量运行桌面探针**，也未执行 11 个 ignored 测试；
+  需要真实键鼠、注册表、通知、混合 DPI 或多屏的行为仍须在交互式真机复验。详见
+  `docs/BUG-AUDIT.md` 的全量台账与验收记录。
+
 ## 性能
 
-在开发机（1080p、125% 缩放、单显示器）上实测：
+以下数字是 **0.1.54 发出包在开发机（1080p、125% 缩放、单显示器）上的重测记录，0.1.55
+写回本表**（见 `docs/HANDOFF.md` 第 76 节），**不是 0.1.70 至 0.1.83 的重新实测，也不是后续版本的
+性能保证**。0.1.56 起增加了闲置工作集回收，0.1.62 调整了待命心跳，0.1.66 起字体装有后
+不再卸载，因此内存、空闲占用和启动耗时都可能与下表不同；复测请对当前包重新运行下面两条
+命令并记录版本、后端与采样次数。
 
 | 指标 | 数值 |
 |---|---|
@@ -188,7 +207,14 @@ powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单
 | `--full` 进程启动到 PNG 落盘 | 中位 140 到 170 ms |
 | 托盘待命私有内存 | 约 29 MB，闲置半分钟后工作集回收到个位数 MB |
 
-换机器会有差异，也可能随版本变化。复现命令见 `tools/probe/perf_probe.ps1` 与 `tools/probe/latency_probe.ps1`。
+其中“私有内存约 29 MB”只适用于**尚未打开过任何窗口**的纯托盘进程；打开过设置等窗口后，
+0.1.66 实测私有提交约 51.5 MB 且不再回落（工作集仍会被 `EmptyWorkingSet` 回收）。表中 exe
+“8.6 MB”也是上述 0.1.54 包的旧值，后续包请以 `dist\` 实际产物为准。换机器会有差异，也会
+随版本变化。复现命令见 `tools/probe/perf_probe.ps1` 与 `tools/probe/latency_probe.ps1`。
+
+0.1.83 只核实了**构建产物大小与版本资源**（见上面的验收快照：exe 9,243,136 字节、便携包
+4,434,954 字节），**没有重测**表里的冷启动、`--full` 延迟或待命内存；不要把这些体积数字当作
+性能复测，等待真机测量的项目仍保持“历史记录”口径。
 
 ## 已知限制
 
@@ -196,6 +222,7 @@ powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单
 - **多显示器混合缩放未验证**：开发环境只有单屏，检测到混合缩放时程序会提示改用「当前显示器」
 - **屏幕翻译、以图搜图未实现**：这类功能需要外部 HTTP 端点，程序不内置服务
 - **自动滚动**在部分程序中无效，它们忽略合成的滚轮消息
+- **OCR 混排的阅读顺序**：默认 Windows OCR 对竖排/旋转文本只回轴对齐矩形；在线引擎可回四点框，整页纯竖排会按列重排，但横竖混排仍保持引擎原始顺序（尚无真实混排样本验证）
 - **macOS / Linux 未实现**：`ScreenCapture` trait 已隔离平台差异，但 Wayland 不提供帧缓冲，无法实现冻结遮罩
 
 ## 反馈问题
@@ -208,4 +235,8 @@ powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单
 
 ## 许可证
 
-[GPL-3.0-or-later](LICENSE)。
+从 0.1.74 起，Cuter 的原创代码与文档采用 [MIT + NO CLAUDE License 1.0（MITNC-1.0）](LICENSE)，SPDX 标识符为 `LicenseRef-MITNC-1.0`。
+
+MITNC-1.0 基于 MIT，但排除了 Anthropic, PBC 及其关联方，属于**源码可用（source-available）**许可证，**不是 OSI 认可的开源许可证**。完整条款见 [LICENSE](LICENSE)。更早发布的版本仍按 `GPL-3.0-or-later` 授权，已经取得的 GPL 权利不会因本次变更而撤销。
+
+第三方 crate、字体等保留各自许可证，不随本项目改用 MITNC-1.0。权属、依赖许可盘点和迁移影响见 [许可证迁移说明](docs/LICENSE-MIGRATION.md)。

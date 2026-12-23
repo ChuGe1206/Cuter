@@ -1,0 +1,111 @@
+# Cuter 代码规范落地与合规台账
+
+> 适用规范：`docs/code-standards/README.md`、`AGENTS.md`、`00-通用规范.md`、`03-Rust开发规范.md`、`06-日志规范.md`、`07-常量与配置规范.md`。
+> React/Vue 规范不适用于本纯 Rust 桌面项目。
+
+## 1. 基线（0.1.82 → 0.1.83 治理起点）
+
+扫描口径：`crates/**/*.rs`，产品代码统计排除 `#[cfg(test)] mod tests` 尾部与 `examples/`、`build.rs`；函数长度/参数数量为按行大括号/逗号的启发式近似，仅用于发现超限候选。
+
+| 项目 | 基线 |
+|---|---|
+| Rust 文件 / 行数 | 47 个 / 44,163 行 |
+| `cargo fmt --all --check` | **失败**：551 个 diff hunk，涉及 41/47 个文件；无 `rustfmt.toml` |
+| 日志 | 产品源码 `log::*` **207** 处（112 处带格式插值）；`tracing` **0**；`#[instrument]` **0** |
+| `println!/eprintln!/dbg!`（产品） | 23 处（CLI 子命令输出、日志系统自身 bootstrap、少量调试输出） |
+| `_ =`（产品） | 86 处，部分为有意忽略 channel send/explorer 启动，但未逐处说明 |
+| 环境变量读取（产品） | 9 处，分散在 app/logging/single_instance/config/fonts |
+| 实际 panic `expect()` | 约 10 处，多数带不变量说明；`unwrap()` 产品代码无（唯一样例为文档示例） |
+| `unsafe` 站点 | 174 处；前 3 行找不到 `SAFETY:` 的启发式命中 29 处，需逐块复核，不能直接当 29 个违规 |
+| 函数 > 50 行（近似） | 83 个；最长 `app.rs::declare_viewports` 约 575 行，其次 `toolbar.rs::draw_icon` 约 323 行、`pin.rs::ui` 约 318 行 |
+| 函数 > 4 参数（近似） | 74 个；例 `tray_panel.rs::menu_row` 8 个参数、`toolbar.rs::icon_button` 7 个 |
+| `bool` 参数函数 | 31 个（含 root-host 新增 Win32 辅助） |
+| 缺失文档 lint | `missing_docs` 未启用；库根无 `#![deny(missing_docs)]`，二进制无 `#![warn(missing_docs)]` |
+| CI | 仅 clippy/test/i18n/release；无 fmt、MSRV、cargo-audit、cargo-deny job |
+| TODO/FIXME | 0 |
+| 测试状态 | 0.1.82：488 passed / 0 failed / 11 ignored；clippy `-D warnings` 通过 |
+
+## 2. 规则例外（Rule-Exception）与项目裁决
+
+### RE-001 · 日志继续使用 `log` + 自研滚动 writer（`RUST-LOG-01..04`）
+- **原因**：Cuter 是单进程桌面工具，不是多服务/async 服务；日志需求是离线可读诊断、按大小滚动、探针脚本读取，以及 `CUTER_LOG` 级别控制。现有 `logging.rs` 已实现滚动/线程安全/probe 兼容；全量迁 `tracing` 需要重写 subscriber 与所有探针读取格式，且会影响 0.1.79–0.1.82 的稳定性回归链。
+- **风险**：日志仍为文本格式，字段检索能力弱于 tracing；新代码不得再新增无意义字符串拼接噪声。
+- **替代要求**：新增关键节点沿用现有 `log` 级别语义；错误带 `{err}`/debug；不新增敏感字段；新增日志需可被探针检索（固定事件名）。
+- **失效条件**：下一次 logging 重构或 0.2.0 前复核；若需要跨进程 trace/结构化采集，则提升为必做迁移。
+
+### RE-002 · CLI 子命令与 logging bootstrap 的 stdout/stderr（`RUST-LOG-01` / AGENTS #6）
+- **原因**：`--version`、`--full --out`、`--list-monitors` 等无界面子命令的**产品输出约定**就是 stdout；日志系统初始化失败时只能写 stderr。
+- **风险**：与产品日志混用时难以机器区分；脚本需按行/前缀解析。
+- **替代要求**：GUI/后台路径不得新增 `println!`；仅 CLI 输出与 bootstrap 允许；不记录敏感信息。
+
+### RE-003 · 存量格式一次性基线（`RUST-FRAME-01` vs 规范 README §3.2）
+- **裁决**：本仓库当前全部源码尚未提交，增量格式化无法形成干净的 blame 边界；在 0.1.83 做一次 `cargo fmt --all` 基线，随后 CI 强制 `--check`，不再接受未格式化新增代码。以“格式大 diff 一次完成 + 之后不再污染”替代“逐模块多轮格式 diff”。
+- **风险**：与许可证迁移等未提交改动叠加，diff 体积大；先完成功能改动、跑测试再统一 fmt，最后用 `git diff -w`/测试确认语义不变。
+
+### RE-004 · 存量超大函数与超多参数（`GEN-FUNC` / `RUST-CONC` 等）
+- **裁决**：0.1.83 先治理**本次通知后新增/改动的 root-host 代码**，存量 83 个超长函数、74 个多参数函数登记基线，按模块分批拆分；禁止为压行数把逻辑塞进闭包或改变 UI 顺序。
+- **首批对象**：优先选择可纯提取的 UI/工具函数；`app.rs::declare_viewports` 575 行与核心状态机相关，先在后续版本以独立小步拆（先提取每个视口声明分支，逐次跑真实回归）。
+- **风险**：一次性大拆会引入行为回归；未拆部分继续算技术债。
+
+### RE-005 · 依赖审计工具本地缺失（`RUST-SEC-06`）
+- **现状**：本机未安装 `cargo-audit` / `cargo-deny`，离线构建无法拉取安装；CI 增加 job 后由 GitHub runner 安装。
+- **风险**：本地验收不能声称已跑过 audit/deny；需要在联网环境/CI 首次运行确认 license 白名单与 advisory DB 结果。
+
+### RE-006 · `panic = "abort"` 与 `catch_unwind`
+- `Cargo.toml` release profile 设置 `panic = "abort"`；项目没有依赖 `catch_unwind` 的行为（后续改动需确认）。符合 RUST-PERF-05 的“显式声明并确认不用 catch_unwind”，本条目仅跟踪。
+
+### RE-007 · 焦点确认的短命重试线程（`RUST-CONC-08`）
+- **原因**：sniplite 要求首次 SetForegroundWindow 后约 32ms 再确认一次，不能阻塞 UI 线程；该线程只 sleep 32ms + 一次只读焦点确认，然后立即退出，没有外部 IO、没有共享锁、没有无限循环。为这一处改成 `egui::Context` 定时器需要把共享状态穿过 `apply_geometry_fix` 闭包，增加改动面且收益仅为消掉一个 32ms 短命线程。
+- **风险**：每次遮罩/几何 settle 创建一个极短命线程，开销可忽略；spawn 失败已改为 WARN 日志而非静默丢弃。
+- **失效条件**：下一次焦点逻辑重构或 0.2.0 前复核；若重试间隔变长或做任何阻塞 IO，必须迁移到定时器/有界线程池。
+
+### RE-008 · `missing_docs` 已关闭（`RUST-DOC-01`）
+- **结果**：已补齐 `cuter-core` 原有 158 条 + `cuter-ui` 113 条公共 API 文档；`cuter-core`、`cuter-ui` 根启用并保留 `#![deny(missing_docs)]`，`cuter-app` 根启用 `#![warn(missing_docs)]`。`cargo check --workspace --lib --bins` 三个 crate 全部零 `missing_docs` 告警，本例外关闭。
+- **说明**：为 widget/枚举变体/字段写的文档遵循“说明业务语义/单位/坐标约定”，没有用空注释或 `allow` 绕过。
+
+## 3. 0.1.83 先做的修复（新代码不欠账）
+
+1. `desktop.rs` root-host 辅助的 `bool` 位置参数 → `WindowLayer` / `WindowVisibility` / `CloakState` 枚举。
+2. `RootOverlayState.painted` + 两个 `root_settings_*` bool → `RootOverlayPhase::Painted` 与 `RootSettingsReveal` 枚举。
+3. 焦点 32ms 重试从游离 `std::thread::spawn` → `egui::Context` 定时 + logic 处理；`OVERLAY_FOCUS_RETRY` 具名 Duration。
+4. root-host 的 `_ = UiWake::...` → `if !ok { log::warn!(...) }` 或明确理由注释；窗口标题具名。
+5. `CUTER_OVERLAY_DEFERRED` 环境变量集中到启动配置/单一 helper 并校验（不再散落在 `open_overlay`）。
+6. 新增/修改代码通过 fmt/clippy/tests。
+
+## 4. 自动化门禁清单（RUST-FRAME 系列）
+
+- `rustfmt.toml` + CI `cargo fmt --all --check`
+- CI MSRV job：`rust-toolchain` 指定 `1.88.0` 并 `cargo check --workspace --all-targets`（按 `workspace.package.rust-version`）
+- `#![warn(missing_docs)]`（库 `#![deny(missing_docs)]`）逐 crate 打开：先量化告警，再补公共文档；不用 `allow` 绕过
+- `cargo-audit` / `cargo-deny` CI job + `deny.toml`
+- unsafe：新增块必须 `// SAFETY:`；存量 29 个启发式缺口逐块复核（是否已有安全封装/注释在更远处）
+- 函数/参数基线：新增代码强制 ≤50 行/≤4 参数（代码生成/外部 FFI 声明需 Rule-Exception）；存量按模块收敛
+
+### 已落地（0.1.83 进行中）
+
+- `rustfmt.toml`（edition 2024 / Unix 换行）已添加；`cargo fmt --all` 已执行一次基线，`cargo fmt --all --check` 绿。格式化使 i18n 测试的源码扫描器误报 10 条死翻译（`tr!` 被换行），已修扫描器允许 `tr!(` 与字面量间空白，i18n 7 tests 绿。
+- `.github/workflows/ci.yml` 新增 `fmt`、`msrv`（1.88.0 + `cargo check/test --locked`）、`audit`（taiki-e/install-action + `cargo audit`）、`deny`（cargo-deny-action）job；新增 `deny.toml`（advisories/bans/licenses/sources，permissive license allow-list）。**这些新增 CI job 本地未实际运行**（本机无 GitHub runner / cargo-audit / cargo-deny，离线不能下载），首次 CI 运行需确认 action 版本与 license/advisory 结果。
+
+## 5. 台账更新记录
+
+- 0.1.83：创建本文件并启用 fmt 基线、CI fmt/MSRV/audit/deny 配置、deny.toml；root-host 新增代码完成枚举化/常量/checked 收尾；补齐 `cuter-core` 158 + `cuter-ui` 113 条公共 API 文档，core/UI 启用 `#![deny(missing_docs)]`、app `#![warn(missing_docs)]`（零告警）。
+- 0.1.83 首批存量函数拆分：`cuter-core/src/ocr/http_ocr.rs::parse_paddle_response`（约75行）拆为
+  `validate_paddle_status` / `paddle_result_items` / `parse_paddle_block` / `parse_paddle_quad` 四个
+  ≤50 行、≤4 参数的纯 helper；解析顺序、错误文案、两种 corners 写法兼容保持，既有 http_ocr 测试全部通过。
+  其余 83 个超长函数/74 个多参数函数继续按模块分批，不声称已全部治理。
+- 详细验证见 `docs/BUG-AUDIT.md` / `CHANGELOG.md` / `docs/HANDOFF.md`。
+
+### 0.1.83 验证结果
+
+- `cargo test --workspace --offline`：**488 passed / 0 failed / 11 ignored**
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`：exit 0
+- `cargo fmt --all --check`：exit 0
+- `cargo check --workspace --lib --bins` 在 core/UI `deny(missing_docs)`、app `warn(missing_docs)` 下零告警
+- 文档引用 24 个 Markdown、HANDOFF 107 节；配置审计 exit 0；i18n keys 485 / entries 501 / MISSING 0
+- `target/release/cuter.exe` 9,243,136 字节，FileVersion 0.1.83；便携包 4,434,954 字节
+  SHA-256 `411447E36016C3A208A733E5F82DA311B48F3F69E514E66039B422A35846B5D1`；安装包 5,390,831 字节
+  SHA-256 `B510B47F2494C46CF8FA6D71F72BB2731643719DDB39622E2EE542D0B662ABD8`
+- release 默认 `--capture` 实测：字体按需装载 → root-overlay cloak → 焦点立即/+32ms true → 真实拖动
+  → Esc 收尾；Responding=true。
+- 未在本机运行：GitHub remote CI jobs（fmt/msrv/audit/deny）、cargo-audit/cargo-deny 本体；
+  其余 83 个超长函数/74 个多参数函数仍按 RE-004 分批。不得把本表解读为“所有存量已合规”。

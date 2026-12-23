@@ -30,14 +30,18 @@ fn main() {
 
     #[cfg(windows)]
     {
-        let version = packed_version(std::env::var("CARGO_PKG_VERSION").as_deref().unwrap_or("0.0.0"));
+        let version = packed_version(
+            std::env::var("CARGO_PKG_VERSION")
+                .as_deref()
+                .unwrap_or("0.0.0"),
+        );
 
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/cuter.ico");
         res.set("ProductName", "Cuter");
         res.set("FileDescription", "Cuter —— 截图 / 标注 / OCR / 贴图");
         res.set("CompanyName", "Cuter contributors");
-        res.set("LegalCopyright", "GPL-3.0-or-later");
+        res.set("LegalCopyright", "LicenseRef-MITNC-1.0");
         res.set("OriginalFilename", "cuter.exe");
         res.set("InternalName", "cuter");
         res.set_version_info(winresource::VersionInfo::FILEVERSION, version);
@@ -71,7 +75,10 @@ mod tests {
 
     #[test]
     fn version_is_packed_into_four_words() {
-        assert_eq!(packed_version("1.2.3.4"), (1 << 48) | (2 << 32) | (3 << 16) | 4);
+        assert_eq!(
+            packed_version("1.2.3.4"),
+            (1 << 48) | (2 << 32) | (3 << 16) | 4
+        );
         assert_eq!(packed_version("0.1.0"), 1 << 32 | 0 << 16);
         assert_eq!(packed_version("2.0.0-beta.1"), 2 << 48, "非数字段按 0 处理");
         assert_eq!(packed_version(""), 0);

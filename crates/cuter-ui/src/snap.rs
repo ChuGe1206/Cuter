@@ -37,6 +37,7 @@ pub struct SnapTargets {
 }
 
 impl SnapTargets {
+    /// 空参考线集合（没有任何可吸附边界）。
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
@@ -59,13 +60,18 @@ impl SnapTargets {
         }
         // 去掉重复线：多个窗口常常共享同一条边（例如平铺布局），
         // 重复线不会给出不同结果，只会让最近邻查找做无用功。
-        targets.xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        targets
+            .xs
+            .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         targets.xs.dedup_by(|a, b| (*a - *b).abs() < 0.01);
-        targets.ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        targets
+            .ys
+            .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         targets.ys.dedup_by(|a, b| (*a - *b).abs() < 0.01);
         targets
     }
 
+    /// 是否没有任何水平或竖直参考线。
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.xs.is_empty() && self.ys.is_empty()
@@ -84,6 +90,7 @@ pub struct SnapOutcome {
 }
 
 impl SnapOutcome {
+    /// 是否命中了至少一条参考线。
     #[must_use]
     pub fn is_snapped(&self) -> bool {
         self.line_x.is_some() || self.line_y.is_some()
@@ -93,15 +100,25 @@ impl SnapOutcome {
 /// 正在被拖动的边（拉伸手势用）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MovingEdges {
+    /// 左边是否随拖拽移动（拖右侧手柄时左边固定）。
     pub left: bool,
+    /// 右边是否随拖拽移动。
     pub right: bool,
+    /// 上边是否随拖拽移动。
     pub top: bool,
+    /// 下边是否随拖拽移动。
     pub bottom: bool,
 }
 
 impl MovingEdges {
+    /// 按四个手柄是否移动对应边构造边集合。
     #[must_use]
-    pub fn left(handle_moves_left: bool, handle_moves_right: bool, handle_moves_top: bool, handle_moves_bottom: bool) -> Self {
+    pub fn left(
+        handle_moves_left: bool,
+        handle_moves_right: bool,
+        handle_moves_top: bool,
+        handle_moves_bottom: bool,
+    ) -> Self {
         Self {
             left: handle_moves_left,
             right: handle_moves_right,
@@ -211,8 +228,12 @@ pub fn snap_resize(
 ) -> SnapOutcome {
     let x = best_of(
         [
-            moving.left.then(|| nearest(rect.left(), &targets.xs, tolerance)),
-            moving.right.then(|| nearest(rect.right(), &targets.xs, tolerance)),
+            moving
+                .left
+                .then(|| nearest(rect.left(), &targets.xs, tolerance)),
+            moving
+                .right
+                .then(|| nearest(rect.right(), &targets.xs, tolerance)),
         ]
         .into_iter()
         .flatten()
@@ -220,8 +241,12 @@ pub fn snap_resize(
     );
     let y = best_of(
         [
-            moving.top.then(|| nearest(rect.top(), &targets.ys, tolerance)),
-            moving.bottom.then(|| nearest(rect.bottom(), &targets.ys, tolerance)),
+            moving
+                .top
+                .then(|| nearest(rect.top(), &targets.ys, tolerance)),
+            moving
+                .bottom
+                .then(|| nearest(rect.bottom(), &targets.ys, tolerance)),
         ]
         .into_iter()
         .flatten()
@@ -267,17 +292,27 @@ mod tests {
     fn duplicate_lines_are_collapsed() {
         // 平铺布局：两个窗口共享同一条边
         let targets = SnapTargets::from_rects(
-            &[window(0.0, 0.0, 960.0, 1080.0), window(960.0, 0.0, 960.0, 1080.0)],
+            &[
+                window(0.0, 0.0, 960.0, 1080.0),
+                window(960.0, 0.0, 960.0, 1080.0),
+            ],
             screen(),
         );
-        let count = targets.xs.iter().filter(|x| (**x - 960.0).abs() < 0.01).count();
+        let count = targets
+            .xs
+            .iter()
+            .filter(|x| (**x - 960.0).abs() < 0.01)
+            .count();
         assert_eq!(count, 1, "共享边应当只保留一条参考线");
     }
 
     #[test]
     fn degenerate_rects_contribute_nothing() {
         let targets = SnapTargets::from_rects(
-            &[window(10.0, 10.0, 0.0, 100.0), window(10.0, 10.0, 100.0, 0.0)],
+            &[
+                window(10.0, 10.0, 0.0, 100.0),
+                window(10.0, 10.0, 100.0, 0.0),
+            ],
             Rect::NOTHING,
         );
         assert!(targets.is_empty());
@@ -352,7 +387,12 @@ mod tests {
         // 只拖左边：右边即使离参考线很近（498 vs 500）也不应被吸附
         let outcome = snap_resize(
             rect,
-            MovingEdges { left: true, right: false, top: false, bottom: false },
+            MovingEdges {
+                left: true,
+                right: false,
+                top: false,
+                bottom: false,
+            },
             &targets,
             8.0,
         );
@@ -363,7 +403,12 @@ mod tests {
     #[test]
     fn snap_resize_with_no_moving_edges_is_a_noop() {
         let targets = SnapTargets::from_rects(&[window(100.0, 100.0, 400.0, 300.0)], screen());
-        let outcome = snap_resize(window(99.0, 99.0, 10.0, 10.0), MovingEdges::default(), &targets, 8.0);
+        let outcome = snap_resize(
+            window(99.0, 99.0, 10.0, 10.0),
+            MovingEdges::default(),
+            &targets,
+            8.0,
+        );
         assert_eq!(outcome, SnapOutcome::default());
     }
 
@@ -375,7 +420,12 @@ mod tests {
         assert!(
             !snap_resize(
                 window(1.0, 2.0, 3.0, 4.0),
-                MovingEdges { left: true, right: true, top: true, bottom: true },
+                MovingEdges {
+                    left: true,
+                    right: true,
+                    top: true,
+                    bottom: true
+                },
                 &targets,
                 8.0
             )

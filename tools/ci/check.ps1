@@ -5,7 +5,7 @@
 #
 # It exists because "run clippy / tests / the i18n check" was three separate commands that had
 # to be remembered, and forgetting one has already cost this project real bugs. Every step
-# prints one line and the script exits non-zero on the first failure.
+# reports its verdict and the script exits non-zero if any step failed.
 #
 # ASCII only (see tools/probe/README.md for why).
 param(
@@ -61,18 +61,25 @@ function Step([string]$name, [scriptblock]$body) {
     Write-Host ("== {0}" -f $name)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     # cargo writes its progress to stderr; with ErrorActionPreference=Stop PowerShell would
-    # treat that as a fatal error. The verdict is $LASTEXITCODE, not the stream.
+    # treat that as a fatal error. A step that throws is a failure too.
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
+    $errorText = $null
+    # Never inherit a previous step's exit code. A native command must set it again.
+    $global:LASTEXITCODE = 0
     try {
         & $body
+    } catch {
+        $errorText = $_.Exception.Message
     } finally {
         $ErrorActionPreference = $previous
     }
+    $exitCode = $LASTEXITCODE
     $sw.Stop()
-    if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) {
-        $script:failed += ("{0} (exit {1})" -f $name, $LASTEXITCODE)
-        Write-Host ("   FAILED in {0:N1}s" -f $sw.Elapsed.TotalSeconds)
+    if ($null -ne $errorText -or ($null -ne $exitCode -and $exitCode -ne 0)) {
+        $why = if ($null -ne $errorText) { $errorText } else { "exit $exitCode" }
+        $script:failed += ("{0} ({1})" -f $name, $why)
+        Write-Host ("   FAILED in {0:N1}s: {1}" -f $sw.Elapsed.TotalSeconds, $why)
     } else {
         Write-Host ("   ok ({0:N1}s)" -f $sw.Elapsed.TotalSeconds)
     }
@@ -88,19 +95,39 @@ Step 'cargo test (workspace)' {
     cmd /c "cargo test --workspace 2>&1" | Select-String 'test result' | ForEach-Object { $_.Line }
 }
 
-# 3. i18n table completeness. `en_table.py` exits non-zero for UNUSED entries too (a known
-# false positive: theme names are looked up through a runtime string), so the gate is the
-# MISSING list only.
-Step 'i18n table (no missing translations)' {
+# 3. i18n table completeness. en_table.py needs target\i18n-keys.json, which is generated
+# and gitignored, so extract first. It returns non-zero for MISSING entries. UNUSED entries
+# are printed but are not fatal (known false positives: runtime lookups such as theme names).
+# Any failed process, missing input, traceback or absent success line fails this step.
+Step 'i18n table (extract keys, no missing translations)' {
     $python = $script:python
     $env:PYTHONIOENCODING = 'utf-8'
-    $out = & $python tools\i18n\en_table.py 2>&1
-    $out | Select-String 'MISSING|UNUSED' | ForEach-Object { $_.Line }
-    if ($out | Select-String 'MISSING') {
-        $out | Select-String 'MISSING' -Context 0,20 | ForEach-Object { $_.Context.PostContext }
-        throw 'missing translations'
+
+    $extractOut = & $python tools\i18n\extract_keys.py 2>&1
+    $extractCode = $LASTEXITCODE
+    $extractOut | ForEach-Object { Write-Host "$_" }
+    $extractTraceback = $extractOut | Select-String 'Traceback \(most recent call last\):'
+    if ($extractCode -ne 0 -or $null -ne $extractTraceback) {
+        throw "i18n key extraction failed (exit $extractCode)"
     }
-    $global:LASTEXITCODE = 0
+    $keysPath = Join-Path $root 'target\i18n-keys.json'
+    if (-not (Test-Path -LiteralPath $keysPath -PathType Leaf)) {
+        throw 'i18n key extraction produced no target\i18n-keys.json'
+    }
+
+    $out = & $python tools\i18n\en_table.py 2>&1
+    $tableCode = $LASTEXITCODE
+    $out | ForEach-Object { Write-Host "$_" }
+    $tableTraceback = $out | Select-String 'Traceback \(most recent call last\):'
+    if ($tableCode -ne 0 -or $null -ne $tableTraceback) {
+        throw "i18n table check failed (exit $tableCode)"
+    }
+    if ($out | Select-String '^MISSING \d+ translations:') {
+        throw 'i18n table reported missing translations'
+    }
+    if (-not ($out | Select-String '^entries: \d+\s*$')) {
+        throw 'i18n table check did not report an entry count (did it actually run?)'
+    }
 }
 
 # 3b. Documentation references. Docs rot silently: rename a file or renumber a section and the
@@ -124,7 +151,11 @@ if (-not $SkipBuild) {
 # are behind a switch here and absent from the GitHub workflow.
 if ($WithProbes) {
     Step 'desktop probes (run_all.ps1 -Quick)' {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe\run_all.ps1 -Quick
+        # Prefer PowerShell 7 (pwsh) when available; Windows PowerShell 5.1 stays as a
+        # fallback for machines that only have the inbox shell.
+        $probeShell = (Get-Command pwsh -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        if (-not $probeShell) { $probeShell = 'powershell' }
+        & $probeShell -NoProfile -ExecutionPolicy Bypass -File tools\probe\run_all.ps1 -Quick
     }
 }
 
@@ -133,4 +164,4 @@ if ($script:failed.Count -gt 0) {
     Write-Host ("FAILED: {0}" -f ($script:failed -join '; '))
     exit 1
 }
-Write-Host 'RESULT: PASS - clippy, tests, i18n and the release build are all green'
+Write-Host 'RESULT: PASS - all executed checks are green'

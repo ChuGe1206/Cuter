@@ -2690,12 +2690,9 @@ egui 才会真的把它丢掉（连带字形图集一起）。宽限 2 秒是防
 （有一个探针连续三轮没人跑，坏着都没人知道）。现在是一条命令：
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -File .	ools\probe
-un_all.ps1
-powershell ... -File .	ools\probe
-un_all.ps1 -Only pin      # 只跑名字含 pin 的
-powershell ... -File .	ools\probe
-un_all.ps1 -Quick         # 跳过慢的（perf/latency/leak/...）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\probe\run_all.ps1
+powershell ... -File .\tools\probe\run_all.ps1 -Only pin      # 只跑名字含 pin 的
+powershell ... -File .\tools\probe\run_all.ps1 -Quick         # 跳过慢的（perf/latency/leak/...）
 ```
 
 它会自己发现 `tools/probe` 下所有 `*_e2e.ps1` / `*_probe.ps1`，逐个单独起进程跑（互不干扰，
@@ -3112,7 +3109,7 @@ UI 文案从"标签 = 长句子"拆成 label + hint 两个短句后，旧的长�
 ### 47.3 坑
 
 - `tr!` 宏只吃**字面量**：写成 `tr!(tool.label())` 会报 `error: no rules expected tool`，运行时要翻译得用函数 `crate::i18n::tr(tool.label())`。
-- 改完必须重编再抓图：	arget/tmp/pages_capture.ps1 启动的是 debug 版，	arget/tmp/toolbar_capture.ps1 启动的是 **release** 版。只编了 debug 就去抓工具条，	arget/release/cuter.exe 还是旧的，抓出来的画面和改动前一模一样（吃过一次）。
+- 改完必须重编再抓图：target/tmp/pages_capture.ps1 启动的是 debug 版，target/tmp/toolbar_capture.ps1 启动的是 **release** 版。只编了 debug 就去抓工具条，target/release/cuter.exe 还是旧的，抓出来的画面和改动前一模一样（吃过一次）。
 
 ### 47.4 实测
 
@@ -3162,23 +3159,25 @@ UI 文案从"标签 = 长句子"拆成 label + hint 两个短句后，旧的长�
 - 注意：这个探针偶尔会因为这一次 OCR 出 **0 行**而误判（没有行可悬停），属于探针抖动，不是面板回归——复跑一次即 PASS。
 - 抓图归档：`docs/design/shots/0.1.30-ocr-panel.png`。
 
-## 50. 商用化第三十六轮：设置页三处收尾
+## 94. 商用化第三十六轮：设置页三处收尾
 
-### 50.1 改了什么（`crates/cuter-app/src/app.rs`）
+> 编号更正（2026-12-19）：本节原误写为第 50 节，与后一节重号；正文未改，仅改为当前未被占用的 94，避免“HANDOFF 第 50 节”产生歧义。
+
+### 94.1 改了什么（`crates/cuter-app/src/app.rs`）
 
 1. **保存页质量行**：原来整行 `if is_lossy()` 才画，切格式时下面整片会跳。现在行始终占位，无损格式时右侧给灰字「不适用（当前格式无损）」。保留原来那条原则——不摆「拖了没反应」的假开关。
 2. **关于页许可行**：`settings_row(ui, &theme, tr!("许可"), tr!("GPL-3.0-or-later"), |ui| …)`，右侧补一条灰字「GNU GPL v3 或更新」（原来是空的控制区）。
 3. **字体页按钮位置**：`settings_row` 的控制区是**右对齐**排布的，**先加的控件靠右**。原来先加 `TextEdit`、后加按钮，渲染出来是「按钮 输入框」；把按钮那段移到前面，才变成设计要的「输入框 按钮」。
 
-### 50.2 判定为「不是毛病」的一处
+### 94.2 判定为「不是毛病」的一处
 
 快捷键页「格式：修饰键 + 主键…」与识别文字页「使用 Windows 自带的 OCR…」是卡片内的整行说明。OCR 面板的设计稿本身就有同类的底部说明（`docs/design/mockups/ocr-panel.png` 左列底部注释），所以这两处保留，不塞进行内 hint。
 
-### 50.3 i18n
+### 94.3 i18n
 
 新增 `不适用（当前格式无损）` / `GNU GPL v3 或更新`，EN 447 → 449。
 
-### 50.4 验证
+### 94.4 验证
 
 - `target/tmp/pages_capture.ps1` 重抓并逐页看图：字体页「输入框 … 重新探测」、关于页「GPL-3.0-or-later / GNU GPL v3 或更新」、保存页「JPEG 质量 / 不适用（当前格式无损）」全部符合预期；截图归档 `docs/design/shots/0.1.31-settings-save.png`、`docs/design/shots/0.1.31-settings-font.png`、`docs/design/shots/0.1.31-settings-about.png`。
 - 顺手把「保存」页加进了抓图脚本（`'11-save' = 260`）。
@@ -3249,7 +3248,7 @@ Figma 稿（`docs/design/mockups/overlay-toolbar.png` 那一批）写的是：**
 
 ### 52.3 验证
 
-- 开发辅助脚本 target	mp 下的 pin_menu_capture2.ps1（备份配置 → 深色主题 → 剪贴板放 240×120 图 → `cuter --pin` → 在贴图中心右键 → 截窗口 + 截全屏 → 还原配置；写完必须补 UTF-8 BOM）。
+- 开发辅助脚本 target\tmp 下的 pin_menu_capture2.ps1（备份配置 → 深色主题 → 剪贴板放 240×120 图 → `cuter --pin` → 在贴图中心右键 → 截窗口 + 截全屏 → 还原配置；写完必须补 UTF-8 BOM）。
 - 实测窗口：264×144 → **330×180**，可见内容从 3 行变成 4 行（多出「不透明度」滑杆那行），抓图 target\tmp\pin-menu-live.png。贴图贴着屏幕右下角时，宿主会把撑大的尺寸按屏幕工作区夹住，所以增幅不是请求的 428×463。
 
 ### 52.4 仍待解决
@@ -5296,6 +5295,14 @@ scroll-done frames=23 w=750 h=3493
 （UNUSED 16）、文档引用 9 个文件 / HANDOFF 93 节，全绿；
 `ocr_http_e2e.ps1` 与 `update_check_e2e.ps1` 改用共享解析器后各跑一次，都 PASS。
 
+> 更正（2026-12-19）：上面是当时的历史记录，不能当作 i18n 门禁可靠的证据。当时
+> `check.ps1` 的 i18n 步骤既没有先生成 `target/i18n-keys.json`，又在末尾无条件把
+> `$LASTEXITCODE` 清零，`en_table.py` 启动失败也可能显示通过。现在门禁先运行
+> `extract_keys.py`（空键集直接非零），再运行 `en_table.py`，并把真实非零退出码、
+> traceback、缺失键文件以及缺少 `entries:` 成功行都判为失败；UNUSED 仍只报告、不致命。
+> 同轮起 `check_refs.py` 也检查 HANDOFF 顶级节号重复并把 `docs/design/*.md` 纳入扫描；
+> 上文“93 节”是历史数字，当时去重后为 94 个唯一顶级节；加入本节后共 95 节。
+
 ### 93.5 教训
 
 **"能跑"的脚本不等于"别人能跑"**。写死本机路径的默认值在开发机上永远是对的，
@@ -5304,3 +5311,576 @@ scroll-done frames=23 w=750 h=3493
 
 ---
 
+## 95. 全量缺陷审计与 0.1.71 第一批修复（2026-12-19）
+
+### 95.1 怎么审的
+
+把三个 crate 的全部 Rust 源文件、内联测试、根目录与 `docs/` 说明文档、CI/i18n/文档检查脚本、
+探针脚本按模块完整阅读，并把文件清单作为覆盖范围登记在 [`docs/BUG-AUDIT.md`](BUG-AUDIT.md)。
+最终台账 117 项：73 项本轮修复、6 项部分修复、38 项待后续。每项都记录审计基线（0.1.70 / 421746c）
+行号、触发条件、后果、根因、修复方向和状态；状态是在 GNU 与 MSVC 实跑之后回填的，不是估算。
+
+### 95.2 最值得记住的根因
+
+1. **远程输入的表示边界**：HTTP chunk 长度是字节，先在 `str` 上切就是把英文/中文混排的合法
+   chunked 响应当 UTF-8 字符边界切，直接 panic；JSON 递归没有深度上限，小响应也能栈溢出。
+   现在先按字节解块再解码、JSON 限 128 层、读取上限+1 显式报告超限、连接/读取共享总 deadline。
+2. **滚动拼接的“基准区间”**：反向滚动把 sticky 页头当新行；截断到上限时取帧首/帧尾而不是紧邻
+   画布的那段行；横向换向投票看新露带而不是重叠带。三处都补了像素级断言测试，不再只断言高度。
+3. **UI 状态机的“第一帧/按下帧”**：Select 在已有选区里按下就写退化矩形，第二下双击无法确认；
+   小选区命中按枚举顺序；中键恢复候选是每帧局部变量；UIA 缓存条件把 `!moved || !stale` 写反。
+   这些都不是难算法，是状态没有跨帧/没有按最近语义保存。
+4. **同一概念两套单位/状态**：`snap_resize` 的 delta 是一边的位移却被整矩形 `translate`；
+   贴图的物理像素 vs egui 点 vs 主屏 DPI（本轮只修能局部的菜单/恢复/刷新，DPI 统一仍留后续）；
+   `self.pin_group` 与 `config.pin.active_group` 脱节；`{seq}` 实际取 pin_counter。
+5. **验证本身假绿**：`check.ps1` 的 i18n 步骤依赖未生成的 `target/i18n-keys.json`，还把
+   `$LASTEXITCODE` 无条件清零；`en_table.py` 缺文件 traceback 也会被记为 ok。现在先
+   `extract_keys.py`（空键集直接失败），再运行 en_table，真实非零/traceback/无成功行都失败；
+   文档引用检查还会抓 HANDOFF 重复顶级节号，并把 `docs/design/*.md` 纳入。
+6. **持久化的灾难恢复**：历史 index 损坏/高版本曾被当空历史，下一张新图 id=1 覆盖旧原图。
+   现在坏 index 独占备份、按磁盘已有图片数字名续号、未来版本只读；add/remove/apply_limit 先
+   原子写新 index 成功才删旧文件/提交内存；临时文件写失败时旧 entries/旧图/旧 index 全不动。
+
+### 95.3 本地工具链补齐（不写进仓库）
+
+- 原环境没有 MSVC 链接器/Windows SDK。2026-12-19 按用户授权用官方 `vs_BuildTools.exe` 做离线布局，
+  安装 VCTools + Windows 11 SDK（10.0.26100.18）到
+  `D:\Program Files\Microsoft Visual Studio\2022\BuildTools`（MSVC 14.44.35207）。
+  Visual Studio Installer 自身的小型共享目录/Windows SDK 的官方注册路径仍在 `C:\Program Files (x86)`；
+  产物与后续构建使用的是 D 盘的编译器。
+- 在 MSVC 可用前，为尽早回归，曾用仓库外的 GNU 宿主 Rust 与便携 MinGW-w64 运行过全量单测/clippy；
+  最终验收以 **MSVC 目标**为准，不拿 GNU 结果冒充发布目标。
+- 本机 DSH 的 `pwsh` 工具实际为 PowerShell **7.7.1 Core**。门禁/probe 启动脚本同时改为优先
+  调用 `pwsh`，找不到才回退 `powershell`（5.1）；PS 5.1 兼容的 ASCII 探针约束继续保留。
+
+### 95.4 实跑结果（Windows x64，原发布目标 MSVC）
+
+- `cargo test --workspace`（MSVC 14.44 + Windows SDK 10.0.26100）：
+  **415 passed / 0 failed / 11 ignored**（198 core + 140 ui + 6 ocr_windows + 1 doctest + 70 app）。
+  11 个 ignored 是需要交互式桌面/模态对话框/真实外网的既有测试，不是通过。
+- `cargo clippy --workspace --all-targets -- -D warnings`：**exit 0**（仅 Cargo manifest 的既有
+  unused workspace field/dependency 警告，非 rustc lint 错误）。
+- `python tools/docs/check_refs.py`：12 个 markdown 文件、HANDOFF 95 节，exit 0；
+  `python tools/docs/audit_config.py`：exit 0；34 个 `tools/probe/*.ps1` 字节扫描纯 ASCII、无 BOM；
+  `en_table.py --write`：keys 484、entries 500，MISSING 0。
+- `cargo build --release` 成功（9,141,760 字节）；`portable_zip.ps1` 生成
+  `dist/cuter-0.1.71-portable-x64.zip`（4,387,295 字节）并自检 PASS；补下 Inno Setup 6.7.3（经官方签名校验）
+  后 `build_installer.ps1` 生成 `dist/cuter-0.1.71-x64-setup.exe`（约 5.12 MB，FileVersion 0.1.71）。
+- 桌面探针未在本轮批量运行（会改用户配置/注册表、抢键盘并安装真安装包）；0.1.71 的已改路径
+  由单测/纯状态测试覆盖，仍需在真机交互会话里跑探针复验。本记录不把未跑的探针说成通过。
+
+### 95.5 明确仍未修的高风险项
+
+台账里 38 项待后续与 6 项部分修复仍然开放，优先读：
+DXGI ACCESS_LOST/旋转屏/多输出覆盖/首帧/内嵌光标（需要多屏与旋转真机）；
+贴图的每窗口 DPI/点像素统一（架构级）；混合 DPI；跨进程日志单写者与多进程滚动；
+隐藏自家 OCR/历史/滚动/托盘窗口后截图；热键/IPC 重复请求计数；Undo 像素内存预算；
+全量历史缩略图虚拟化；flatten 直通 alpha 重写；若干英文界面长文案/小屏布局；
+实时滚动采集锁内匹配的性能。
+
+---
+
+## 96. 第二轮：0.1.72 贴图生命周期、交互与边界加固（2026-12-19）
+
+### 96.1 台账变化
+
+0.1.71 的 117 项中，本轮又让 **26 项转为已修复、4 项从部分修复转为已修复**；
+累计 **99 已修复 / 2 部分修复 / 16 待后续**。
+仍开放的 16 项主要是：DXGI ACCESS_LOST/旋转屏/多输出/首帧/内嵌光标（无多屏旋转真机）、
+贴图每窗口 DPI 统一与混合 DPI、滚动匹配缓存/粗筛（部分已做早停）、
+中文英文顶栏/小屏布局、Undo 双快照内存预算、跨进程日志单写者、IPC 重复请求计数、
+滚动 worker 锁内匹配、历史 limit=0 产品语义等。完整状态见 [`BUG-AUDIT.md`](BUG-AUDIT.md)。
+
+### 96.2 这一轮解决的主要根因
+
+- **贴图窗口生命周期**：`PinEntry.builder` 一直是创建时几何，而隐藏组/截图抑制通过“不声明视口”
+  销毁原生窗口；重新显示自然回到创建位置。现在每帧观测实际 outer/inner 回写 builder 与
+  GeometryFix（拖拽/缩放结束、隐藏前各一次），重新声明时重置 GeometryFix；OCR/历史/滚动面板
+  在截图隐藏期间也停止声明但不丢宿主数据（面板自身窗口几何不保留，已如实列边界）。
+- **动作语义分裂**：绿色完成固定 Copy、Enter 却按 auto_save/OCR/scroll 分支；新增 ConfirmDefault
+  走同一个 confirm_default。更多菜单的不透明度过去没有进入 OverlayResult；新增 pin_opacity 并在
+  宿主 open_pin_with_opacity 使用本次值，不动用户配置默认。
+- **像素/帧的尺度一致性**：横向滚动上限轴是宽度但 UI 固定读 size.h——新增 ScrollPanelInput.length，
+  宿主按 Axis 选择当前长度，进度/颜色/封顶提示统一。flatten 按 Frame 直通 alpha 公式归一化 out_a，
+  annotate 把直通 RGBA 转 egui 预乘；原预乘测试改写为与 Frame::blend 对齐的直通测试。
+- **持久化的并发/损坏边界**：配置/历史备份不再靠会覆盖目标的 rename；改为 create_new 的纳秒+pid
+  唯一临时文件/备份，坏文件备份成功才移除原文件。原子替换在 Windows 并发 rename 出现
+  ACCESS_DENIED/SHARING_VIOLATION 时对同一临时文件有限重试，旧 entries/图片在索引提交成功前绝不删除。
+- **生命周期与输入**：控制台释放后三类标准句柄都回退到独立 NUL 句柄（保留重定向句柄）；
+  单实例 waker 持有共享事件与 stop 事件，Guard Drop 在 callback gate 内停止并 join；
+  `--out` 缺省的无界面输出用 create_new 原子占位避开同秒覆盖；光标热点不再 clamp 改坐标；URL 支持 IPv6。
+- **UI 可测状态**：工具条弹窗/focus gate、完整取色器内部 Popup、历史面板可见行虚拟化与纹理释放、
+  OCR 逐行 Ctrl+C/模式切换清 hover/trim、滚动 band 直方图主色与边框列剔除、换向半整数倍步长，
+  以及滚动签名扁平存储/按最终总样本数安全早停，都有对应单测。
+
+### 96.3 验证
+
+- Windows x64 MSVC 14.44.35207 + Windows SDK 10.0.26100.18：
+  `cargo test --workspace` **448 passed / 0 failed / 11 ignored**
+  （core 209、ui 153、ocr_windows 6、doctest 1、app 79）；11 个 ignored 仍是需要交互桌面/外网/模态框的测试。
+- `cargo clippy --workspace --all-targets -- -D warnings` exit 0
+  （仅既有 Cargo manifest 未使用项提示，无 rustc lint 失败）。
+- 0.1.72 release 构建 `target/release/cuter.exe` 9,170,944 字节、FileVersion 0.1.72；
+  `dist/cuter-0.1.72-portable-x64.zip` 4,399,661 字节（解压自运行/日志隔离自检 PASS）；
+  `dist/cuter-0.1.72-x64-setup.exe` 5,380,208 字节（Inno Setup 6.7.3）。SHA-256 见最终回复与
+  `BUG-AUDIT` 验收节。
+- 仍未批量运行 32 个桌面探针或 installer_e2e：它们会改配置/注册表/抢键盘/真装卸，本轮没有冒称已跑。
+- 文档：README/设计系统/Figma 记录/配置审计/路线图已明确“程序已实现 vs 设计稿历史 vs 代码当前尺寸”，
+`align_roadmap.py` 已降级为只读 DEPRECATED，避免继续误导。
+
+---
+
+## 97. 第三轮：0.1.73 并发、长图性能与窄屏/多屏收口（2026-12-19）
+
+### 97.1 台账
+
+累计 **117 项：107 已修复、10 待后续、0 部分修复**。0.1.73 修掉 8 项：
+CORE-042（上一帧签名缓存）、PIN-078（像素撤销字节预算）、APP-082（跨进程日志锁）、
+APP-086（IPC 信号量计数）、UI-056（英文顶栏自适应）、UI-058（小屏工具条/弹窗）、
+PIN-066（宿主传真实显示器矩形）、CUTER-020（滚动采集取消 join/复检）。
+
+剩余 10 项为：
+- CORE-026 UI Automation 跨进程调用缺总超时；
+- CORE-028 DXGI 可能重复画光标；CORE-029 DXGI 丢弃首帧；
+  CUTER-006 DXGI ACCESS_LOST 重建；CUTER-007 旋转显示器；CUTER-008 多输出覆盖；
+- PIN-063 / APP-100 贴图每窗口 DPI 与点/物理像素统一；
+- APP-101 滚动 worker 在会话锁内做匹配/缩略图；
+- CORE-106 `history.limit=0` 关闭是否仍显示旧历史的语义需要产品确认。
+这些分别依赖旋转/多屏/真实 UIA 故障注入或较大架构/产品决策，未在无证据时冒然改动。
+
+### 97.2 关键实现
+
+- **日志 APP-082**：`logging.rs` 用目录路径哈希生成 `Local\cuter-log-<hash>` 命名互斥体；
+  `RollingFile` 的 `write` 在进程内锁 + 跨进程锁内重新打开当前 base、检查阈值、整条写入/关闭/滚动，
+  不再长期持有可能被别的进程改名的文件句柄。启动滚动也走同一把锁。测试以两个 RollingFile 实例
+  双线程写同一路径跨两轮滚动，断言各代字节完整且 16 条记录都在。
+- **IPC APP-086**：请求内核对象从自动重置事件换成 `CreateSemaphoreW`；waker 消费计数后累加
+  `pending: [AtomicU32; N]`，`take_request` 用 compare_exchange 循环递减，消除布尔位图合并/竞态。
+  原 waker 停止事件、callback gate、Guard join 保持。
+- **滚动取消 CUTER-020**：采集线程 `park_timeout(interval)` 可被 `unpark` 立即唤醒；stop 用
+  Acquire/Release；grab 后、拿会话锁后 push 前、自动滚轮发送前都复检；`stop_scroll` 置 flag、
+  unpark、join 后再清会话，保证返回后不再有补帧/补滚。
+- **长图/撤销 CORE-042/PIN-078**：`ScrollStitcher` 缓存 `last_signature` 并在所有 last 更新路径同步替换，
+  transposed 重置缓存；`Document` 增加 256 MiB 像素撤销字节预算，按从旧到新淘汰并保留刚 push/下一步 redo，
+  `set_pixel_undo_budget` 用于单测确定性验证。
+- **UI-056/058**：滚动面板顶栏用真实 galley 测宽，英文长状态自动两行；遮罩工具条 `desired_size_for(screen)`
+  在 <585px 宽时两行，弹窗用上一帧实测外框四边夹取并包滚动区。新增 Headless 布局断言。
+- **PIN-066**：`app.rs` 缓存显示器列表（启动 + 每次新贴图/抓屏结果更新），贴图闭包里按窗口中心
+  选择显示器、用该视口 pixels_per_point 把物理 bounds 转 egui 点 Rect，调用 Pin::set_monitor_rect。
+
+### 97.3 验证与剩余边界
+
+- 0.1.73：`cargo test --workspace` **467 passed / 0 failed / 11 ignored**
+  （app 85 + core 212 + ui 163 + ocr_windows 6 + doctest 1）；clippy `-D warnings` exit 0；
+  Release、便携 zip、Inno Setup 安装包构建成功（见 BUG-AUDIT 4.6）。
+- 尚未跑桌面端到端探针/安装器探针，原因同前：改注册表和真实键鼠的副作用；11 个 ignored 也未执行。
+- 剩余 10 项在环境/产品边界内仍开放，台账状态不改写成已修复；目标保持活动或由用户决定是否接受为已知限制。
+
+---
+
+## 98. 用户 0.1.73 实机截图反馈：0.1.74（2026-12-22）
+
+用户提供了 8 张 0.1.73 实机截图/文字反馈，新增 CUTER-021～025 五项并全部修复（台账 122 项：112 已修复、10 待后续）。
+
+### 98.1 五个问题与根因
+
+1. **CUTER-021 “更多”菜单越撑越宽直到全屏**：弹窗 `Area` 实测外框含 Frame 内边距 8×2 和描边 1×2（共 18）；
+   `more_popup`/`color_popup`/`tool_options_popup` 却用 `ui.set_width(size.x - 16.0)`，每帧把实测外框的
+   2px 差值反馈给下一帧。headless 复现得到宽度 192→194→196…（每帧 +2），最终撞到屏幕宽度上限。
+   修复：`POPUP_FRAME_CHROME=18` 用于三个弹窗宽度和 More 内最大高度；回归测试驱动 12 帧鼠标移动，
+   断言宽度 <220 且后段不再增长。
+2. **CUTER-022 托盘菜单 hover 预选阴影要等一会**：`logic()` 的 `busy` 条件只列了贴图/OCR/历史/滚动/overlay，
+   漏了 `tray_menu_viewport.is_some()`；托盘菜单打开后根视口心跳退到 1s→4s，菜单视口指针移动后的
+   hover 高亮要等下一轮根帧驱动。修复：把托盘菜单加入 `deferred_windows_need_frames(...)`（保持活动帧
+   120ms），并在托盘视口闭包检测 `pointer.is_moving()` 时主动 `request_repaint()` 保证第二帧立即到。
+3. **CUTER-023 设置页滚动穿模**：`settings_row()` 在行内文字子 Ui 调用 `ui.set_clip_rect(rect)`；egui 的
+   `set_clip_rect` 是替换，不是与父 ScrollArea 的视口裁切框取交，滚出视口的行便画到标题/标题栏上。
+   修复：`ui.set_clip_rect(row_clip_rect(ui.clip_rect(), rect))`。新增 headless `ScrollArea` 测试，
+   滚动 60pt 后检查所有 `Shape::Text` 的 `clip_rect.top >= 100`。
+4. **CUTER-024 设置侧栏 hover 太淡**：`nav_row` hover 用 `theme.surface_hover`，浅色主题下它和侧栏底色
+   `surface_sunken` 几乎同色（约差 4 个通道级）。修复：`Theme` 新增独立 `nav_hover`（深色 `45,65,102`，
+   浅色 `207,236,228`，与侧栏底色通道差≥45），hover 文字提亮到 `on_surface`；选中态仍有强调条。
+5. **CUTER-025 设置窗可见时再截图，遮罩收不到鼠标键/Esc**：0.1.72 为 CUTER-012 加入的
+   `capture_restore_visible` 在 `finish_capture` 调 `restore_control` 时立刻恢复根窗口——但 `perform_capture`
+   已经调用 `open_overlay` 并创建了置顶 active 遮罩；恢复的设置窗把焦点抢走，遮罩可见却完全无响应，
+   任务管理器也被置顶遮罩盖住。修复：`should_restore_root` 只在没有活动遮罩/重截请求时恢复；
+   遮罩结果收尾（`drain_overlay_results`）后才用 `show_settings_window`（Visible+Minimized(false)+Focus）恢复；
+   Recapture 继续保留恢复标志；从遮罩点“设置…”改走同一函数；`open_overlay` 对遮罩显式发 Focus。
+   新增根窗口恢复状态机单测；这是**本轮修复引入的回归**，已写入台账以免再犯。
+
+### 98.2 验证
+
+- MSVC 全量：**473 passed / 0 failed / 11 ignored**（app 90 + core 212 + ui 164 + ocr_windows 6 + doctest 1）。
+- clippy `--workspace --all-targets -- -D warnings`：exit 0。
+- release `cuter.exe` 9,193,984 字节（0.1.74）；便携 zip 4,412,230 字节（自检 PASS），
+  安装包 5,378,781 字节。文档引用 13 文件 / HANDOFF 98 节；i18n 487 keys / 503 entries。
+- 新增 6 个回归测试见 CHANGELOG；其中 98.1 的宽度、滚动裁切均有 headless 断言。
+- 未批量运行会改注册表/抢键鼠的桌面探针；0.1.74 发布前建议真机复跑“设置窗可见→Alt+C→Esc/完成”和
+  托盘菜单 hover 这两条用户现场路径。0.1.74 产物哈希见最终回复及 BUG-AUDIT 4.7。
+
+---
+
+## 99. 0.1.75：托盘 hover 仍延迟 2–3 秒的根因补充（2026-12-22）
+
+用户反馈 0.1.74 托盘 hover 仍有 2–3 秒延迟。复查 0.1.74 的修复发现两个遗漏：
+
+1. **`pointer.is_moving()` 首帧为 false**：egui 0.36 `PointerState::velocity` 要 `pos_history.len() >= 3`
+   且时长 >0.01s 才非零；指针从菜单外一次移入，第一帧 `is_moving()` 是 false，0.1.74 的补帧条件不成立。
+   指针若停住，就没有下一次 hit-test，hover 只能等下一条指针消息。
+2. **根活动帧不会重绘子视口**：`logic()` 只有根 `request_repaint_after(120ms)`，不会把延迟视口的 framebuffer
+   重画；在隐藏根窗口的托盘模式下，根帧只是跑 logic/重新声明 viewports。
+
+修复（0.1.75）：
+
+- `tray_pointer_needs_followup_frame(pointer)`：`has_pointer() && time_since_last_movement() < 0.75`。
+  `last_move_time` 在 `begin_pass` 处理 `PointerMoved` 时立刻设为 time，所以第一帧即为 0；移动后的短暂窗口
+  持续 `request_repaint()`，稳定 0.75s 后停止，避免常开菜单 60fps。
+- `logic()` 中 `if self.tray_menu_viewport.is_some() { ctx.request_repaint_of(tray_menu_viewport_id()); }`：
+  根的下一个活动帧显式点名子视口（最迟 120ms），不再假设父帧会带动子帧。
+- 新增 `first_pointer_move_gets_a_hover_followup_even_though_velocity_is_zero`（app）；
+  `first_pointer_move_over_tray_menu_paints_the_hover_in_the_same_frame`（cuter-ui，检查 accent_subtle Rect）。
+- 本机真实系统鼠标无法由 CUA 注入（`systemInput=false`），只能做 headless + window-message 验证；
+  0.1.75 发布后需要用户真实鼠标复验延迟是否消失。若仍存在，下一步应加日志记录
+  CursorMoved→子视口 pass→hovered 的时间戳，区分事件到达/帧调度/绘制。
+
+验证（0.1.75）：`cargo test --workspace --locked` **475 passed / 0 failed / 11 ignored**
+（app 91 + core 212 + ui 165 + ocr_windows 6 + doctest 1）；clippy `-D warnings` 通过；
+台账 123 项：113 已修复、10 待后续。具体产物见最终回复与 BUG-AUDIT 4.8。
+
+---
+
+## 100. 0.1.76：托盘 hover 真正修复 + 托盘/More 弹层美化
+
+用户 0.1.75 复测确认“菜单已显示但移动后阴影迟迟不亮 2–3 秒”。说明 0.1.74/0.1.75 对
+`is_moving()`/`last_move_time` 及父视口点名子视口的修复都不够：它们仍以 egui 收到
+`PointerMoved` 为前提。用户现场甚至已经 0.1.75；本机 CUA 无法注入真实系统鼠标，因此改为
+**不依赖迟到的鼠标事件**：
+
+1. 托盘视口打开期间（菜单只存活几秒）每帧 `request_repaint_after(16ms)` 自驱重绘；
+2. 宿主每帧调 `cuter_core::capture::cursor::cursor_position()`（GetCursorPos）并用当前视口的
+   `inner_rect` 起点和 `pixels_per_point` 换算成菜单内逻辑坐标；
+3. `TrayPanelInput.hover_pointer` 传入后，行 hover 直接用 `rect.contains(pointer)` 覆盖
+   `response.hovered()`。事件迟迟不到也能在下一帧亮起；点击仍走 egui 的正常事件。
+
+新增 `pointer_in_viewport` 纯换算单测（125,356 @1.25 + origin 10,20 → 90,264.8；无效 ppp → None），
+以及 tray_panel “无任何 PointerMoved，仅靠 hover_pointer 也画出 accent_subtle” 测试。
+
+### 100.1 菜单美化（共用 menu_style）
+
+- 新增 `menu_style.rs`：ROW_HEIGHT 30、TEXT_LEFT 34、hover_fill、section_label、divider、
+  keycap 胶囊、checkbox 方形勾选框；toolbar/tray_panel 共用，风格统一。
+- **托盘菜单**：PANEL_WIDTH 300、PAD 6、HEADER_H 38、GROUP_H 20、ROW_H 30、SEP_H 8、HINT_H 22；
+  header 左图标方块 + Cuter + 版本胶囊；三组“截图 / 贴图 / 其他”每组带小标题/图标/快捷键键帽；
+  hover 强调浅底 + 左侧 2.5px 细条 + 图标变强调色；红色退出项点题；底部提示带强调圆点。
+  新增 `Icon::Monitor/Eye/Layers/History/Folder` 矢量图标并让 `Icon`/`draw_icon` 在 crate 内可见。
+  行高增加后发现总高 456，更新尺寸测试上界。
+- **More 设置弹层**：estimate 264×560；`Area.default_height(size.y)` 必加，否则 egui `default_area_size`
+  会把首帧高度锁在 400pt，新菜单底下“设置/退出截图”被截掉且 ScrollArea 只能靠 400 视口滚动；
+  实测修正前 measured 400→修正后 494。菜单行 30pt、圆角 8 强调浅底、图标强调色；
+  快捷键拆成右对齐键帽（保存 Ctrl+S、复制 Ctrl+C、贴到屏幕上 Ctrl+T、识别文字 Ctrl+O、滚动截屏 Alt+S、
+  退出截图 Esc）；标签拆分后新增翻译“其他/窗口吸附/已关闭/贴到屏幕上”，删除 6 个不再使用的旧合并键。
+- **窗口吸附**：`menu_row_with_toggle` 两行项：标题 + 说明 + 独立 18pt checkbox，标签裁切止于 checkbox 左侧；
+  新增形状级单测断言标题/说明的可见矩形不与 checkbox 相交。
+- **不透明度**：`opacity_control` 自定义 48pt 行：标题 + 百分比（10%–100% 圆整）+ outline_strong 轨道 +
+  accent 已填充段 + accent 手柄并描边；整行 click_and_drag，`opacity_from_track` 负责 0.1..=1.0 映射并单测。
+
+### 100.2 验证与边界
+
+- 0.1.76：`cargo test --workspace --locked` **479 passed / 0 failed / 11 ignored**
+  （app 92 + core 212 + ui 168 + ocr_windows 6 + doctest 1）；clippy `-D warnings` 通过；
+  i18n keys 485 / entries 501 / MISSING 0；台账 127 项：117 已修复、10 待后续。
+- Release/便携 zip/Inno Setup 完成，见 BUG-AUDIT 4.9。桌面真实鼠标探针未批量运行；CUA 的
+  `getApp` 对隔离探针请求超时（未授权），因此没有用 cua 操作该探针，改用 headless 形状/坐标测试。
+  hover 修复依赖 GetCursorPos 每帧读取与 16ms 自驱重绘，需要用户用 0.1.76 实机复验；
+  若仍慢，下一步应记录 GetCursorPos、子视口 pass 时间戳和 `hover_pointer` 值，判断是重绘还是坐标换算问题。
+
+---
+
+## 101. 0.1.77：截图立即拖动/工具条灰边/光标/闪暗与托盘 hover 收尾（2026-12-22）
+
+用户 0.1.76 截图反馈 5 项：
+
+1. **托盘 hover 仍有**。0.1.76 的轮询用 `cursor_position()`（内部 `GetCursorInfo`，要求 CURSOR_SHOWING
+   且位图存在）；光标被系统标成隐藏/位图不可得时返回 None，`hover_pointer` 也随之 None，退回会迟到的
+   egui 事件。新增 `cuter-core::capture::cursor::pointer_position()` 直接 GetCursorPos，托盘 hover、
+   打开托盘的定位、遮罩轮询都换用该入口；保留 cursor_position 给“包含光标截图”用。
+   另外加了 `tray-pointer local=... inner=... ppp=...` debug 日志，便于后续定位。
+   我们在隔离 --tray-menu 调试进程里实测：16ms 自驱帧确实持续触发，日志 local=[0,229.6] /
+   inner=[208.8,408.8]-[508.8,864.8] / ppp=1.25，与 GetCursorPos 的物理坐标换算一致（光标正好在窗口左缘）。
+   但 CUA 授权超时，无法用真实系统鼠标移动来验证用户环境，故仍需用户复验。
+2. **启动截图立即拖动→无响应/巨块/异常选区**。根因是遮罩是新建 deferred 窗口，用户环境鼠标事件可迟到
+   2–3s；`handle_pointer` 只读 egui PointerMoved/PointerButton 会丢掉最初的按下和移动。新增
+   `PolledPointer` + `Overlay::set_polled_pointer`：宿主每帧读 GetCursorPos + GetAsyncKeyState(VK_LBUTTON/
+   VK_RBUTTON) 并注入；Overlay::ui 的 cursor 用轮询坐标；handle_pointer 用轮询按键做 pressed/released/
+   secondary 边沿，并在拖拽/释放中使用轮询 pos；无轮询的 non-Windows 或 cursor_position None 时退回 egui。
+   新增测试：完全无 PointerMoved/Button 的 egui 输入下，全局 press→move→release 得到精确 200×160 选区。
+3. **工具条灰色“阴影”**。不是 egui Shadow，而是 `overlay.rs` 在工具条下垫的毛玻璃面板
+   `toolbar rect.expand(6.0)`（cuter-frost）；它是直角且比圆角条宽 12px，看起来像硬边阴影。已删除该
+   垫层，工具条只保留自身圆角半透明 Frame（frost_texture 本身保留）。
+4. **选区内显示移动图标**。`update_cursor_icon` 在 Select + 选区内设 `CursorIcon::Grab`；winit 0.30 在
+   Windows 把 Grab/Grabbing/Move 都映射为 `IDC_SIZEALL`（四向箭头）。悬停改为 Default 普通箭头，
+   只有 Drag::Move 实际拖动中显示 Grabbing；控制点仍对应缩放箭头。新增测试。
+5. **启动闪暗/取消闪回**。`paint` 原先无条件用 DIM_TINT 绘制整屏。改为 `backdrop_tint(has_selection)`：
+   没有选区时 Color32::WHITE 原亮度；已有选区/拖拽超过 CLICK_SLOP 形成选区后才压暗选区外并在选区内部
+   重画原色。新增单测。取消未选区操作不再经历暗→亮两次。
+
+验证（0.1.77）：`cargo test --workspace --offline` **482 passed / 0 failed / 11 ignored**
+（app 92 + core 212 + ui 171 + ocr_windows 6 + doctest 1）；clippy `-D warnings` 通过；
+台账 132 项：122 已修复、10 待后续；Release/便携/安装包见 BUG-AUDIT 4.10。
+真实桌面鼠标探针未批量运行；CUA systemInput=false/getApp 授权超时，无法真实拖动验证。
+如果 hover 仍慢，`tray-pointer` 日志会显示 inner_rect/ppp/local 是否变化，可直接判断是坐标还是重绘问题。
+
+---
+
+## 102. 0.1.78：继续查“截图/托盘卡 2 秒、仍闪”的架构底层（2026-12-22）
+
+用户 0.1.77 反馈“截图和托盘就是会卡顿两秒左右才能正常进行操作；截图闪烁问题依旧存在而且比较明显，
+但相对之前好一点点”。这轮不再只补事件，查到了四个结构性问题：
+
+1. **UI 线程同步跨进程 UIA（CUTER-036 / CORE-026）。** 无选区悬停时 `Overlay::paint →
+   hovered_snap_rect → control_snap_rect` 每帧同步调用 `cuter_core::capture::uia::control_at`。
+   `ElementFromHandle/FindAll/CurrentBoundingRectangle` 是跨进程 COM，没有超时。本机普通窗口
+   10~30ms，合并窗口 0.1.77 一次 227.3ms；Chromium/Electron 无障碍树初始化可到数百 ms~数秒。
+   **这正是“卡一阵后突然出现大选区/范围跳”的直接候选**：UI 线程被 COM 卡住时，鼠标按下/移动
+   和光标轮询都停，回来才一次消费。
+   修复：`overlay.rs` 新增 `ControlWorker`（独立线程 `cuter-control-probe` + jobs/results mpsc）。
+   UI 只发请求，缓存与 in-flight 管理都是非阻塞；结果未到返回窗口级吸附。Overlay drop 时发送端
+   断开 worker 自动退出。新增单测用“假 provider 睡 250ms”，确认 poll 立即返回（<150ms），
+   之后收到 30×40 控件矩形。CORE-026 在台账改为已修复；残余是 COM 调用本身没有硬取消/超时
+   （卡住只卡 worker，不再卡 UI；要恢复可换新 worker）。
+2. **遮罩首帧先被创建成 2400×1350（CUTER-037）。** egui 的 `set_pixels_per_point()/set_zoom_factor()`
+   **下一次 pass 才生效**。0.1.77 在 `open_overlay` 同帧设置 ppp=1.0 后立刻把物理 bounds 写进
+   `ViewportBuilder`；eframe 创建窗口时仍按旧 zoom_factor/系统 native ppp=1.25 解释：
+   1920×1080 *1.25 = 2400×1350（外位置同理）。下一 pass 才被 GeometryFix 发 InnerSize 缩回。
+   孤立 0.1.77 `--capture` 日志（CUTER_LOG=debug）实抓到：
+   `ppp=1.000 内尺寸=[2400.0 1350.0] 外位置=Some([0.0 0.0]) 目标尺寸=[1920.0 1080.0] 第1次`，
+   下一行才 `内尺寸=[1920.0 1080.0] 第2次`。这是用户“屏幕先闪一下/选区最初不对”的底层来源之一。
+   修复：`open_overlay` 在 set_pixels_per_point(1.0) **之前**取 `creation_ppp =
+   ctx.pixels_per_point()`，`overlay_builder(bounds, creation_ppp)` 用 bounds/creation_ppp 填
+   position/inner_size（抵消 eframe 的 zoom*native 缩放）。0.1.78 复测第一 pass：
+   `内尺寸=[1920.0 1080.0] 外位置=Some([0.0 0.0]) 目标尺寸=[1920.0 1080.0]`。新增 builder 换算单测。
+3. **清屏底色白闪（CUTER-038）。** 遮罩 builder 加 `with_transparent(true)`；`CuterApp::clear_color`
+   在 `overlay_viewport.is_some()` 时返回 `[0,0,0,0]`，窗口创建到首帧之间透出桌面，不再先闪
+   theme.surface（浅色白、深色黑）。isolated `--capture` 0.1.78 正常显示冻结遮罩（GDI 截图核对），
+   没有透明窗口创建失败/panic。
+4. **宿主帧泵（CUTER-039，⚠ 0.1.79 已回退）。** 不能完全靠 eframe 子视口自驱重绘：新视口刚显示/失焦时
+   下一帧可能断链，而 0.1.77 的全局指针轮询只在“有下一帧”时生效。`app.rs` 新增 `RepaintPump`：
+   遮罩/托盘菜单打开期间线程每 15ms `ctx.request_repaint_of(视口)` + `wake.nudge()`；
+   `overlay_pump` 在 drain_overlay_results 清掉，`tray_menu_pump` 在 close_tray_menu 清掉；
+   设置窗/托盘待机不启动，不增加空闲 GPU。真实 isolated 日志确认帧稳定，但“帧断链”只是框架路径
+   加固，不能宣称是用户 2 秒的唯一根因（主要候选是 1/2）。**0.1.78 实机随后证明该泵会饿死遮罩
+   重绘（每 15ms 的 root WM_PAINT 洪泛），导致截图后桌面卡死；0.1.79 已删除全部泵代码。**
+
+### 102.1 真机探测记录与边界
+
+- 本机 CUA `systemInput=false`，隔离探针 `getApp` 早先授权超时，所以不用 CUA 注入真实鼠标/录屏。
+- 用仓库 `tools/probe/CuterInputProbe.cs` 做了 isolated **真实托盘右键 + 真实光标 hover** 探测：
+  `--tray-menu` 路径下 0.1.78 帧日志稳定 16ms，光标移到第一行后 `tray-pointer local=[100.0 78.4]`
+  约 30ms 内更新，GDI 截图里第一行 accent 高亮；真实托盘右键路径窗口约 190ms 出现、hover
+  轮询坐标 ~30ms 内更新（截图期间 CopyFromScreen 会把应用绘制卡住约 2 秒，不能把截图耗时当作
+  应用卡顿证据）。真实路径中为隔离托盘图标临时停过现有 0.1.77 实例，探测后已重启恢复
+  `dist/cuter-0.1.77-portable-x64`。
+- `--capture` 0.1.78 isolated 日志显示 UIA 探测在 worker（26~29ms），第一 pass 几何已正确；
+  这解决的是“为什么会冻结”的架构问题，但实际闪烁/手感仍需用户在 0.1.78 实机确认。
+- 0.1.77 的全局 GetCursorPos/GetAsyncKeyState 轮询保留；0.1.78 的帧泵在 0.1.79 已回退。
+
+验证（0.1.78）：`cargo test --workspace --offline` **484 passed / 0 failed / 11 ignored**
+（app 93 + core 212 + ui 172 + ocr_windows 6 + doctest 1）；clippy `-D warnings` 通过；
+台账 **136 项：127 已修复、9 待后续**（新增 CUTER-036～039；CORE-026 转已修复）。
+release/便携 zip/setup 构建与 portable 自检结果见 BUG-AUDIT 4.11。
+源码改动仍未 `git commit`；真实桌面探针/11 ignored 未批量跑。
+
+---
+
+## 103. 0.1.79：0.1.78 卡死回归定位（WM_PAINT 帧泵）与回退；sniplite 架构参考（2026-12-23）
+
+用户 0.1.78 反馈“这个版本开始截图会直接桌面卡死”。**这次先复现、再看 trace，未直接猜修复。**
+
+### 103.1 复现
+
+- isolated 0.1.78 release/debug `--capture`：遮罩窗口可见、首帧冻结图正确；之后悬停/拖动不进 UI，
+  debug 日志只有首帧 UIA，进程 Responding=true、CPU 低、主线程 Wait UserRequest。
+- 通过 CuterInputProbe 真实光标移动/400,300→800,600 拖动也无 `遮罩按下`；GetForegroundWindow
+  确认遮罩就是前台。=> 不是没焦点，是遮罩没有后续帧。
+- 给 `RepaintPump` 加临时 tick/debug 并用 `CUTER_LOG=trace` 抓 eframe 调度：
+  * 泵线程每 15ms tick 正常；
+  * root pass nr 一路增长到 83+，每秒约60次 `RepaintNow(WindowId(root))`；
+  * 遮罩 WindowId 只在前 4 帧后停止：`request_redraw for WindowId(overlay)` 在 49.129 发出后，
+    直到 52.387 才出现一个延迟 `RepaintAt`，期间没有任何 `RedrawRequested`/`RepaintNow`；
+  * 原因：**每15ms `wake.nudge()` 给根窗口 PostMessage(WM_PAINT)**。WM_PAINT 低优先级，
+    根窗口被持续叫醒画帧，遮罩窗口的内部 paint 一直得不到派发（饿死）。不是 UIA、transparent、
+    首帧几何引起；删除帧泵后立即可拖动。
+
+### 103.2 修复
+
+- `crates/cuter-app/src/app.rs`：删除 `RepaintPump`、`overlay_pump`、`tray_menu_pump` 及启动/停止
+  和临时日志，恢复 eframe / egui 原重绘链。保留异步 UIA、creation_ppp 首帧几何、透明遮罩。
+- 回归实证：debug `--capture` 与真实 Alt+C 路径，UIA 约每200ms连续刷新；真实鼠标拖动立即
+  `遮罩按下`/`遮罩松开`；overlay 是前台；release 0.1.79 同样响应。详细数据见 BUG-AUDIT 4.12。
+- 教训：**不能在后台线程以高频给自有窗口灌 WM_PAINT 充当帧泵**；它会把低优先级绘制饿死。
+  这类问题要有交互级回归（输入后日志/帧/响应），仅 headless 单测和一次截图看不出来。
+
+### 103.3 sniplite 读后值得借鉴的
+
+已读 <https://github.com/MrTangLuyao/sniplite> 的 README、docs/architecture.md 及 Windows
+`win_main.c` / `win_compositor.c` 相关段（GitHub API 下载到临时目录阅读，未改 Cuter 代码）：
+
+- **原生宿主 + 纯核心状态机**：C ABI（snip_core）是宿主入口；只有 UI 线程调用 core，
+  core 管选择/编辑/输入状态迁移，原生宿主管事件循环、窗口、热键、权限、剪贴板。Cuter 的
+  `cuter-core` 与 `cuter-ui` 分离方向对，但 overlay 仍把 eframe 子视口/repaint 混进状态机，
+  可继续拆出“渲染/窗口端口”。
+- **预建窗口 + 首帧就绪后再 reveal**：sniplite 在空闲时预备遮罩窗口/GPU targets，捕获同时把
+  窗口以 `SWP_NOACTIVATE|SWP_NOREDRAW|SWP_NOCOPYBITS` prime/stage；冻结帧、边框、放大镜一起
+  commit 之后才显示并把焦点交给正确显示器。这样不闪白底、不先显示半成品。Cuter 每次创建
+  eframe deferred 视口，靠透明/清屏色/GeometryFix 补，仍比原生生命周期脆弱；**这是下一步
+  capstone 重构方向（持久化原生遮罩窗口或至少先隐藏等首帧就绪再显示）**。
+- **焦点确认是异步短重试**：`win_confirm_capture_focus` 在首次 SetForegroundWindow 后
+  SetTimer 32ms 再检查一次，绝不阻塞帧路径；避免排队输入刚把焦点抢回去。Cuter 可以加
+  “首帧后短延迟确认 ForegroundWindow==overlay，再显式 SetFocus”的宿主逻辑，而非猜测事件迟到。
+- **消息/事件合并、按需 timer**：sniplite 原生消息循环不透支 paint；Cuter 此次的 pump 反例说明
+  任何唤醒都必须可合并、可背压。状态更新走有界队列（移动/滚动帧合并），昂贵结果用 revision/generation
+  丢弃旧值（Cuter OCR 已有，UIA 刚补上，可推广到更多异步任务）。
+- **输入/昂贵的边界**：sniplite 文档明确“pointer event 不复制像素、不分配、不调用外部代码”，
+  昂贵 snapshot 最多一个 in-flight，UI 线程只消费结果；这就是我们 CUTER-036 的方向。
+- **单进程 + 原生消息循环**：更少跨组件延迟，但需要自行承担平台窗口/合成成本；Cuter 用 eframe
+  多视口换来跨平台/UI 效率，却把关键路径（遮罩、托盘）交给延迟视口。建议后续把遮罩/托盘从
+  eframe deferred viewport 中拆出来，或至少预建/复用，不要把响应性押在框架子视口上。
+
+也看了其他同类的公开 README（未下载源码）：
+
+- **ShareX**：优势是 after-capture-task 流水线（捕获后可 copy/save/edit/upload/OCR/QR/run action），
+  所有结果都走同一任务链；Cuter 的 DeliverMode 可继续抽象成任务管道。参考
+  <https://github.com/ShareX/ShareX>。
+- **Flameshot**：Qt 应用 + CLI/DBus 一致入口，capture-menu workflow；Cuter 已有 CLI/IPC，
+  可学“GUI/CLI/自动化命令共用同一 core action dispatch”，避免另一套逻辑。参考
+  <https://github.com/flameshot-org/flameshot>。
+- **Greenshot**：插件化导出与 capturer 抽象 + CLI 代理；可借鉴在 Cuter 把 OCR/上传/交付做
+  可选插件边界（当前不必马上实现）。参考 <https://github.com/greenshot/greenshot>。
+- **ksnip**：Qt 跨平台，capture 类型显式（区域/上次区域/当前屏/全屏/焦点窗口/鼠标下窗口），
+  复用 annotation editor；启示是 Cuter 的 CaptureRequest 枚举与“捕获目标”模型可更显式、
+  为新捕获方式提供公共入口。参考 <https://github.com/ksnip/ksnip>。
+
+最终建议的 Cuter 路线（不在这轮贸然实施）：**先把遮罩窗口从 eframe deferred viewport 改成
+预建/常驻原生窗口（或平滑迁移到专门窗口层），按 sniplite 的 prime→commit→reveal→focus 顺序；
+让 eframe 只负责设置/面板。** 这会同时解决首帧闪、焦点、子视口重绘不可靠和 2 秒卡顿的基础原因。
+
+验证（0.1.79）：`cargo test --workspace --offline` **484 passed / 0 failed / 11 ignored**
+（app 93 + core 212 + ui 172 + ocr_windows 6 + doctest 1）；clippy `-D warnings` 通过；
+台账 **137 项：127 已修复、10 待后续**（新增 CUTER-040，CUTER-039 回退为待后续）。
+release/便携/setup 见 BUG-AUDIT 4.12；真实桌面探针/11 ignored 未批量跑。
+
+---
+
+## 104. 0.1.80：按 sniplite 调研开始阶段 1（焦点确认）与重构边界（2026-12-23）
+
+用户确认“按照调研开始处理”。阶段 1 只落一个低风险、可独立验证的件，不重演 0.1.78 回归：
+
+- `crates/cuter-app/src/desktop.rs`：`UiWake::focus_window(title)` 只枚举本进程、标题匹配的
+  可见窗口，`SetForegroundWindow + SetFocus`；找不到或前台锁拒绝返回 false。
+- `crates/cuter-app/src/app.rs`：`apply_geometry_fix` 遮罩复位时保留
+  `ViewportCommand::Focus`，同时立即做一次 Win32 焦点确认；短命线程 32ms 后再确认一次
+  （参考 sniplite `win_confirm_capture_focus`）。**不发任何 WM_PAINT/重绘，不阻塞帧路径**，
+  与 0.1.78 的帧泵有本质区别。
+- 0.1.80 release isolated `--capture`（CUTER_LOG=debug）实测
+  `遮罩焦点确认（立即）=true`、`（+32ms）=true`，随后真实鼠标 400,300→800,600 拖动正常
+  `遮罩按下/松开`；全量 484 passed / 11 ignored、clippy exit0。
+
+边界（必须诚实）：**完整预建/常驻原生窗口重构没有做完**。`docs/ARCHITECTURE-REVIEW.md` §5 已写：
+阶段 2 把遮罩迁出 eframe deferred viewport（原生窗口 prime→commit→reveal→focus，托盘同理），
+需要替换窗口/渲染宿主并配真实桌面回归。当前 0.1.80 继续使用 0.1.79 稳定的 deferred overlay，
+没有新增帧泵（CUTER-039 仍待后续）。Win32 前台锁竞争行为无法用 headless 单测证明，需实机复验。
+
+验证（0.1.80）：`cargo test --workspace --offline` **484 passed / 0 failed / 11 ignored**
+（app 93 + core 212 + ui 172 + ocr_windows 6 + doctest 1）；clippy 通过；
+台账 **138 项：128 已修复、10 待后续**（新增 CUTER-041）。release/zip/setup 见 BUG-AUDIT 4.13。
+
+---
+
+## 105. 0.1.81：阶段 2 遮罩 root-host 默认启用（2026-12-23）
+
+按 sniplite prime→commit→reveal→focus，把全屏遮罩从 eframe deferred child viewport 迁到**已有 GL
+上下文的根窗口**（等效预建呈现层；不是新原生 GL 渲染器，也不给后台发 WM_PAINT）。
+
+- `open_overlay` 默认：保存根窗口物理几何（GetWindowRect）→ DWM cloaked →改标题 `Cuter 截图` →
+  SetWindowPos 物理满屏+topmost → 记录 Preparing（避开同帧 eframe 处理 `Visible(false)` 覆盖 show）→
+  下一 pass 隐藏状态下 ShowWindow(NOACTIVATE) + 接管 hit-test → 根 `ui` 直接跑 `Overlay::ui` →
+  首帧 painted 后 logic 取消 cloak + 立即焦点与 32ms 重试。
+- 收尾 `drain_overlay_results`：restore_hit_test(root) → cloak(true) → 标题/层级/几何恢复 →
+  等设置页自己的首帧 ui 后再 uncloak；托盘模式/重新截图则隐藏根。`restore_control` 把
+  `overlay_root` 计入活动遮罩，不再提前清 `capture_restore_visible`。
+- `CUTER_OVERLAY_DEFERRED=1` 可强制旧 deferred 路径；`CUTER_OVERLAY_ROOT` 已不需要。
+  托盘菜单仍 deferred；CUTER-039 仍待后续。
+- 新纯模块 `overlay_host.rs`（SavedRootGeometry / RootOverlayPhase + 3 tests）；旧未用
+  ViewportCommand 构造函数已删，clippy `-D warnings` 通过。
+- 实测 0.1.81 release：默认 `--capture` 日志 `已借用根窗口作为遮罩（cloak 准备）`、焦点 true；
+  真实拖动、Esc → `root-overlay 收尾` + 根隐藏。`--about` Alt+C 拖选 Enter → 设置窗恢复可见/原几何；
+  More→设置… 真实点击可进入设置（`root-overlay 收尾` 日志）；Ctrl+T 贴图 → `Cuter 贴图` 窗口正常创建；
+  0.1.80 基线保留。
+- **托盘菜单 ruling**：保留 deferred，不借用根窗口。根设置窗最小宽度560pt，托盘面板300pt；
+  硬借用要么把设置窗最小宽度永久降到300（设置布局会被拖坏），要么叠加 WM_GETMINMAXINFO 子类化
+  （与 hit-test 子类化耦合）。独立预建原生托盘窗口需要第二呈现层，列后续项目。
+- 边界：Recapture/OCR/Save/Scroll 以及真实托盘 Alt+C 未全部自动化；托盘菜单窗口生命周期未迁；
+  未删除 deferred overlay 代码（作回退）。目标保持 active。
+
+验证（0.1.81）：`cargo test --workspace --offline` **487 passed / 0 failed / 11 ignored**
+（app 96 + core 212 + ui 172 + ocr_windows 6 + doctest 1）；clippy 通过；
+台账 **139 项：129 已修复、10 待后续**（新增 CUTER-042）。release/zip/setup 见 BUG-AUDIT 4.14。
+
+---
+
+## 106. 0.1.82：root-host 字体竞态与自动吸附闪烁（2026-12-23）
+
+用户 0.1.81 实机反馈两点：
+
+1. **工具条/More 菜单偶发整片「口」乱码（CUTER-043）。** `needs_font()` 仍只看
+   `overlay_viewport`，root-host 改用 `overlay_root` 后为 false；托盘驻留启动未加载字体时，
+   第一次截图 Overlay `font.clone()` 为 None、egui 默认字体无中文。修：needs_font 计入
+   overlay_root；`open_overlay` 在 `Overlay::new` 前 `ensure_font(ctx)`（set_fonts 下一 pass
+   生效，root-host 在 cloak 下画首帧，reveal 时字体已就位）。实测从托盘 `--capture` debug
+   日志：先「界面字体已按需装载 33ms」再「已借用根窗口」；0.1.81 同路径无字体日志。
+2. **自动窗口吸附不停闪烁（CUTER-044）。** 0.1.78 的异步 UIA worker 在 cache stale(150ms) 时
+   丢弃上一份控件矩形返回 None → 调用方退回窗口级高亮；worker 回来后又升控件级；指针不动
+   也周期地在两者间跳。修：`sticky_control_rect(previous, moved)` 原地沿用旧控件矩形；
+   `polled_control_rect(same_pos, previous, incoming)` 同位置偶发 None 也不降级；moved>3px 才丢弃。
+   新增单测 `control_probe_keeps_previous_rect_while_stationary_and_drops_it_after_move`。
+   Chrome UIA 每次返回无法 headless 复现，已消除 Cuter 自己造成的确定性周期闪烁，需实机复验。
+
+验证（0.1.82）：`cargo test --workspace --offline` **488 passed / 0 failed / 11 ignored**
+（app 96 + core 212 + ui 173 + ocr_windows 6 + doctest 1）；clippy `-D warnings` 通过；
+台账 **141 项：131 已修复、10 待后续**（新增 CUTER-043/044）。release/zip/setup 见 BUG-AUDIT 4.15。
+
+---
+
+## 107. 0.1.83：按 docs/code-standards 治理代码规范（2026-12-23）
+
+用户新增 `docs/code-standards` 后要求按审查建议治理。台账 `docs/CODE-STANDARDS-COMPLIANCE.md`，
+实施计划 `docs/superpowers/plans/2026-12-23-code-standards-rollout.md`。
+
+- **RE-001..008**：日志保留 `log`（自研滚动 writer/探针兼容，0.2.0 前复核）；CLI stdout 与 logging
+  bootstrap 例外；一次性 fmt 基线；存量超大函数分批；cargo-audit/deny 本地缺失由 CI 安装；
+  panic=abort 已确认不用 catch_unwind；焦点 32ms 短命线程短命有界（spawn 失败 WARN）；
+  missing_docs 已补齐关闭。
+- **root-host 新代码整改**：`desktop.rs` Win32 helper 的 bool 改 `WindowLayer`/`WindowVisibility`/
+  `CloakState`；`RootOverlayPhase::Painted` + `RootSettingsReveal` 替代散落 bool；Win32 返回值全部
+  checked + WARN；`CUTER_OVERLAY_DEFERRED` 启动时一次读进字段；`OVERLAY_FOCUS_RETRY`/线程名/标题/
+  env 名常量化；focus 重试线程命名、spawn 错误告警。行为顺序不变。
+- **格式**：新增 `rustfmt.toml`（edition2024, LF），执行 `cargo fmt --all` 一次全仓基线；fmt --check
+  绿。fmt 把长的 `tr!(\n "…")` 换行后 i18n 测试的源码扫描器误报 10 条死翻译；修扫描器跳过 `tr!(` 与
+  字面量间空白，i18n 7 tests 绿。
+- **missing_docs**：core 158 条 + UI 113 条（annotate50/toolbar22/pin11/overlay8/snap8/scroll_panel6/
+  fonts4/theme2/flatten1/history_panel1）全部补齐；core/UI `#![deny(missing_docs)]`，app
+  `#![warn(missing_docs)]`，workspace 零 missing_docs 告警；app 实测 0 条。
+- **门禁**：ci.yml 增 `fmt`、`msrv`(1.88.0 check/test --locked)、`audit`(install-action+cargo audit)、
+  `deny`(cargo-deny-action) 四个 job；新增 `deny.toml`（permissive license 白名单）。本机无
+  GitHub runner/cargo-audit/cargo-deny，远程 job 未运行；首次 CI 需验证 action 与 license/advisory。
+- **首批存量拆分**：`http_ocr.rs::parse_paddle_response`（约75行）→ `validate_paddle_status` /
+  `paddle_result_items` / `parse_paddle_block` / `parse_paddle_quad`（均 ≤50 行、≤4 参数）；解析顺序、
+  错误文案、两种 corners 形状不变。其余 83 个 >50 行函数、74 个 >4 参数函数仍留基线分批，不声称全清。
+- **release 真实验证**：0.1.83 `--capture` debug：`界面字体已按需装载 26ms` → root-overlay cloak →
+  焦点立即/32ms=true → 真实 400,300→800,600 拖动 → Esc 收尾；Responding=true。
+
+验证（0.1.83）：`cargo test --workspace --offline` **488 passed / 0 failed / 11 ignored**（app96 +
+core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo fmt --all --check` 通过；
+台账仍 **141 项：131 已修复、10 待后续**。release/zip/setup 见 BUG-AUDIT 4.16。
+
+---

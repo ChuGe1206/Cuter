@@ -69,7 +69,9 @@ try {
 
     $endpoint = "http://127.0.0.1:$Port/ocr"
     Write-Host "server ready, driving the app against $endpoint"
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $probe 'ocr_http_e2e.ps1') `
+    $probeShell = (Get-Command pwsh -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $probeShell) { $probeShell = 'powershell.exe' }
+    & $probeShell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $probe 'ocr_http_e2e.ps1') `
         -Endpoint $endpoint -ServerLog $requests -Hotkey ocr
     if ($LASTEXITCODE -ne 0) { Fail "the app probe failed against the real server (exit $LASTEXITCODE)" }
 

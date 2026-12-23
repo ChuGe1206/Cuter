@@ -96,7 +96,8 @@ engine = "disabled"
     $g.CopyFromScreen(0, 0, 0, 0, (New-Object System.Drawing.Size($w, $h)))
     $g.Dispose(); $bmp.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
 
-    # 日志晚一点读：问候是在根窗口句柄就绪之后写的，可能比截图晚一两帧。
+    # Read the log late: the greeting is written after the root window handle is ready and
+    # may arrive a frame or two after the screenshot.
     Start-Sleep -Seconds 3
     $stream = [System.IO.File]::Open($logPath, 'Open', 'Read', 'ReadWrite')
     $stream.Seek($before, 'Begin') | Out-Null

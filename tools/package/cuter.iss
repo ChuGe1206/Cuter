@@ -40,7 +40,7 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-AppCopyright=GPL-3.0-or-later
+AppCopyright=LicenseRef-MITNC-1.0
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -65,7 +65,7 @@ VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName} {#AppVersion} Setup
 VersionInfoProductName={#AppName}
 VersionInfoProductVersion={#AppVersion}
-VersionInfoCopyright=GPL-3.0-or-later
+VersionInfoCopyright=LicenseRef-MITNC-1.0
 ; 便携版 zip 已经能满足"绿色使用"，安装包不该再塞给别人一个可选捆绑的东西。
 AllowNoIcons=yes
 

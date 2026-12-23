@@ -193,7 +193,8 @@ Say ("of which capture-done -> painted (window + GL context + first upload): min
     $tail[0], $tail[[int][math]::Floor($tail.Count / 2)], $tail[-1])
 
 # ---------- startup timeline ----------
-# The app logs "启动时间线[...]：+N ms" from process creation (GetProcessTimes) at each phase.
+# The app logs the startup timeline (Chinese tag) with "+N ms" from process creation
+# (GetProcessTimes) at each phase; the code-point tag is built below.
 # Asserting it here keeps the instrumentation honest: if the logs stop appearing (or the
 # numbers become absurd), this probe fails instead of quietly losing the data.
 # The log text is Chinese; build the pattern from code points so this file stays pure ASCII

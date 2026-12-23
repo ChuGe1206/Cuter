@@ -46,6 +46,7 @@ pub enum CaptureBackend {
 }
 
 impl CaptureBackend {
+    /// 捕获后端的中文显示名（用于设置界面与日志）。
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -75,6 +76,7 @@ pub struct MonitorInfo {
     pub work_area: Rect,
     /// 该显示器的 DPI 缩放（1.0 = 100%）。
     pub scale_factor: f32,
+    /// 是否为系统主显示器。
     pub is_primary: bool,
 }
 
@@ -96,6 +98,7 @@ pub struct DesktopShot {
     pub frame: Frame,
     /// 虚拟桌面在全局物理坐标中的范围。
     pub bounds: Rect,
+    /// 参与拼合的各显示器信息。
     pub monitors: Vec<MonitorInfo>,
     /// 捕获瞬间的鼠标位置（全局物理坐标）。
     pub cursor: Option<Point>,
@@ -109,6 +112,7 @@ impl DesktopShot {
         Point::new(global.x - self.bounds.x, global.y - self.bounds.y)
     }
 
+    /// 局部坐标（相对虚拟桌面左上角）转全局物理坐标。
     #[must_use]
     pub fn to_global(&self, local: Point) -> Point {
         Point::new(local.x + self.bounds.x, local.y + self.bounds.y)
@@ -139,12 +143,16 @@ impl DesktopShot {
             .iter()
             .find(|m| m.bounds.contains(global))
             .or_else(|| {
-                self.monitors
-                    .iter()
-                    .find(|m| m.bounds.intersect(Rect::new(global.x, global.y, 1, 1)).area() > 0)
+                self.monitors.iter().find(|m| {
+                    m.bounds
+                        .intersect(Rect::new(global.x, global.y, 1, 1))
+                        .area()
+                        > 0
+                })
             })
     }
 
+    /// 主显示器；没有显式标记时回退到列表第一项。
     #[must_use]
     pub fn primary_monitor(&self) -> Option<&MonitorInfo> {
         self.monitors

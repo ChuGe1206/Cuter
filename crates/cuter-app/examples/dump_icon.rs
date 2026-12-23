@@ -39,10 +39,8 @@ fn main() {
         std::fs::create_dir_all(parent).expect("创建 assets 目录");
     }
 
-    let mut images: Vec<(u32, Vec<u8>)> = SIZES
-        .iter()
-        .map(|size| (*size, dib_entry(*size)))
-        .collect();
+    let mut images: Vec<(u32, Vec<u8>)> =
+        SIZES.iter().map(|size| (*size, dib_entry(*size))).collect();
     images.push((LARGE_PNG, png_entry(LARGE_PNG)));
 
     let bytes = build_ico(&images);
@@ -78,11 +76,7 @@ fn build_ico(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
         out.push(0); // reserved
         out.extend_from_slice(&1u16.to_le_bytes()); // planes
         out.extend_from_slice(&32u16.to_le_bytes()); // bpp
-        out.extend_from_slice(
-            &u32::try_from(data.len())
-                .expect("图像长度")
-                .to_le_bytes(),
-        );
+        out.extend_from_slice(&u32::try_from(data.len()).expect("图像长度").to_le_bytes());
         out.extend_from_slice(&u32::try_from(offset).expect("偏移").to_le_bytes());
         offset += data.len();
     }
@@ -138,13 +132,7 @@ fn png_entry(size: u32) -> Vec<u8> {
     let rgba = icon::render_for(icon::IconSkin::Purple, size);
     let mut bytes = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
-    image::ImageEncoder::write_image(
-        encoder,
-        &rgba,
-        size,
-        size,
-        image::ExtendedColorType::Rgba8,
-    )
-    .expect("PNG 编码");
+    image::ImageEncoder::write_image(encoder, &rgba, size, size, image::ExtendedColorType::Rgba8)
+        .expect("PNG 编码");
     bytes
 }

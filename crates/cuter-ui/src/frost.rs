@@ -59,8 +59,11 @@ mod tests {
     }
 
     fn solid(size: u32, value: u8) -> Frame {
-        Frame::from_rgba(Size::new(size, size), [value, value, value, 255].repeat((size * size) as usize))
-            .expect("纯色图是合法位图")
+        Frame::from_rgba(
+            Size::new(size, size),
+            [value, value, value, 255].repeat((size * size) as usize),
+        )
+        .expect("纯色图是合法位图")
     }
 
     /// 红通道的均值与方差。
@@ -99,7 +102,10 @@ mod tests {
         let out = frost(&solid(32, 0), 1.0, 0, 0, 0.10, 1.0);
         let (mean, _) = mean_and_variance(&out);
         // 黑底叠 10% 白 ≈ 25.5，且不该被裁到纯白
-        assert!((mean - 25.5).abs() < 1.0, "叠白 10% 的均值应约 25.5，实际 {mean}");
+        assert!(
+            (mean - 25.5).abs() < 1.0,
+            "叠白 10% 的均值应约 25.5，实际 {mean}"
+        );
         assert!(mean < 250.0, "叠白不该把面板底刷成纯白");
     }
 
@@ -107,6 +113,9 @@ mod tests {
     fn dim_darkens_by_the_requested_ratio() {
         let out = frost(&solid(32, 255), 1.0, 0, 0, 0.0, 0.5);
         let (mean, _) = mean_and_variance(&out);
-        assert!((mean - 127.5).abs() < 1.0, "压暗 50% 的均值应约 127.5，实际 {mean}");
+        assert!(
+            (mean - 127.5).abs() < 1.0,
+            "压暗 50% 的均值应约 127.5，实际 {mean}"
+        );
     }
 }

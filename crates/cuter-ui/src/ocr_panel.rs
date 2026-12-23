@@ -20,7 +20,8 @@ use egui::{Color32, CornerRadius, Sense, Stroke, StrokeKind, Vec2};
 use crate::annotate::frame_to_color_image;
 use crate::theme::Theme;
 use cuter_core::frame::Frame;
-use cuter_core::ocr::OcrResult;
+use cuter_core::geom::Size;
+use cuter_core::ocr::{OcrResult, TextBlock};
 
 /// 面板上的动作。
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +50,34 @@ enum ViewMode {
     Text,
     /// 逐行列表：鼠标在哪一行，图上就高亮哪个块，反过来也一样。
     Lines,
+}
+
+/// 预览图在左栏内允许放大的最大倍数。
+const PREVIEW_MAX_SCALE: f32 = 4.0;
+
+/// 按左栏宽度等比缩放；小图最多放大到 [`PREVIEW_MAX_SCALE`]。
+fn preview_scale(column_width: f32, image: Size) -> f32 {
+    (column_width / image.w as f32).min(PREVIEW_MAX_SCALE)
+}
+
+/// 预览图实际占用的矩形尺寸。绘制、叠框和命中都必须用这一份尺寸。
+fn preview_view_size(column_width: f32, image: Size) -> Vec2 {
+    let scale = preview_scale(column_width, image);
+    Vec2::new(image.w as f32 * scale, image.h as f32 * scale)
+}
+
+/// `L` 只在没有控件使用键盘输入、且没有 Ctrl/Alt/Command 组合时切换视图。
+/// 编辑全文时 `L` 是普通字符，不能被裸快捷键抢走。
+fn l_toggles_view(wants_keyboard_input: bool, modifiers: egui::Modifiers, pressed: bool) -> bool {
+    pressed && !wants_keyboard_input && !modifiers.ctrl && !modifiers.command && !modifiers.alt
+}
+
+/// 逐行列表点击“复制”或按 Ctrl+C 时复制的内容。
+///
+/// 列表行显示的是 `trim()` 后的文本；剪贴板也必须是同一份，否则 OCR 块自带的
+/// 首尾空白/换行会在粘贴时悄悄多出来。纯文本全文模式同样会逐行 trim。
+fn block_copy_text(block: &TextBlock) -> String {
+    block.text.trim().to_owned()
 }
 
 /// 识别结果面板。
@@ -133,14 +162,39 @@ impl OcrPanel {
         self.status_frames = 150;
     }
 
+    /// “复制全部”成功后宿主只更新主窗口状态，面板本身保持打开；这里在返回动作时
+    /// 同步给面板内反馈，避免用户点了主按钮却看不到任何确认。
+    fn set_copy_feedback(&mut self, action: &Option<OcrAction>) {
+        if matches!(action, Some(OcrAction::Copy)) {
+            self.set_status(tr!("已复制识别文本"));
+        }
+    }
+
+    /// 切换右栏视图。离开逐行列表时清掉悬停残留，否则左图会一直高亮旧行。
+    fn set_mode(&mut self, mode: ViewMode) {
+        if self.mode != mode {
+            self.row_hover = None;
+        }
+        self.mode = mode;
+    }
+
+    /// Ctrl+C 要复制的块：当前指针所在行优先（逐行列表行或左图命中块），
+    /// 没有悬停时取最近选中的行。仅逐行模式使用，全文编辑时 Ctrl+C 留给 TextEdit。
+    fn ctrl_c_block_index(&self) -> Option<usize> {
+        if self.mode != ViewMode::Lines {
+            return None;
+        }
+        [self.row_hover, self.hovered, self.selected]
+            .into_iter()
+            .flatten()
+            .find(|&index| index < self.result.blocks.len())
+    }
+
     fn texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
         if self.texture.is_none() {
             let image = frame_to_color_image(&self.frame);
-            self.texture = Some(ctx.load_texture(
-                "cuter-ocr-preview",
-                image,
-                egui::TextureOptions::LINEAR,
-            ));
+            self.texture =
+                Some(ctx.load_texture("cuter-ocr-preview", image, egui::TextureOptions::LINEAR));
         }
         self.texture.as_ref().expect("刚刚写入过").id()
     }
@@ -153,17 +207,27 @@ impl OcrPanel {
         }
         // Ctrl+Enter 复制并关闭：设计稿底栏只有「重新识别 / 复制全部」两个按钮，
         // 「复制完就走」这个常用出口改成快捷键，不占位置。
-        if ui.ctx().input(|i| {
-            i.key_pressed(egui::Key::Enter) && i.modifiers.command
-        }) {
+        if ui
+            .ctx()
+            .input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command)
+        {
             return Some(OcrAction::CopyAndClose);
         }
-        // `L` 键切换视图：探针与键盘用户都不用去点那个小按钮
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::L)) {
-            self.mode = match self.mode {
+        // `L` 键切换视图：探针与键盘用户都不用去点那个小按钮。
+        // 文本编辑正在接收键盘输入时，L 属于用户要输入的字符，不是快捷键。
+        let wants_keyboard_input = ui.ctx().egui_wants_keyboard_input();
+        if ui.ctx().input(|i| {
+            l_toggles_view(
+                wants_keyboard_input,
+                i.modifiers,
+                i.key_pressed(egui::Key::L),
+            )
+        }) {
+            let next = match self.mode {
                 ViewMode::Text => ViewMode::Lines,
                 ViewMode::Lines => ViewMode::Text,
             };
+            self.set_mode(next);
         }
         if self.status_frames > 0 {
             self.status_frames -= 1;
@@ -179,7 +243,11 @@ impl OcrPanel {
             ui.heading(tr!("识别结果"));
             ui.add_space(6.0);
             chip_label(ui, &self.theme, &self.language);
-            chip_label(ui, &self.theme, &fill!(tr!("{} 行"), self.result.blocks.len()));
+            chip_label(
+                ui,
+                &self.theme,
+                &fill!(tr!("{} 行"), self.result.blocks.len()),
+            );
             chip_label(ui, &self.theme, &format!("{} ms", self.result.elapsed_ms));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(status) = &self.status {
@@ -192,10 +260,10 @@ impl OcrPanel {
                 }
                 let lines = self.mode == ViewMode::Lines;
                 if mode_button(ui, &self.theme, tr!("逐行对照 (L)"), lines).clicked() {
-                    self.mode = ViewMode::Lines;
+                    self.set_mode(ViewMode::Lines);
                 }
                 if mode_button(ui, &self.theme, tr!("编辑全文"), !lines).clicked() {
-                    self.mode = ViewMode::Text;
+                    self.set_mode(ViewMode::Text);
                 }
             });
         });
@@ -223,6 +291,7 @@ impl OcrPanel {
                 self.result.elapsed_ms,
                 &mut action,
             );
+            self.set_copy_feedback(&action);
             return action;
         }
 
@@ -303,6 +372,7 @@ impl OcrPanel {
             self.result.elapsed_ms,
             &mut action,
         );
+        self.set_copy_feedback(&action);
 
         action
     }
@@ -321,8 +391,7 @@ impl OcrPanel {
             .show(ui, |ui| {
                 for (index, block) in self.result.blocks.iter().enumerate() {
                     // 图上命中的那一块，它对应的行也跟着亮——联动的另一半方向。
-                    let hovered =
-                        self.hovered == Some(index) || previous == Some(index);
+                    let hovered = self.hovered == Some(index) || previous == Some(index);
                     let chosen = self.selected == Some(index);
                     let fill = if chosen {
                         self.theme.accent_subtle
@@ -373,10 +442,22 @@ impl OcrPanel {
                     }
                     if copied || row.clicked() {
                         self.selected = Some(index);
-                        action = Some(OcrAction::CopyBlock(block.text.clone()));
+                        action = Some(OcrAction::CopyBlock(block_copy_text(block)));
                     }
                 }
             });
+        // 提示写明“按 Ctrl+C 复制选中行”。行列表只读、没有 TextEdit 的原生复制，
+        // 所以在这里接上：优先当前悬停/图上命中的块，否则用已选中的行。
+        let ctrl_c =
+            ui.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::C));
+        if action.is_none()
+            && ctrl_c
+            && let Some(index) = self.ctrl_c_block_index()
+            && let Some(block) = self.result.blocks.get(index)
+        {
+            self.selected = Some(index);
+            action = Some(OcrAction::CopyBlock(block_copy_text(block)));
+        }
         action
     }
 
@@ -386,11 +467,11 @@ impl OcrPanel {
         if size.is_empty() {
             return None;
         }
-        let aspect = size.h as f32 / size.w as f32;
-        // 小图允许放大，方便看清；但不无限放大
-        let scale = (width / size.w as f32).min(4.0);
-        let view = Vec2::new(size.w as f32 * scale, size.h as f32 * scale);
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, view.y.min(aspect * width)), Sense::click());
+        // 小图允许放大，方便看清，但不无限放大。布局、纹理与叠框必须使用同一个
+        // 等比尺寸；以前分配的是整栏宽度，小图会被横向拉伸且命中区错位。
+        let view = preview_view_size(width, size);
+        let scale = preview_scale(width, size);
+        let (rect, response) = ui.allocate_exact_size(view, Sense::click());
 
         let texture = self.texture(ui.ctx());
         let painter = ui.painter_at(rect);
@@ -403,12 +484,8 @@ impl OcrPanel {
 
         // 鼠标位置（换算回图片像素），用于命中测试
         let pointer = response.hover_pos();
-        let to_image = |p: egui::Pos2| {
-            egui::pos2(
-                (p.x - rect.left()) / scale,
-                (p.y - rect.top()) / scale,
-            )
-        };
+        let to_image =
+            |p: egui::Pos2| egui::pos2((p.x - rect.left()) / scale, (p.y - rect.top()) / scale);
 
         // 命中测试交给 `OcrResult::block_at`（纯几何、有单测）：那里在重叠时给最小的块，
         // 用户指着一小段时想要的就是那一小段。悬停行另存 `row_hover`，两边各写各的，
@@ -424,8 +501,7 @@ impl OcrPanel {
         for (index, block) in self.result.blocks.iter().enumerate() {
             let hit = self.hovered == Some(index) || self.row_hover == Some(index);
             let chosen = self.selected == Some(index);
-            let fill =
-                Color32::from_rgba_unmultiplied(0, 145, 255, if chosen { 85 } else { 60 });
+            let fill = Color32::from_rgba_unmultiplied(0, 145, 255, if chosen { 85 } else { 60 });
             let stroke = Stroke::new(if hit || chosen { 2.0 } else { 1.0 }, self.theme.accent);
 
             // 框按**四边形**画：系统引擎给的是轴对齐矩形（画圆角矩形更好看），在线引擎
@@ -441,20 +517,12 @@ impl OcrPanel {
                 let box_rect = egui::Rect::from_min_size(
                     rect.min
                         + Vec2::new(block.bounds.x as f32 * scale, block.bounds.y as f32 * scale),
-                    Vec2::new(
-                        block.bounds.w as f32 * scale,
-                        block.bounds.h as f32 * scale,
-                    ),
+                    Vec2::new(block.bounds.w as f32 * scale, block.bounds.h as f32 * scale),
                 );
                 if hit || chosen {
                     painter.rect_filled(box_rect, CornerRadius::same(2), fill);
                 }
-                painter.rect_stroke(
-                    box_rect,
-                    CornerRadius::same(2),
-                    stroke,
-                    StrokeKind::Outside,
-                );
+                painter.rect_stroke(box_rect, CornerRadius::same(2), stroke, StrokeKind::Outside);
                 box_rect.left_top()
             } else {
                 let corners: Vec<egui::Pos2> = block.quad.iter().map(|p| to_screen(*p)).collect();
@@ -504,7 +572,8 @@ impl OcrPanel {
             let chip = chip.intersect(ui.ctx().viewport_rect());
             ui.painter()
                 .rect_filled(chip, CornerRadius::same(4), self.theme.label_bg);
-            ui.painter().galley(chip.min + padding, galley, self.theme.label_fg);
+            ui.painter()
+                .galley(chip.min + padding, galley, self.theme.label_fg);
             let _ = label;
         }
 
@@ -515,14 +584,16 @@ impl OcrPanel {
             self.selected = Some(index);
             self.scroll_to_selected = true;
             if let Some(block) = self.result.blocks.get(index) {
-                return Some(OcrAction::CopyBlock(block.text.clone()));
+                return Some(OcrAction::CopyBlock(block_copy_text(block)));
             }
         }
 
         ui.label(
-            egui::RichText::new(tr!("单击图中的框可复制该行文字；切到「逐行对照」可以直接看哪行对哪块"))
-                .color(self.theme.on_surface_dim)
-                .size(11.0),
+            egui::RichText::new(tr!(
+                "单击图中的框可复制该行文字；切到「逐行对照」可以直接看哪行对哪块"
+            ))
+            .color(self.theme.on_surface_dim)
+            .size(11.0),
         );
         None
     }
@@ -607,4 +678,123 @@ fn footer(ui: &mut egui::Ui, theme: &Theme, lines: usize, ms: u64, action: &mut 
 #[must_use]
 pub fn window_title() -> &'static str {
     tr!("Cuter 识别结果")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_preview_keeps_aspect_and_never_exceeds_column() {
+        // 50×30 小图在 400 点宽左栏里最多放大 4 倍：应为 200×120，而不是被拉成 400×120。
+        let image = Size::new(50, 30);
+        let view = preview_view_size(400.0, image);
+        assert!((view.x - 200.0).abs() < 0.001);
+        assert!((view.y - 120.0).abs() < 0.001);
+        assert!((view.x / view.y - 50.0 / 30.0).abs() < 0.001);
+        assert!(view.x <= 400.0);
+        assert!((preview_scale(400.0, image) - 4.0).abs() < 0.001);
+
+        // 大图按栏宽等比缩小。
+        let large = preview_view_size(400.0, Size::new(1000, 500));
+        assert!((large.x - 400.0).abs() < 0.001);
+        assert!((large.y - 200.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn l_shortcut_does_not_steal_typing_or_modified_keys() {
+        assert!(!l_toggles_view(true, egui::Modifiers::NONE, true));
+        assert!(!l_toggles_view(false, egui::Modifiers::CTRL, true));
+        assert!(!l_toggles_view(false, egui::Modifiers::ALT, true));
+        assert!(!l_toggles_view(false, egui::Modifiers::NONE, false));
+        assert!(l_toggles_view(false, egui::Modifiers::NONE, true));
+    }
+
+    #[test]
+    fn copy_all_sets_in_panel_feedback_only_for_copy() {
+        let frame = Frame::filled(Size::new(8, 8), [0, 0, 0, 255]);
+        let mut panel = OcrPanel::new(frame, OcrResult::default(), "en", true, Theme::dark());
+
+        panel.set_copy_feedback(&Some(OcrAction::Close));
+        assert!(panel.status.is_none());
+        assert_eq!(panel.status_frames, 0);
+
+        panel.set_copy_feedback(&Some(OcrAction::Copy));
+        assert_eq!(panel.status.as_deref(), Some(tr!("已复制识别文本")));
+        assert!(panel.status_frames > 0);
+    }
+
+    fn panel_with_lines(lines: &[&str]) -> OcrPanel {
+        let blocks = lines
+            .iter()
+            .map(|text| {
+                cuter_core::ocr::TextBlock::from_quad(
+                    [cuter_core::geom::Point::new(0, 0); 4],
+                    (*text).to_owned(),
+                    0.99,
+                )
+            })
+            .collect();
+        OcrPanel::new(
+            Frame::filled(Size::new(8, 8), [0, 0, 0, 255]),
+            OcrResult {
+                blocks,
+                elapsed_ms: 12,
+            },
+            "en",
+            true,
+            Theme::dark(),
+        )
+    }
+
+    #[test]
+    fn ctrl_c_target_prefers_hovered_row_then_selected_and_is_lines_only() {
+        let mut panel = panel_with_lines(&["first", "second", "third"]);
+        // 全文编辑模式不抢 TextEdit 的 Ctrl+C。
+        panel.selected = Some(0);
+        assert_eq!(panel.ctrl_c_block_index(), None);
+
+        panel.set_mode(ViewMode::Lines);
+        assert_eq!(panel.ctrl_c_block_index(), Some(0), "无悬停时复制选中行");
+        panel.hovered = Some(1);
+        assert_eq!(
+            panel.ctrl_c_block_index(),
+            Some(1),
+            "图上悬停的块优先于旧选中"
+        );
+        panel.row_hover = Some(2);
+        assert_eq!(panel.ctrl_c_block_index(), Some(2), "指针所在列表行优先");
+
+        panel.row_hover = Some(99);
+        assert_eq!(
+            panel.ctrl_c_block_index(),
+            Some(1),
+            "越界悬停索引回退到有效命中"
+        );
+        panel.hovered = None;
+        panel.selected = None;
+        assert_eq!(panel.ctrl_c_block_index(), None);
+    }
+
+    #[test]
+    fn switching_from_lines_to_text_clears_stale_row_hover() {
+        let mut panel = panel_with_lines(&["first", "second"]);
+        panel.set_mode(ViewMode::Lines);
+        panel.row_hover = Some(1);
+        panel.set_mode(ViewMode::Text);
+        assert_eq!(panel.row_hover, None, "切回全文后左图不能保留旧列表行高亮");
+        panel.set_mode(ViewMode::Lines);
+        assert_eq!(panel.row_hover, None);
+    }
+
+    #[test]
+    fn copy_block_uses_the_same_trimmed_text_as_the_visible_row() {
+        let panel = panel_with_lines(&["  first line  ", "\nsecond line\r\n"]);
+        assert_eq!(block_copy_text(&panel.result.blocks[0]), "first line");
+        assert_eq!(block_copy_text(&panel.result.blocks[1]), "second line");
+        assert_eq!(
+            block_copy_text(&panel.result.blocks[0]),
+            panel.result.blocks[0].text.trim()
+        );
+    }
 }

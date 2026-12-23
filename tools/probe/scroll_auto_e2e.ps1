@@ -100,8 +100,9 @@ Start-Sleep -Milliseconds 300
 [CuterInputProbe]::Key(0x0D)                                 # Enter = start collecting
 Start-Sleep -Seconds 3
 # Do NOT press A here: the config above already has auto_scroll = true, so the session starts
-# with auto-scroll on and A would toggle it OFF (the app logs 自动滚动：关, then nothing moves
-# and this probe waits out its whole window). A is only needed when the config says false.
+# with auto-scroll on and A would toggle it OFF (the app logs that auto-scroll is off, then
+# nothing moves and this probe waits out its whole window). A is only needed when the config
+# says false.
 Say "auto-scroll session started, waiting up to $AutoSeconds s for it to stop by itself"
 
 $deadline = (Get-Date).AddSeconds($AutoSeconds)

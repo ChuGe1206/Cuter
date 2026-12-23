@@ -20,9 +20,9 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::ocr::http_ocr::split_response;
+use crate::ocr::http_ocr::split_response_bytes;
 use crate::ocr::json::{self, Json};
 
 /// 默认超时：更新检查是后台小动作，别把线程挂太久。
@@ -56,12 +56,16 @@ impl UpdateManifest {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .ok_or_else(|| "清单里没有 version 字段".to_owned())?;
-        let url = value
-            .get("url")
-            .and_then(Json::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+        let raw_url = value.get("url").and_then(Json::as_str).unwrap_or_default();
+        if raw_url.chars().any(char::is_control) {
+            return Err("清单的 url 字段包含控制字符".to_owned());
+        }
+        let url = raw_url.trim();
+        if !url.is_empty() {
+            // 下载页最终交给 explorer 打开；只接受真正的 http/https 地址，
+            // 不能是本地路径、UNC、file:/javascript: 等会被 shell 解释的目标。
+            split_url(url).map_err(|err| format!("清单的 url 字段不合法：{err}"))?;
+        }
         let notes = value
             .get("notes")
             .and_then(Json::as_str)
@@ -70,7 +74,7 @@ impl UpdateManifest {
             .to_owned();
         Ok(Self {
             version: version.to_owned(),
-            url,
+            url: url.to_owned(),
             notes,
         })
     }
@@ -84,12 +88,13 @@ impl UpdateManifest {
 
 /// `candidate` 是否比 `current` 新。
 ///
-/// 按 `.` / `-` / `+` 切段逐段比数字（前导 `v` 忽略，认不出的段按 0）。
-/// 缺的段当 0：`0.2` 比 `0.1.46` 新，`0.1.46` 与 `0.1.46.0` 相同。
+/// 前导 `v` 忽略；数字主干缺少的段当 0（`0.2` 比 `0.1.46` 新，
+/// `0.1.46` 与 `0.1.46.0` 相同）。按 SemVer 的含义处理后缀：`-` 后的预发布版本
+/// 低于同主干的正式版本，`+` 后的构建元数据不参与比较；预发布标识按数字/字典序比较。
 #[must_use]
 pub fn is_newer(current: &str, candidate: &str) -> bool {
-    let left = segments(current);
-    let right = segments(candidate);
+    let (left, left_pre) = version_parts(current);
+    let (right, right_pre) = version_parts(candidate);
     for index in 0..left.len().max(right.len()) {
         let a = left.get(index).copied().unwrap_or(0);
         let b = right.get(index).copied().unwrap_or(0);
@@ -97,29 +102,99 @@ pub fn is_newer(current: &str, candidate: &str) -> bool {
             return b > a;
         }
     }
-    false
+    match (left_pre, right_pre) {
+        (None, None) => false,
+        // 正式版比同主干的预发布新，旧预发布不会反向“更新”正式版。
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (Some(old), Some(new)) => compare_prerelease(old, new).is_lt(),
+    }
 }
 
-fn segments(version: &str) -> Vec<u64> {
-    version
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split(['.', '-', '+', ' '])
+fn version_parts(version: &str) -> (Vec<u64>, Option<&str>) {
+    let version = version.trim().trim_start_matches(['v', 'V']);
+    // Build metadata 永远不改变优先级。
+    let version = version.split_once('+').map_or(version, |(head, _)| head);
+    let (core, prerelease) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let core = core
+        .split('.')
         .map(|part| part.parse::<u64>().unwrap_or(0))
-        .collect()
+        .collect();
+    (core, prerelease)
+}
+
+fn compare_prerelease(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    for (a, b) in left.split('.').zip(right.split('.')) {
+        let a_numeric = !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit());
+        let b_numeric = !b.is_empty() && b.bytes().all(|b| b.is_ascii_digit());
+        let ordering = match (a_numeric, b_numeric) {
+            (true, true) => {
+                // 不把标识符转成 u64，避免超长数字溢出后误判相等。
+                let a = a.trim_start_matches('0');
+                let b = b.trim_start_matches('0');
+                (a.len(), a).cmp(&(b.len(), b))
+            }
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => a.cmp(b),
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.split('.').count().cmp(&right.split('.').count())
 }
 
 /// 请求体准备好了以后要连哪里。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
     tls: bool,
+    /// 不含 IPv6 方括号的主机名或 IP 字面量（可直接交给 `ToSocketAddrs`）。
     host: String,
     port: u16,
     path: String,
 }
 
+impl Target {
+    fn is_ipv6_literal(&self) -> bool {
+        self.host.parse::<std::net::Ipv6Addr>().is_ok()
+    }
+
+    /// IPv6 字面量在 URL、HTTP Host 与 WinHTTP 中都必须带方括号。
+    fn bracketed_host(&self) -> String {
+        if self.is_ipv6_literal() {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        }
+    }
+
+    /// HTTP/1.1 `Host`：IPv6 加方括号；非默认端口也不能省略（RFC 9110 §7.2）。
+    fn host_header(&self) -> String {
+        let host = self.bracketed_host();
+        let default_port = if self.tls { 443 } else { 80 };
+        if self.port == default_port {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+}
+
 fn split_url(url: &str) -> Result<Target, String> {
+    // 控制字符会截断/注入 HTTP 请求行（或随 explorer 传给 shell），必须先于 trim 拒绝。
+    if url.chars().any(char::is_control) {
+        return Err("地址里不能包含控制字符".to_owned());
+    }
     let url = url.trim();
+    if url.chars().any(char::is_whitespace) {
+        return Err("地址里不能包含空白字符".to_owned());
+    }
     let (rest, tls, default_port) = if let Some(rest) = url.strip_prefix("https://") {
         (rest, true, 443)
     } else if let Some(rest) = url.strip_prefix("http://") {
@@ -127,27 +202,78 @@ fn split_url(url: &str) -> Result<Target, String> {
     } else {
         return Err("地址必须以 http:// 或 https:// 开头".to_owned());
     };
-    let (authority, path) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, "/"),
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(index) if rest.as_bytes()[index] == b'/' => (&rest[..index], rest[index..].to_owned()),
+        Some(index) => (&rest[..index], format!("/{}", &rest[index..])),
+        None => (rest, "/".to_owned()),
     };
     if authority.is_empty() {
         return Err("地址里没有主机名".to_owned());
     }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() => {
-            let port: u16 = port
-                .parse()
-                .map_err(|_| format!("端口不是数字：{port}"))?;
-            (host.to_owned(), port)
+    if authority.contains('@') {
+        return Err("地址不支持用户信息（user@host）".to_owned());
+    }
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        // IPv6 字面量：`[::1]`、`[::1]:8866`、`[2001:db8::1]/path`。
+        let Some(close) = bracketed.find(']') else {
+            return Err("IPv6 地址缺少右方括号 ]".to_owned());
+        };
+        let host = &bracketed[..close];
+        if host.is_empty() {
+            return Err("地址里没有主机名".to_owned());
         }
-        _ => (authority.to_owned(), default_port),
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("方括号里的不是合法 IPv6 地址：{host}"));
+        }
+        let after = &bracketed[close + 1..];
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(port) = after.strip_prefix(':') {
+            if port.is_empty() {
+                return Err("端口不能为空".to_owned());
+            }
+            port.parse::<u16>()
+                .map_err(|_| format!("端口不是数字：{port}"))?
+        } else {
+            return Err("IPv6 字面量的右方括号后只能跟 :端口".to_owned());
+        };
+        (host.to_owned(), port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("IPv6 字面量必须完整地写在方括号里".to_owned());
+        }
+        if authority.matches(':').count() > 1 {
+            return Err("IPv6 地址必须用方括号包围，例如 [::1]:8866".to_owned());
+        }
+        match authority.rsplit_once(':') {
+            Some((_, "")) => {
+                return Err("端口不能为空".to_owned());
+            }
+            Some((host, port)) => {
+                let port: u16 = port.parse().map_err(|_| format!("端口不是数字：{port}"))?;
+                (host.to_owned(), port)
+            }
+            None => (authority.to_owned(), default_port),
+        }
     };
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return Err("地址里没有主机名".to_owned());
+    }
+    if port == 0 {
+        return Err("端口必须在 1..=65535 之间".to_owned());
+    }
+    // GET 目标不能带片段（fragment 只属于浏览器端）。
+    let path = path
+        .split('#')
+        .next()
+        .filter(|path| !path.is_empty())
+        .unwrap_or("/")
+        .to_owned();
     Ok(Target {
         tls,
         host,
         port,
-        path: path.to_owned(),
+        path,
     })
 }
 
@@ -158,15 +284,26 @@ fn split_url(url: &str) -> Result<Target, String> {
 /// ——同样的一份 JSON 再取十次也还是那份错的。
 pub fn fetch(url: &str, timeout: Duration) -> Result<String, String> {
     let target = split_url(url)?;
+    let started = Instant::now();
     let mut last = String::new();
     for attempt in 0..2 {
         if attempt > 0 {
+            // 重试退避也计入总预算；不够退避+一次实际尝试就不重试。
+            if remaining(started, timeout).is_none_or(|left| left <= RETRY_BACKOFF) {
+                break;
+            }
             std::thread::sleep(RETRY_BACKOFF);
         }
+        let Some(left) = remaining(started, timeout) else {
+            if last.is_empty() {
+                last = format!("更新检查超过 {} ms 总时限", timeout.as_millis());
+            }
+            break;
+        };
         let outcome = if target.tls {
-            fetch_tls(&target, timeout)
+            fetch_tls(&target, left)
         } else {
-            fetch_plain(&target, timeout)
+            fetch_plain(&target, left)
         };
         match outcome {
             Ok(text) => return Ok(text),
@@ -176,44 +313,125 @@ pub fn fetch(url: &str, timeout: Duration) -> Result<String, String> {
     Err(last)
 }
 
+fn remaining(started: Instant, budget: Duration) -> Option<Duration> {
+    let left = budget.saturating_sub(started.elapsed());
+    (!left.is_zero()).then_some(left)
+}
+
 // ---------------------------------------------------------------------------
 // http://：自己拼一句话的 GET
 // ---------------------------------------------------------------------------
 
 fn fetch_plain(target: &Target, timeout: Duration) -> Result<String, String> {
-    let address = (target.host.as_str(), target.port)
+    let started = Instant::now();
+    let addresses: Vec<std::net::SocketAddr> = (target.host.as_str(), target.port)
         .to_socket_addrs()
         .map_err(|err| format!("解析主机名失败：{err}"))?
-        .next()
-        .ok_or_else(|| format!("解析主机名失败：{}", target.host))?;
-    let mut stream = TcpStream::connect_timeout(&address, timeout)
-        .map_err(|err| format!("连接 {}:{} 失败：{err}", target.host, target.port))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|err| err.to_string())?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|err| err.to_string())?;
+        .collect();
+    if addresses.is_empty() {
+        return Err(format!("解析主机名失败：{}", target.host));
+    }
+    let mut last = "没有可用地址".to_owned();
+    let mut stream = None;
+    for (index, address) in addresses.iter().enumerate() {
+        let Some(left) = remaining(started, timeout) else {
+            last = format!("超过 {} ms 总时限", timeout.as_millis());
+            break;
+        };
+        // 给每个解析地址保留时间片：第一个地址超时不能吞掉所有总预算，
+        // 否则 `localhost` 的 ::1 不通时永远不会尝试 127.0.0.1。
+        let attempts_left = u32::try_from(addresses.len() - index).unwrap_or(1).max(1);
+        let attempt = (left / attempts_left)
+            .max(Duration::from_millis(1))
+            .min(left);
+        match TcpStream::connect_timeout(address, attempt) {
+            Ok(connected) => {
+                stream = Some(connected);
+                break;
+            }
+            Err(err) => last = format!("{address}：{err}"),
+        }
+    }
+    let mut stream =
+        stream.ok_or_else(|| format!("连接 {}:{} 失败：{last}", target.host, target.port))?;
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
         target.path,
-        target.host,
+        target.host_header(),
         user_agent()
     );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|err| format!("发送请求失败：{err}"))?;
-    let mut raw = Vec::new();
-    stream
-        .take(MAX_BODY as u64)
-        .read_to_end(&mut raw)
-        .map_err(|err| format!("读取响应失败：{err}"))?;
-    let text = String::from_utf8_lossy(&raw);
-    let (status, body) = split_response(&text).map_err(|err| err.to_string())?;
+    write_all_before(&mut stream, request.as_bytes(), started, timeout)
+        .map_err(|err| io_failure("发送请求失败", err, timeout))?;
+    let raw = read_limited_before(&mut stream, started, timeout)
+        .map_err(|err| io_failure("读取响应失败", err, timeout))?;
+    if raw.len() > MAX_BODY {
+        return Err(format!("更新清单响应超过 {MAX_BODY} 字节上限，放弃"));
+    }
+    let (status, body) = split_response_bytes(&raw).map_err(|err| err.to_string())?;
     if status != 200 {
         return Err(format!("服务器返回 HTTP {status}"));
     }
     Ok(body)
+}
+
+fn io_failure(prefix: &str, err: std::io::Error, timeout: Duration) -> String {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        format!("{prefix}：超过 {} ms 总时限", timeout.as_millis())
+    } else {
+        format!("{prefix}：{err}")
+    }
+}
+
+fn write_all_before(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    started: Instant,
+    budget: Duration,
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let left = remaining(started, budget)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "超过总时限"))?;
+        stream.set_write_timeout(Some(left))?;
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "连接已关闭，未能写入数据",
+                ));
+            }
+            Ok(written) => data = &data[written..],
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// 最多读 `MAX_BODY + 1` 字节：多出的 1 字节专门用于识别并报告超限。
+fn read_limited_before(
+    stream: &mut TcpStream,
+    started: Instant,
+    budget: Duration,
+) -> std::io::Result<Vec<u8>> {
+    let cap = MAX_BODY + 1;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    while raw.len() < cap {
+        let left = remaining(started, budget)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "超过总时限"))?;
+        stream.set_read_timeout(Some(left))?;
+        let room = (cap - raw.len()).min(buf.len());
+        match stream.read(&mut buf[..room]) {
+            Ok(0) => break,
+            Ok(read) => raw.extend_from_slice(&buf[..read]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(raw)
 }
 
 fn user_agent() -> String {
@@ -228,7 +446,7 @@ fn user_agent() -> String {
 mod winhttp {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     type Handle = *mut c_void;
 
@@ -282,13 +500,20 @@ mod winhttp {
             index: *mut u32,
         ) -> i32;
         fn WinHttpQueryDataAvailable(request: Handle, available: *mut u32) -> i32;
-        fn WinHttpReadData(request: Handle, buffer: *mut c_void, to_read: u32, read: *mut u32)
-        -> i32;
+        fn WinHttpReadData(
+            request: Handle,
+            buffer: *mut c_void,
+            to_read: u32,
+            read: *mut u32,
+        ) -> i32;
         fn WinHttpCloseHandle(handle: Handle) -> i32;
     }
 
     fn wide(text: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(text).encode_wide().chain([0]).collect()
+        std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain([0])
+            .collect()
     }
 
     /// 句柄的 RAII 壳：无论从哪条路径退出都会关掉，FFI 里最容易漏的就是这个。
@@ -306,7 +531,25 @@ mod winhttp {
         format!("{what} 失败：{}", std::io::Error::last_os_error())
     }
 
-    pub fn get(host: &str, port: u16, path: &str, timeout: Duration, max_body: usize) -> Result<String, String> {
+    pub fn get(
+        host: &str,
+        port: u16,
+        path: &str,
+        timeout: Duration,
+        max_body: usize,
+    ) -> Result<String, String> {
+        let started = Instant::now();
+        let apply_timeouts = |handle: Handle| -> Result<(), String> {
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(format!("更新检查超过 {} ms 总时限", timeout.as_millis()));
+            }
+            let millis = i32::try_from(left.as_millis().max(1)).unwrap_or(i32::MAX);
+            if unsafe { WinHttpSetTimeouts(handle, millis, millis, millis, millis) } == 0 {
+                return Err(last_error("WinHttpSetTimeouts"));
+            }
+            Ok(())
+        };
         let agent = wide(&format!("Cuter/{}", crate::VERSION));
         let session = Handle_(unsafe {
             WinHttpOpen(
@@ -320,14 +563,14 @@ mod winhttp {
         if session.0.is_null() {
             return Err(last_error("WinHttpOpen"));
         }
-        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        unsafe { WinHttpSetTimeouts(session.0, millis, millis, millis, millis) };
+        apply_timeouts(session.0)?;
 
         let host_w = wide(host);
         let connect = Handle_(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) });
         if connect.0.is_null() {
             return Err(last_error("WinHttpConnect"));
         }
+        apply_timeouts(connect.0)?;
 
         let verb = wide("GET");
         let object = wide(path);
@@ -345,17 +588,9 @@ mod winhttp {
         if request.0.is_null() {
             return Err(last_error("WinHttpOpenRequest"));
         }
-        if unsafe {
-            WinHttpSendRequest(
-                request.0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                0,
-                0,
-            )
-        } == 0
+        apply_timeouts(request.0)?;
+        if unsafe { WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) }
+            == 0
         {
             return Err(last_error("WinHttpSendRequest"));
         }
@@ -384,6 +619,7 @@ mod winhttp {
 
         let mut body: Vec<u8> = Vec::new();
         loop {
+            apply_timeouts(request.0)?;
             let mut available: u32 = 0;
             if unsafe { WinHttpQueryDataAvailable(request.0, &mut available) } == 0 {
                 return Err(last_error("WinHttpQueryDataAvailable"));
@@ -391,23 +627,26 @@ mod winhttp {
             if available == 0 {
                 break;
             }
-            let mut chunk = vec![0u8; available as usize];
+            apply_timeouts(request.0)?;
+            // 不按服务端声明的 available 直接分配：每次最多读到上限+1 字节，
+            // 否则一个声称有数 GB 数据的响应会在检查上限之前先耗尽内存。
+            let room = max_body.saturating_add(1).saturating_sub(body.len());
+            let want = (available as usize).min(room);
+            let mut chunk = vec![0u8; want];
             let mut read: u32 = 0;
             if unsafe {
-                WinHttpReadData(
-                    request.0,
-                    chunk.as_mut_ptr().cast(),
-                    available,
-                    &mut read,
-                )
+                WinHttpReadData(request.0, chunk.as_mut_ptr().cast(), want as u32, &mut read)
             } == 0
             {
                 return Err(last_error("WinHttpReadData"));
             }
+            if read == 0 {
+                return Err("WinHttpReadData 提前返回 0 字节，响应不完整".to_owned());
+            }
             chunk.truncate(read as usize);
             body.extend_from_slice(&chunk);
             if body.len() > max_body {
-                return Err(format!("响应超过 {} 字节，放弃", max_body));
+                return Err(format!("更新清单响应超过 {max_body} 字节上限，放弃"));
             }
         }
         Ok(String::from_utf8_lossy(&body).into_owned())
@@ -416,13 +655,9 @@ mod winhttp {
 
 #[cfg(windows)]
 fn fetch_tls(target: &Target, timeout: Duration) -> Result<String, String> {
-    winhttp::get(
-        &target.host,
-        target.port,
-        &target.path,
-        timeout,
-        MAX_BODY,
-    )
+    // WinHttpConnect 对 IPv6 要求带方括号的字面量（与 URL/Host 的写法一致）。
+    let host = target.bracketed_host();
+    winhttp::get(&host, target.port, &target.path, timeout, MAX_BODY)
 }
 
 #[cfg(not(windows))]
@@ -442,8 +677,22 @@ mod tests {
         assert!(is_newer("0.1.46", "0.1.46.1"));
         assert!(!is_newer("0.1.46", "0.1.46"));
         assert!(!is_newer("0.1.46", "0.1.45"));
-        assert!(!is_newer("0.1.46", "0.1.46-rc1"), "同一版本的预发布不算更新");
+        assert!(
+            !is_newer("0.1.46", "0.1.46-rc1"),
+            "同一版本的预发布不算更新"
+        );
         assert!(is_newer("1.0", "1.0.1"));
+        // SemVer 后缀：旧预发布不能把正式版“升级”回去；正式版高于自己的 RC；
+        // 构建元数据不同不构成新版本；预发布标识按数字/字典序比较。
+        assert!(!is_newer("0.2.0", "0.2.0-rc.1"));
+        assert!(is_newer("0.2.0-rc.1", "0.2.0"));
+        assert!(!is_newer("1.0.0+build.1", "1.0.0+build.2"));
+        assert!(is_newer("1.0.0-alpha.1", "1.0.0-alpha.2"));
+        assert!(is_newer("1.0.0-alpha.2", "1.0.0-beta.1"));
+        assert!(!is_newer("1.0.0-rc.1", "1.0.0-rc.1+build.7"));
+        assert!(is_newer("1.0.0-alpha.9", "1.0.0-alpha.10"));
+        assert!(is_newer("1.0.0-1", "1.0.0-alpha"));
+        assert!(is_newer("1.0.0-alpha.1", "1.0.0-alpha.1.1"));
     }
 
     #[test]
@@ -467,6 +716,42 @@ mod tests {
     }
 
     #[test]
+    fn manifest_download_url_only_accepts_safe_http_or_https() {
+        // 自托管更新允许明文 http；不能因为安全校验把局域网服务一刀切禁掉。
+        let local = UpdateManifest::parse(
+            r#"{"version":"1.2.3","url":"http://192.168.1.8:8866/cuter-setup.exe?arch=x64"}"#,
+        )
+        .expect("局域网 http 更新地址必须可用");
+        assert_eq!(
+            local.url,
+            "http://192.168.1.8:8866/cuter-setup.exe?arch=x64"
+        );
+
+        let ipv6 = UpdateManifest::parse(
+            r#"{"version":"1.2.4","url":"http://[2001:db8::1]:8866/cuter-setup.exe"}"#,
+        )
+        .expect("IPv6 字面量下载地址应合法");
+        assert_eq!(ipv6.url, "http://[2001:db8::1]:8866/cuter-setup.exe");
+
+        for hostile in [
+            r#"{"version":"1","url":"C:\\Windows\\System32\\calc.exe"}"#,
+            r#"{"version":"1","url":"\\\\server\\share\\setup.exe"}"#,
+            r#"{"version":"1","url":"/tmp/setup.exe"}"#,
+            r#"{"version":"1","url":"file:///C:/Windows/calc.exe"}"#,
+            r#"{"version":"1","url":"javascript:alert(1)"}"#,
+            r#"{"version":"1","url":"http:///no-host"}"#,
+            r#"{"version":"1","url":"http://:80/no-host"}"#,
+            r#"{"version":"1","url":"https://example.com/a\r\nX-Evil: 1"}"#,
+            r#"{"version":"1","url":"https://example.com/a b.exe"}"#,
+        ] {
+            assert!(
+                UpdateManifest::parse(hostile).is_err(),
+                "危险的下载地址必须被拒绝：{hostile}"
+            );
+        }
+    }
+
+    #[test]
     fn urls_split_into_host_port_and_path() {
         let target = split_url("https://example.com/a/b.json?x=1").expect("https 该能拆");
         assert!(target.tls);
@@ -482,8 +767,92 @@ mod tests {
         let target = split_url("https://example.com").expect("没有路径也该能拆");
         assert_eq!(target.path, "/");
 
+        let target = split_url("http://example.com?download=1#top").expect("query 无斜杠");
+        assert_eq!(target.host, "example.com");
+        assert_eq!(target.path, "/?download=1");
+        let target = split_url("https://example.com/a#fragment").expect("fragment");
+        assert_eq!(target.path, "/a");
+
+        // IPv6 字面量：Target.host 不带括号（供解析/连接），Host/WinHTTP 用带括号形式。
+        let target = split_url("http://[::1]:8866/update.json").expect("IPv6 + 端口");
+        assert!(!target.tls);
+        assert_eq!(target.host, "::1");
+        assert_eq!(target.port, 8866);
+        assert_eq!(target.path, "/update.json");
+        assert_eq!(target.bracketed_host(), "[::1]");
+        assert_eq!(target.host_header(), "[::1]:8866");
+        assert_eq!(
+            target
+                .host
+                .parse::<std::net::Ipv6Addr>()
+                .expect("裸 IPv6 字面量"),
+            std::net::Ipv6Addr::LOCALHOST,
+            "Target.host 交给系统解析/连接时不带方括号"
+        );
+
+        let target =
+            split_url("https://[2001:db8::1]/update.json?x=1").expect("IPv6 无端口默认443");
+        assert!(target.tls);
+        assert_eq!(target.host, "2001:db8::1");
+        assert_eq!(target.port, 443);
+        assert_eq!(target.path, "/update.json?x=1");
+        assert_eq!(target.bracketed_host(), "[2001:db8::1]");
+        assert_eq!(target.host_header(), "[2001:db8::1]", "默认端口不写进 Host");
+
+        let target = split_url("http://[2001:db8::1]:80/").expect("IPv6 显式默认端口");
+        assert_eq!(target.port, 80);
+        assert_eq!(target.host_header(), "[2001:db8::1]");
+        let target = split_url("https://[2001:db8::1]:8443/").expect("IPv6 非默认端口");
+        assert_eq!(target.port, 8443);
+        assert_eq!(target.host_header(), "[2001:db8::1]:8443");
+
+        // Host 头规则：普通域名默认端口不带端口，非默认端口必须带。
+        let target = split_url("https://example.com/update.json").expect("https 默认端口");
+        assert_eq!(target.host_header(), "example.com");
+        let target = split_url("http://example.com:8080/update.json").expect("http 非默认端口");
+        assert_eq!(target.host_header(), "example.com:8080");
+        let target = split_url("https://example.com:443/update.json").expect("https 显式默认端口");
+        assert_eq!(target.host_header(), "example.com");
+
         assert!(split_url("ftp://example.com/x").is_err());
+        assert!(split_url("file:///C:/x").is_err());
+        assert!(split_url("javascript:alert(1)").is_err());
         assert!(split_url("https://example.com:abc/x").is_err());
+        assert!(split_url("https://example.com:/x").is_err());
+        assert!(split_url("https://example.com:0/x").is_err());
+        assert!(split_url("https:///x").is_err());
+        assert!(split_url("https://:443/x").is_err());
+        assert!(split_url("https://user@example.com/x").is_err());
+        assert!(split_url("https://example.com/a\r\nX-Evil: 1").is_err());
+        assert!(split_url("https://example.com/a b").is_err());
+
+        // IPv6 的畸形/危险写法必须继续拒绝，不能把冒号误当端口分隔符或放行裸字面量。
+        for rejected in [
+            "http://::1/update.json",
+            "http://2001:db8::1/update.json",
+            "http://[::1/update.json",
+            "http://::1]:8866/update.json",
+            "http://[]/update.json",
+            "http://[not-ipv6]/update.json",
+            "http://[::1]extra/update.json",
+            "http://[::1]:/update.json",
+            "http://[::1]:abc/update.json",
+            "http://[::1]:0/update.json",
+            "http://[::1]:65536/update.json",
+            "http://user@[::1]/update.json",
+            "http://[::1]:8866/a\r\nX-Evil: 1",
+            "file://[::1]/etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                split_url(rejected).is_err(),
+                "危险/畸形 IPv6 URL 必须拒绝：{rejected}"
+            );
+        }
+        let mapped = split_url("http://[::ffff:127.0.0.1]:8866/update.json")
+            .expect("IPv4-mapped IPv6 是合法字面量");
+        assert_eq!(mapped.host, "::ffff:127.0.0.1");
+        assert_eq!(mapped.host_header(), "[::ffff:127.0.0.1]:8866");
     }
 
     /// 本机假服务端：证明 http 那条腿真的把清单取回来了（含分块编码）。
@@ -504,7 +873,14 @@ mod tests {
                 }
                 line.clear();
             }
-            assert!(request.starts_with("GET /update.json HTTP/1.1"), "请求行：{request}");
+            assert!(
+                request.starts_with("GET /update.json HTTP/1.1"),
+                "请求行：{request}"
+            );
+            assert!(
+                request.contains(&format!("Host: 127.0.0.1:{port}\r\n")),
+                "非默认端口必须写进 Host 头：{request}"
+            );
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                 body.len(),
@@ -524,12 +900,106 @@ mod tests {
         assert!(manifest.is_newer_than(crate::VERSION));
     }
 
+    #[test]
+    fn the_plain_leg_decodes_byte_split_utf8_chunks() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("该能监听");
+        let port = listener.local_addr().expect("该有端口").port();
+        let body = r#"{"version":"9.9.9","notes":"中文更新说明"}"#;
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request);
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for byte in body.as_bytes() {
+                raw.extend_from_slice(b"1\r\n");
+                raw.push(*byte);
+                raw.extend_from_slice(b"\r\n");
+            }
+            raw.extend_from_slice(b"0\r\n\r\n");
+            socket.write_all(&raw).expect("write");
+        });
+        let text = fetch(
+            &format!("http://127.0.0.1:{port}/update.json"),
+            Duration::from_secs(5),
+        )
+        .expect("按字节解 chunk 后应还原中文");
+        server.join().expect("join");
+        let manifest = UpdateManifest::parse(&text).expect("parse");
+        assert_eq!(manifest.notes, "中文更新说明");
+    }
+
+    #[test]
+    fn an_oversized_manifest_is_rejected_explicitly_and_total_deadline_is_enforced() {
+        // 超限：必须明说超限，不能截断后当作“不是 JSON”。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            // `fetch` 对任意 Err 会自动重试一次（用于开机网络未就绪）；这个一次性
+            // 假服务要能接住两次请求，否则第二次只能得到“连接被拒绝”，掩盖真正错误。
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    MAX_BODY + 1
+                );
+                let _ = socket.write_all(header.as_bytes());
+                let _ = socket.write_all(&vec![b' '; MAX_BODY + 1]);
+            }
+        });
+        let err = fetch(
+            &format!("http://127.0.0.1:{port}/update.json"),
+            Duration::from_secs(5),
+        )
+        .expect_err("超过清单上限必须报错");
+        assert!(err.contains("超过") && err.contains("上限"), "{err}");
+        server.join().expect("server");
+
+        // 慢滴：多次小读取不能把总预算续成无限；耗完首轮预算后也不再等待重试退避。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request);
+            if socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+                .is_err()
+            {
+                return;
+            }
+            for _ in 0..30 {
+                if socket.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let started = Instant::now();
+        let err = fetch(
+            &format!("http://127.0.0.1:{port}/update.json"),
+            Duration::from_millis(150),
+        )
+        .expect_err("慢滴响应必须超时");
+        let elapsed = started.elapsed();
+        assert!(err.contains("总时限"), "{err}");
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "总时限失效：{elapsed:?}"
+        );
+        server.join().expect("server");
+    }
+
     /// 真的走一次 https（需要网络，默认不跑：`cargo test -p cuter-core -- --ignored`）。
     #[test]
     #[ignore = "需要外网"]
     fn the_tls_leg_reaches_a_real_https_site() {
         let text = fetch("https://example.com/", Duration::from_secs(20))
             .expect("https 请求该成功（有网络的话）");
-        assert!(text.contains("<html") || text.contains("<!doctype"), "该拿到 HTML");
+        assert!(
+            text.contains("<html") || text.contains("<!doctype"),
+            "该拿到 HTML"
+        );
     }
 }

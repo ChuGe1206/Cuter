@@ -1,7 +1,9 @@
-﻿# 单独验证：遮罩窗口（egui 多视口）的「窗口矩形」和「客户区」是否重合。
+# Standalone check: do the overlay window (an egui multi-viewport window) rectangle and
+# its client area coincide?
 #
-# 背景：端到端测试里发现，从屏幕 (130,170) 起拖，app 日志报告的区域是 (130,169)。
-# egui 拿到的是**客户区**坐标，所以只要客户区比窗口矩形内缩了 1 行，就会正好差 1。
+# Background: during end-to-end testing, dragging from screen (130,170) made the app log
+# a region starting at (130,169). egui uses CLIENT coordinates, so a one-row inset of the
+# client area inside the window rectangle produces exactly that off-by-one result.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $root

@@ -4,7 +4,7 @@ description = "Cuter 平台无关核心：几何、位图、截屏抽象、配�
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 serde.workspace = true

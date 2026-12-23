@@ -7,7 +7,8 @@
 > 这份表最早是 2026-09-28 那一轮全量审计的产物，2026-10-17（0.1.51）重写了一遍：
 > 上一版把同一行复制了四遍、又把三个已经落地的字段写成"已删除"，与其继续打补丁不如按代码重新对一遍。
 
-审计方法（可复现，一条命令）：
+审计方法（可复现，在仓库根目录运行；本机 PATH 上的 `python` 可能是应用商店存根，
+可用真实 Python 3.11+，或设置 `CUTER_PYTHON` 后调用它）：
 
 ```powershell
 # 每个配置字段在 config.rs 之外被引用几次（0 = 没人读，脚本以 1 退出）
@@ -19,6 +20,9 @@ python tools\docs\audit_config.py --api
 
 > 2026-10-17 之前的版本是手写的 `Select-String` + `grep` 两条命令。它们会**误判**：
 > 字段名出现在注释或文档里也算"有人读"，`check_update` 当年就是这样被算成生效的。
+> 现在的脚本只统计 `config.rs` 之外的完整标识符出现次数，但**仍是文本计数，不是语义/AST
+> 分析**：注释、文档、测试代码和同名标识符仍会计入，`--api` 也只按名字统计。因此非零/有
+> 调用者只适合当线索，不能单独证明字段已接上或行为正确；最终仍须看代码作用点和真实进程证据。
 
 ---
 
@@ -32,8 +36,10 @@ python tools\docs\audit_config.py --api
 | `general` | `close_to_tray` | 生效（`handle_root_close`；`tray_close_e2e.ps1`） |
 | `general` | `show_tray_notifications` | 生效（`TrayNotifier` + `Shell_NotifyIconW(NIM_MODIFY, NIF_INFO)`；`tray_notify_e2e.ps1` 双向：开→`delivered=True`，关→一条日志都没有） |
 | `general` | `autostart` | 生效（`desktop::reconcile_autostart` → `HKCU\...\Run\Cuter`；`autostart_e2e.ps1` 四种情形，含"不许动别人写的项"） |
-| `general` | `check_update` | 生效（0.1.47；`update_check_e2e.ps1` 四种情形 A–D：有新版本 / 关掉不发请求 / 地址留空不发请求 / 真实 https 不挂死） |
+| `general` | `check_update` | 生效（0.1.47；`update_check_e2e.ps1` 现为六种情形 A–F：有新版本 / 关掉不发请求 / 地址留空不发请求 / 真实 https 不挂死 / 24 小时节流 / 跳过版本仍查但不提示） |
 | `general` | `update_endpoint` | 生效（0.1.47；留空＝不检查，探针情形 C 证明一个字节都不发） |
+| `general` | `skipped_version` | 生效（0.1.69；“关于”页跳过/不再跳过，`sanitize` 去空白；`update_check_e2e.ps1` 情形 F 验证仍会查但状态栏不推送） |
+| `general` | `last_update_check` | 生效（0.1.69；仅成功结果写入，自动检查距上次成功 ≥24 小时才发请求，手点不受限；配置 `sanitize` 将负数夹为 0；探针情形 E） |
 | `hotkeys` | 9 项 | 生效（`desktop::Hotkeys::apply` 注册/注销；`toggle_pins` 的默认值从 `Shift+F3` 改成 `Alt+H` 是因为前者被本机常驻的截图类程序占着） |
 | `capture` | `backend` | 生效（`desktop_capture_with`；启动时后台预热 DXGI，建不起来回退 GDI；`dxgi_backend_e2e.ps1` + 忽略测试 `dxgi_vs_gdi`） |
 | `capture` | `snap_controls` | 生效（`overlay::control_snap_rect` → `uia::control_at`；`control_snap_e2e.ps1` 用存出来的 PNG 尺寸验证） |
@@ -49,9 +55,56 @@ python tools\docs\audit_config.py --api
 | `ocr` | `http_endpoint` / `min_score` | 生效（0.1.44 接通在线引擎：自写 HTTP + base64 + JSON，零新依赖；`ocr_http_e2e.ps1` + `tools/probe/fake_ocr_server.py`，含斜框 `?rotate=1` 与竖排 `?vertical=1`） |
 | `scroll` | `auto_scroll` / `auto_stall_frames` | 生效（`scroll_worker` 按 `AutoScrollTracker` 的判定合成滚轮；`scroll_auto_e2e.ps1` 实测转发 35 次、长图 2413 像素后自己停） |
 | `scroll` | `interval_ms` / `min_offset` / `max_offset` / `max_height` | 生效（采集线程间隔、`MatchOptions`；`max_height` 是**长度上限**——纵向＝高度、横向＝宽度，方向由 `DirectedStitcher` 自动判定，0.1.50 起横拼可用） |
-| `history` | `limit` / `thumb_width` | 生效（`HistoryStore::add` 写盘并按 `limit` 淘汰；`history_e2e.ps1` 逐字节比对 + 淘汰 + 关闭后不写盘） |
+| `history` | `limit` / `thumb_width` | 生效（`HistoryStore::add` 写盘并按 `limit` 淘汰；`thumb_width` 决定缩略图尺寸/缓存键；0.1.71 起还通过 `HistoryStore::apply_limit` 在启动、重新启用或调低 `limit` 时立即收敛磁盘旧图；`history_e2e.ps1` 逐字节比对 + 淘汰 + 关闭后不写盘） |
 
-审计脚本当前的输出是 **「所有字段都有读者。所有 pub fn 都有调用者。」**
+默认模式在最近一次只读运行中退出 0，末尾打印 **「所有字段都有读者。」**；这表示每个被它
+扫到的名字都至少出现过一次，不表示表中每一项的行为已被验证。2026-12-19 收尾时只读运行
+`--api` 会列出 `cuter-core` 全部 `pub fn` 及 app/ui 零调用者（收尾时一次只读运行是 160 个中
+37 个；多数有 core 内部调用，脚本始终退出 0，也不会给出“全部 pub fn 都有调用者”的断言；
+数字随源码改动变化，以实际输出为准）。
+脚本现已只审计面向用户的配置结构体；此前它还会把 `NameContext`、`LocalTime`、`Recovery` 等
+内部结构体一并列出，那不是配置项。
+
+### 0.1.71 行为补充（不新增配置字段）
+
+* **历史张数上限会立即收敛**：`HistoryStore::apply_limit(limit)` 把已有记录截到最多 `limit`
+  条（0 表示全部淘汰），先原子保存新清单，成功后才删除被淘汰的原图/缩略图并提交内存；清单
+  写失败时旧文件与内存条目保持原样。程序在启动（历史启用时）、在历史设置里调低张数或重新
+  启用历史时调用它。`limit = 0` 关闭历史新增时，旧记录仍保留供查看/手动清空，不假装已自动
+  删除；相关单测见 `crates/cuter-core/src/history.rs` 的 `apply_limit_*`。
+* **更新清单的下载地址只接受安全协议**：`general.update_endpoint` 管“去哪里取版本清单”；
+  清单里的 `url` 是另一字段，0.1.71 起 `UpdateManifest::parse` 先拒绝控制字符，再对非空
+  `url` 要求能通过 `split_url`（只允许 `http://`/`https://`；拒绝本地路径、UNC、`file:`、
+  `javascript:` 等会被 shell 解释的目标，局域网明文 http 仍支持）。校验发生在交给浏览器/
+  explorer 打开之前，对应单测在 `crates/cuter-core/src/update.rs`；不依赖桌面探针。
+* **日志运行中按大小滚动，且跨进程安全**：日志不是配置项，但属于持久化契约。
+  `crates/cuter-app/src/logging.rs` 的 `RollingFile` 在单进程内按写入量达到 2 MiB 时滚动
+  （最多保留 `cuter.log`、`.1`、`.2` 共3份），滚动时先关句柄再重开；启动时也检查阈值，旋转失败
+  不覆盖旧备份、下次写入可重试。0.1.73 起用按目录哈希命名的互斥体串行化同会话的多个进程，
+  每次写入在跨进程锁内重新打开当前 base 并关闭，旧句柄不再写到被改名的 `.1`（APP-082）。
+
+0.1.72 继续加固了持久化边界：配置/历史损坏备份改用非覆盖唯一文件，原子写使用唯一临时文件并在
+Windows 并发替换冲突时有限重试（不改变任何配置字段含义）；更多菜单里的贴图不透明度对本次贴图生效，
+不持久化改配置默认。详见 `docs/BUG-AUDIT.md` 的 CORE-102/105、UI-052。
+
+0.1.73 还收口了 IPC 同类型连续请求的计数（命名信号量）、滚动采集取消的 unpark/join 与 stop 复检、
+像素撤销 256 MiB 预算、滚动上一帧签名缓存、英文顶栏/窄屏工具条自适应与真实显示器矩形接入；均不改配置字段。
+
+0.1.74 修复用户实机截图反馈的界面与焦点回归（弹窗宽度反馈环、托盘 hover 活动帧、设置滚动裁切、
+侧栏 hover 对比度、设置窗可见时再截图的根窗口焦点抢占）；0.1.75 补上托盘 hover 首帧 velocity=0
+与子视口未点名重绘；0.1.76 改为 GetCursorPos 轮询覆盖 hover + 16ms 自驱重绘，并重设计托盘/More 菜单、
+修复吸附行重叠和不透明度显示；0.1.77 改用不依赖 CURSOR_SHOWING 的直接 GetCursorPos 轮询，并用
+GetAsyncKeyState 驱动遮罩框选，修正工具条灰边/选区光标/开场闪暗；0.1.78 把控件级吸附的 UIA 移到后台
+线程、修正遮罩首帧 ppp 尺寸、加透明遮罩；0.1.79 回退帧泵修复卡死；0.1.80 加遮罩焦点确认重试；
+0.1.81 遮罩默认借用预建根窗口呈现（可 `CUTER_OVERLAY_DEFERRED=1` 回退）；0.1.82 root-host
+首帧前装载字体、并让异步吸附原地沿用上次控件矩形。0.1.83 按 code-standards 完成 fmt 基线、
+公共 API 文档与 CI 门禁配置。
+均不新增/删除配置字段，也不改变持久化格式。
+
+**验证口径（0.1.83，2026-12-23）**：`cargo test --workspace` 为 **488 passed / 0 failed /
+11 ignored**（ignored 是需要交互桌面/外网/模态框的既有测试，不是通过）；本轮没有批量运行
+32 条桌面探针，不能据上表探针名声称它们已全绿。验收细节以 `docs/BUG-AUDIT.md` 的验收记录与
+`docs/HANDOFF.md` 第95–107节为准。
 
 ---
 
@@ -109,7 +162,7 @@ python tools\docs\audit_config.py --api
 > 把证据（命令 + 输出）写进提交信息或 HANDOFF。
 > 凡是"只读代码就判定生效"的条目，状态列里写「代码路径成立，未实测」。
 
-现在的实测手段（`tools/probe/run_all.ps1 -Quick` 会跑其中 20 个）：
+现在的实测手段（`tools/probe/run_all.ps1 -Quick` 当前会跑 26 条探针；全量为 32 条）：
 `tray_close_e2e.ps1` / `single_instance_e2e.ps1` / `autostart_e2e.ps1` /
 `hide_own_windows_e2e.ps1` / `tray_notify_e2e.ps1` /
 `update_check_e2e.ps1` / `ocr_http_e2e.ps1` / `scroll_auto_e2e.ps1` /

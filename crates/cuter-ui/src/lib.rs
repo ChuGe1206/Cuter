@@ -19,12 +19,15 @@
 //! | [`scroll_panel`] | 滚动截屏控制面板（实时缩略长图 + 完成/暂停/取消） |
 //! | [`history_panel`] | 截图历史面板（缩略图 + 再复制 / 再贴图 / 另存为 / 删除） |
 
+#![deny(missing_docs)]
+
 pub mod annotate;
 pub mod flatten;
 pub mod fonts;
 pub mod frost;
-pub mod i18n;
 pub mod history_panel;
+pub mod i18n;
+mod menu_style;
 pub mod ocr_panel;
 pub mod overlay;
 pub mod pin;

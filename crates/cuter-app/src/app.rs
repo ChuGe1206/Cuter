@@ -29,9 +29,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{
-    Context, Pos2, Vec2, ViewportBuilder, ViewportCommand, ViewportId, WindowLevel,
-};
+use egui::{Context, Pos2, Vec2, ViewportBuilder, ViewportCommand, ViewportId, WindowLevel};
 
 use cuter_core::capture::{DesktopShot, MonitorInfo, desktop_capture};
 use cuter_core::config::{Config, LocalTime, ToolKind, render_filename};
@@ -42,14 +40,18 @@ use cuter_core::scroll::{DirectedStitcher, MatchOptions, PushOutcome};
 use cuter_core::update::{self, UpdateManifest};
 use cuter_ui::fonts::{self, LoadedFont};
 use cuter_ui::history_panel::{HistoryAction, HistoryPanel};
-use cuter_ui::tray_panel::{TrayAction, TrayPanel, TrayPanelInput};
 use cuter_ui::ocr_panel::{OcrAction, OcrPanel};
 use cuter_ui::overlay::{Overlay, OverlayAction, OverlayResult};
 use cuter_ui::pin::{Pin, PinAction};
 use cuter_ui::scroll_panel::{ScrollAction, ScrollPanel, ScrollPanelInput};
 use cuter_ui::theme::Theme;
+use cuter_ui::tray_panel::{TrayAction, TrayPanel, TrayPanelInput};
 
-use crate::desktop::{self, HotkeyCommand, Hotkeys, Tray, TrayCommand, UiWake};
+use crate::desktop::{
+    self, CloakState, HotkeyCommand, Hotkeys, Tray, TrayCommand, UiWake, WindowLayer,
+    WindowVisibility,
+};
+use crate::overlay_host::{RootOverlayPhase, SavedRootGeometry};
 use crate::save_dialog;
 use crate::single_instance::{Activation, Guard};
 
@@ -124,7 +126,10 @@ const NAV_ORDER: [SettingsPage; 12] = [
 fn nav_group_label(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::General | SettingsPage::Hotkeys => tr!("常规"),
-        SettingsPage::Capture | SettingsPage::Save | SettingsPage::Annotate | SettingsPage::Scroll => {
+        SettingsPage::Capture
+        | SettingsPage::Save
+        | SettingsPage::Annotate
+        | SettingsPage::Scroll => {
             tr!("截图")
         }
         SettingsPage::Ocr | SettingsPage::Pin => tr!("智能"),
@@ -166,7 +171,10 @@ fn nav_icon(painter: &egui::Painter, rect: egui::Rect, page: SettingsPage, color
             painter.circle_stroke(c, 3.2, s);
             for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
                 painter.line_segment(
-                    [egui::pos2(x + dx * 4.4, y + dy * 4.4), egui::pos2(x + dx * 6.4, y + dy * 6.4)],
+                    [
+                        egui::pos2(x + dx * 4.4, y + dy * 4.4),
+                        egui::pos2(x + dx * 6.4, y + dy * 6.4),
+                    ],
                     s,
                 );
             }
@@ -181,10 +189,22 @@ fn nav_icon(painter: &egui::Painter, rect: egui::Rect, page: SettingsPage, color
             painter.line_segment([egui::pos2(x - 4.0, y), egui::pos2(x + 4.0, y)], s);
         }
         SettingsPage::Capture => {
-            painter.line_segment([egui::pos2(x - 5.0, y - 7.0), egui::pos2(x - 5.0, y + 3.0)], s);
-            painter.line_segment([egui::pos2(x - 7.0, y - 5.0), egui::pos2(x + 3.0, y - 5.0)], s);
-            painter.line_segment([egui::pos2(x + 3.0, y - 5.0), egui::pos2(x + 3.0, y + 7.0)], s);
-            painter.line_segment([egui::pos2(x - 5.0, y + 3.0), egui::pos2(x + 7.0, y + 3.0)], s);
+            painter.line_segment(
+                [egui::pos2(x - 5.0, y - 7.0), egui::pos2(x - 5.0, y + 3.0)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(x - 7.0, y - 5.0), egui::pos2(x + 3.0, y - 5.0)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(x + 3.0, y - 5.0), egui::pos2(x + 3.0, y + 7.0)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(x - 5.0, y + 3.0), egui::pos2(x + 7.0, y + 3.0)],
+                s,
+            );
         }
         SettingsPage::Save => {
             painter.rect_stroke(
@@ -200,7 +220,10 @@ fn nav_icon(painter: &egui::Painter, rect: egui::Rect, page: SettingsPage, color
             );
         }
         SettingsPage::Annotate => {
-            painter.line_segment([egui::pos2(x - 5.0, y + 5.0), egui::pos2(x + 5.0, y - 5.0)], s);
+            painter.line_segment(
+                [egui::pos2(x - 5.0, y + 5.0), egui::pos2(x + 5.0, y - 5.0)],
+                s,
+            );
         }
         SettingsPage::Scroll => {
             painter.rect_stroke(
@@ -212,12 +235,18 @@ fn nav_icon(painter: &egui::Painter, rect: egui::Rect, page: SettingsPage, color
             painter.line_segment([egui::pos2(x, y - 3.0), egui::pos2(x, y + 3.0)], s);
         }
         SettingsPage::Ocr => {
-            painter.line_segment([egui::pos2(x - 5.0, y - 5.0), egui::pos2(x + 5.0, y - 5.0)], s);
+            painter.line_segment(
+                [egui::pos2(x - 5.0, y - 5.0), egui::pos2(x + 5.0, y - 5.0)],
+                s,
+            );
             painter.line_segment([egui::pos2(x, y - 5.0), egui::pos2(x, y + 5.0)], s);
         }
         SettingsPage::Pin => {
             painter.circle_stroke(egui::pos2(x - 1.0, y - 1.0), 4.0, s);
-            painter.line_segment([egui::pos2(x + 2.0, y + 2.0), egui::pos2(x + 6.0, y + 6.0)], s);
+            painter.line_segment(
+                [egui::pos2(x + 2.0, y + 2.0), egui::pos2(x + 6.0, y + 6.0)],
+                s,
+            );
         }
         SettingsPage::History => {
             painter.circle_stroke(c, 6.0, s);
@@ -225,7 +254,10 @@ fn nav_icon(painter: &egui::Painter, rect: egui::Rect, page: SettingsPage, color
             painter.line_segment([egui::pos2(x, y), egui::pos2(x + 3.0, y + 1.0)], s);
         }
         SettingsPage::Font => {
-            painter.line_segment([egui::pos2(x - 5.0, y - 5.0), egui::pos2(x + 5.0, y - 5.0)], s);
+            painter.line_segment(
+                [egui::pos2(x - 5.0, y - 5.0), egui::pos2(x + 5.0, y - 5.0)],
+                s,
+            );
             painter.line_segment([egui::pos2(x, y - 5.0), egui::pos2(x, y + 5.0)], s);
         }
         SettingsPage::Diagnostics => {
@@ -253,11 +285,12 @@ fn nav_row(
     let width = ui.available_width();
     let (rect, response) =
         ui.allocate_exact_size(egui::Vec2::new(width, 30.0), egui::Sense::click());
-    if selected || response.hovered() {
+    let hovered = !selected && response.hovered();
+    if selected || hovered {
         let fill = if selected {
             theme.accent_subtle
         } else {
-            theme.surface_hover
+            theme.nav_hover
         };
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(8), fill);
@@ -272,12 +305,17 @@ fn nav_row(
     }
     let fg = if selected {
         theme.accent
+    } else if hovered {
+        theme.on_surface
     } else {
         theme.on_surface_dim
     };
     nav_icon(
         ui.painter(),
-        egui::Rect::from_center_size(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Vec2::splat(16.0)),
+        egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 26.0, rect.center().y),
+            egui::Vec2::splat(16.0),
+        ),
         page,
         fg,
     );
@@ -391,6 +429,14 @@ fn text_height(ui: &egui::Ui, text: &str, size: f32, width: f32) -> f32 {
         .y
 }
 
+/// 行内文字的子 Ui 自带裁切框，但必须与父 Ui 的裁切框求交。
+///
+/// `Ui::set_clip_rect` 是**替换**而不是取交；设置页放进纵向 `ScrollArea` 后，
+/// 直接用行矩形替换会让滚动内容画到滚动视口/固定标题甚至标题栏上面（穿模）。
+fn row_clip_rect(parent_clip: egui::Rect, row_rect: egui::Rect) -> egui::Rect {
+    parent_clip.intersect(row_rect)
+}
+
 fn settings_row(
     ui: &mut egui::Ui,
     theme: &Theme,
@@ -422,7 +468,7 @@ fn settings_row(
         // 左列宽度必须封顶，否则文字会一路画到右侧控件底下，看着像"字压在按钮上"。
         ui.set_max_width(text_width);
         // 超过两行的部分不许越界画到相邻行上。
-        ui.set_clip_rect(rect);
+        ui.set_clip_rect(row_clip_rect(ui.clip_rect(), rect));
         ui.add_space(2.0);
         ui.add(
             egui::Label::new(
@@ -457,8 +503,7 @@ fn settings_row(
 /// 屏幕上几乎看不见勾）。自己画一个反而更短、也更贴稿子。
 fn settings_switch(ui: &mut egui::Ui, theme: &Theme, value: &mut bool) -> bool {
     let size = 18.0;
-    let (rect, response) =
-        ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::click());
     let radius = egui::CornerRadius::same(6);
     if *value {
         ui.painter().rect_filled(rect, radius, theme.accent);
@@ -469,7 +514,10 @@ fn settings_switch(ui: &mut egui::Ui, theme: &Theme, value: &mut bool) -> bool {
             stroke,
         );
         ui.painter().line_segment(
-            [egui::pos2(c.x - 1.0, c.y + 3.0), egui::pos2(c.x + 4.5, c.y - 3.5)],
+            [
+                egui::pos2(c.x - 1.0, c.y + 3.0),
+                egui::pos2(c.x + 4.5, c.y - 3.5),
+            ],
             stroke,
         );
     } else {
@@ -479,8 +527,12 @@ fn settings_switch(ui: &mut egui::Ui, theme: &Theme, value: &mut bool) -> bool {
         } else {
             theme.outline_strong
         };
-        ui.painter()
-            .rect_stroke(rect, radius, egui::Stroke::new(1.2, border), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.2, border),
+            egui::StrokeKind::Inside,
+        );
     }
     if response.clicked() {
         *value = !*value;
@@ -580,20 +632,39 @@ fn overlay_viewport_id() -> ViewportId {
 ///
 /// 每次都新造一份描述本身没问题（`ViewportBuilder::patch` 只比对**字段值**），
 /// 但字段少一处不一致就会多发一条视口命令、白花一帧。
-fn overlay_builder(bounds: Rect) -> ViewportBuilder {
+fn overlay_builder(bounds: Rect, creation_ppp: f32) -> ViewportBuilder {
+    // 遮罩要的是“物理像素大小”的窗口，但 `ctx.set_pixels_per_point(1.0)` 是
+    // **下一次 pass 才生效**的（egui 源码明确写了）。同一帧里 eframe 创建子窗口时
+    // 仍按旧的 zoom_factor/native ppp 解释 ViewportBuilder：直接把 bounds 当点传给
+    // winit，在 125% 缩放下会先建出一个 2400×1350 的窗口，下一帧几何校正再缩成
+    // 1920×1080——用户看到的就是第一下闪烁/选区范围跳变，以及“两秒后才正常”的
+    // 一部分来源。这里用创建时刻的实际 ppp 把物理 bounds 换算成逻辑点。
+    let creation_ppp = creation_ppp.max(0.1);
+    let creation_position = [
+        bounds.x as f32 / creation_ppp,
+        bounds.y as f32 / creation_ppp,
+    ];
+    let creation_size = [
+        bounds.w as f32 / creation_ppp,
+        bounds.h as f32 / creation_ppp,
+    ];
     ViewportBuilder::default()
         .with_title(OVERLAY_TITLE)
         .with_decorations(false)
         .with_resizable(false)
         .with_always_on_top()
         .with_taskbar(false)
+        // 遮罩窗口从创建到第一帧之间是“还没内容”的。用透明窗口 + 透明 clear color，
+        // 这段空窗期直接透出桌面（和冻结帧几乎一样），不会先闪一下主题底色（暖白/纯黑）
+        // 再出现截图。第一帧画上冻结帧后才不透明。
+        .with_transparent(true)
         // ⚠️ `active` 在 egui 里**一变就重建窗口**（`ViewportBuilder::patch` 里
         // `new_active != self.active → recreate_window = true`）。当前生命周期是
         // "每次截图新建窗口、遮罩结束就销毁"，所以这里固定写 true（创建即带焦点）最省事；
         // 将来若改成复用窗口，就必须固定成同一个值、改用 `ViewportCommand::Focus` 抢焦点。
         .with_active(true)
-        .with_position([bounds.x as f32, bounds.y as f32])
-        .with_inner_size([bounds.w as f32, bounds.h as f32])
+        .with_position(creation_position)
+        .with_inner_size(creation_size)
 }
 
 // ---------------------------------------------------------------------------
@@ -624,6 +695,17 @@ const OVERLAY_TITLE: &str = "Cuter 截图";
 /// 贴图窗口的标题（同上，用于"我们自己的窗口还在不在"的判断）。
 const PIN_TITLE: &str = "Cuter 贴图";
 
+/// 根窗口作为设置页时的标题（恢复遮罩借用前的状态用）。
+const SETTINGS_TITLE: &str = "Cuter";
+
+/// 显式回退到 0.1.80 deferred 遮罩路径的环境变量名。
+const OVERLAY_DEFERRED_ENV: &str = "CUTER_OVERLAY_DEFERRED";
+
+/// 在应用构造时读取一次回退开关，避免在遮罩打开路径里散落读取环境。
+fn overlay_deferred_requested() -> bool {
+    std::env::var(OVERLAY_DEFERRED_ENV).is_ok_and(|value| value == "1")
+}
+
 /// OCR 结果面板的固定 id（同时只保留一个面板）。
 fn ocr_viewport_id() -> ViewportId {
     ViewportId::from_hash_of("cuter-ocr")
@@ -642,6 +724,69 @@ fn history_viewport_id() -> ViewportId {
 /// 托盘菜单面板的固定 id（同时只保留一个）。
 fn tray_menu_viewport_id() -> ViewportId {
     ViewportId::from_hash_of("cuter-tray-menu")
+}
+
+/// 这些延迟视口只要还声明着，根视口就必须保持活动帧（120ms 档）。
+///
+/// 托盘菜单曾经漏在这里：它弹出后根视口立刻退到 1s→4s 心跳，菜单视口内的
+/// hover 高亮要等下一次根帧重新声明/驱动才出现（用户 0.1.73 截图反馈“要等一会”）。
+fn deferred_windows_need_frames(
+    pins: bool,
+    ocr_open: bool,
+    history_open: bool,
+    scroll_open: bool,
+    tray_menu_open: bool,
+) -> bool {
+    pins || ocr_open || history_open || scroll_open || tray_menu_open
+}
+
+/// 截图前可见的设置窗口是否应该现在恢复显示。
+///
+/// 只请求了恢复（`restore_requested`）还不够：如果截图已经进入遮罩/重截请求，
+/// 此时把根窗口显示出来会抢走遮罩焦点，鼠标/键盘/Esc 全部落到后面的设置窗口，
+/// 看起来就是“遮罩还开着但完全点不动”。要等遮罩结果收尾再恢复。
+fn should_restore_root(restore_requested: bool, overlay_or_request_active: bool) -> bool {
+    restore_requested && !overlay_or_request_active
+}
+
+/// 托盘菜单里的指针是否还需要再顶一帧来稳定 hover。
+///
+/// **不能用 `pointer.is_moving()`**：egui 的 velocity 要累计至少 3 帧位置历史才非零，
+/// 一次从菜单外移入（第一帧）速度仍是 0。旧条件于是不会给“首帧 move 后的下一次 hit-test”
+/// 排帧，指针停住后菜单要等下一条指针消息/很久心跳才亮起（用户实测 0.1.74 仍延迟 2–3 秒）。
+/// `time_since_last_movement()` 是直接的 last_move_time 差，第一帧 move 后为 0；只在
+/// 移动后的短暂窗口内持续排帧，指针稳定 0.75 秒后停止，避免菜单常开时持续 60fps。
+fn tray_pointer_needs_followup_frame(pointer: &egui::PointerState) -> bool {
+    pointer.has_pointer() && pointer.time_since_last_movement() < 0.75
+}
+
+/// 把系统物理光标位置换算为某个视口内的 egui 点坐标。
+///
+/// 托盘菜单打开时宿主每帧轮询 `GetCursorPos`：即使 Windows 的鼠标移动消息晚到，
+/// hover 也能用这个坐标立即更新。`viewport_origin` 与返回值都是全局逻辑点坐标。
+fn pointer_in_viewport(
+    global_physical: cuter_core::geom::Point,
+    pixels_per_point: f32,
+    viewport_origin: egui::Pos2,
+) -> Option<egui::Pos2> {
+    if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        return None;
+    }
+    Some(
+        egui::pos2(
+            global_physical.x as f32 / pixels_per_point,
+            global_physical.y as f32 / pixels_per_point,
+        ) - viewport_origin.to_vec2(),
+    )
+}
+
+fn tray_pointer_in_viewport(ui: &egui::Ui) -> Option<egui::Pos2> {
+    let global = cuter_core::capture::cursor::pointer_position()?;
+    let ppp = ui.ctx().pixels_per_point();
+    let origin = ui
+        .ctx()
+        .input(|i| i.viewport().inner_rect.map(|rect| rect.min))?;
+    pointer_in_viewport(global, ppp, origin)
 }
 
 /// 滚动截屏的预览最长边（缩略图）；原图另外保存，导出时才取。
@@ -674,11 +819,16 @@ impl ScrollSession {
     fn describe(&self) -> String {
         let frame = self.stitcher.last_match();
         match frame {
-            Some(result) => fill!(tr!("最近一次滚动 {} 像素（误差 {}{}）"), result.offset, format!("{:.1}", result.mean_error), if result.sticky_rows > 0 {
+            Some(result) => fill!(
+                tr!("最近一次滚动 {} 像素（误差 {}{}）"),
+                result.offset,
+                format!("{:.1}", result.mean_error),
+                if result.sticky_rows > 0 {
                     fill!(tr!("，已忽略 {} 行固定页头"), result.sticky_rows)
                 } else {
                     String::new()
-                }),
+                }
+            ),
             None => tr!("等待滚动…").to_owned(),
         }
     }
@@ -726,7 +876,9 @@ fn scroll_worker(
         {
             let slot = lock(&dxgi_backend);
             if let Some(capture) = slot.as_deref() {
-                return capture.capture_region(region).map_err(|err| err.to_string());
+                return capture
+                    .capture_region(region)
+                    .map_err(|err| err.to_string());
             }
         }
         // 没有 DXGI：现建一个 GDI 后端（实测 0.00 ms，可以随用随建）
@@ -737,13 +889,14 @@ fn scroll_worker(
         log::warn!("滚动截屏的抓帧通道不可用：{err}");
     }
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         let interval = match state.lock() {
             Ok(session) => session.interval,
             Err(_) => break,
         };
-        std::thread::sleep(interval);
-        if stop.load(Ordering::Relaxed) {
+        // park_timeout 可被 stop_scroll 的 unpark 立刻唤醒，取消时不用干等一个采集间隔。
+        std::thread::park_timeout(interval);
+        if stop.load(Ordering::Acquire) {
             break;
         }
 
@@ -771,9 +924,16 @@ fn scroll_worker(
                 continue;
             }
         };
+        // 抓帧返回时用户可能已经取消/完成：在拿到会话锁、改任何状态/发滚轮前再查一次。
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
 
         match state.lock() {
             Ok(mut session) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let outcome = session.stitcher.push(frame);
                 // 自动滚动：先问状态机"下一步怎么办"，再决定要不要往目标程序灌滚轮。
                 if session.auto {
@@ -782,6 +942,9 @@ fn scroll_worker(
                             drop(session);
                             // 发滚轮**要在锁外**：SendInput 会走一遍输入栈，
                             // 期间 UI 线程可能正想读会话状态，别把锁攥在手里。
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
                             let ok = crate::desktop::auto_scroll_step(region, horizontal);
                             if let Ok(mut session) = state.lock() {
                                 let steps = session.auto_tracker.steps;
@@ -806,7 +969,9 @@ fn scroll_worker(
                                 session.stitcher.size().h
                             );
                             session.status = fill!(
-                                tr!("自动滚动结束：连续 {} 帧画面没变化（到底了，或目标程序忽略了合成滚轮）"),
+                                tr!(
+                                    "自动滚动结束：连续 {} 帧画面没变化（到底了，或目标程序忽略了合成滚轮）"
+                                ),
                                 auto_stall
                             );
                         }
@@ -838,12 +1003,10 @@ fn scroll_worker(
                 // 定期刷新缩略图
                 if session.last_preview.elapsed() >= SCROLL_PREVIEW_INTERVAL {
                     let size = session.stitcher.size();
-                    let thumb = session
-                        .stitcher
-                        .thumbnail(cuter_core::geom::Size::new(
-                            size.w.min(SCROLL_PREVIEW_MAX),
-                            size.h.min(SCROLL_PREVIEW_MAX),
-                        ));
+                    let thumb = session.stitcher.thumbnail(cuter_core::geom::Size::new(
+                        size.w.min(SCROLL_PREVIEW_MAX),
+                        size.h.min(SCROLL_PREVIEW_MAX),
+                    ));
                     session.preview = Some(thumb);
                     session.preview_generation += 1;
                     session.last_preview = Instant::now();
@@ -858,9 +1021,13 @@ fn scroll_worker(
 /// OCR 工作线程回传给 UI 线程的消息。
 enum OcrMessage {
     /// 识别完成。面板在这里就构造好，UI 线程直接挂上去。
-    Done(Box<OcrPanel>),
+    Done {
+        /// 发起这次识别时的请求代次；与当前代次不一致说明面板已关/结果已过期。
+        generation: u64,
+        panel: Box<OcrPanel>,
+    },
     /// 引擎不可用或识别失败。
-    Failed(String),
+    Failed { generation: u64, message: String },
 }
 
 /// 一次截图请求。
@@ -895,6 +1062,45 @@ pub enum CaptureRequest {
 /// 把单位统一到「点」之后，`viewport_rect()` / `outer_rect`（也都是点）可以直接比较，
 /// 不再出现「改了尺寸却越改越偏」的问题。
 #[derive(Clone, Copy, Debug)]
+/// 根窗口被借作遮罩时的宿主状态（阶段 2，见 `overlay_host.rs`）。
+///
+/// 仅当 `CUTER_OVERLAY_ROOT=1` 时启用，默认仍是 0.1.79 的 deferred overlay 基线，
+/// 便于逐项回归；字段里的几何全部是物理像素（GetWindowRect 语义）。
+struct RootOverlayState {
+    saved: SavedRootGeometry,
+    phase: RootOverlayPhase,
+    restore_visible: bool,
+}
+
+/// 根窗口从遮罩恢复为设置页时，设置页首帧是否已经画完（cloak 解除条件）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootSettingsReveal {
+    Idle,
+    WaitingPaint,
+    Painted,
+}
+
+/// 焦点确认的短命重试间隔（sniplite 使用 32ms）。
+const OVERLAY_FOCUS_RETRY: Duration = Duration::from_millis(32);
+/// 焦点重试线程名（线程只 sleep 后做一次 SetForegroundWindow/SetFocus，随即退出）。
+const OVERLAY_FOCUS_RETRY_THREAD: &str = "cuter-overlay-focus";
+
+/// 首帧之后立即确认焦点，并在 [`OVERLAY_FOCUS_RETRY`] 后重试一次；只做焦点，不发重绘。
+fn confirm_overlay_focus() {
+    let immediate = UiWake::focus_window(OVERLAY_TITLE);
+    log::debug!("遮罩焦点确认（立即）={immediate}");
+    if let Err(err) = std::thread::Builder::new()
+        .name(OVERLAY_FOCUS_RETRY_THREAD.to_owned())
+        .spawn(|| {
+            std::thread::sleep(OVERLAY_FOCUS_RETRY);
+            let retry = UiWake::focus_window(OVERLAY_TITLE);
+            log::debug!("遮罩焦点确认（+{OVERLAY_FOCUS_RETRY:?}）={retry}");
+        })
+    {
+        log::warn!("无法启动遮罩焦点重试线程（{err}），仅保留立即确认结果");
+    }
+}
+
 struct GeometryFix {
     /// 目标左上角（egui 点）。
     target_pos: Vec2,
@@ -981,8 +1187,8 @@ fn apply_geometry_fix(
         fix.attempts + 1
     );
 
-    let size_ok = (inner.x - fix.target_size.x).abs() <= 1.0
-        && (inner.y - fix.target_size.y).abs() <= 1.0;
+    let size_ok =
+        (inner.x - fix.target_size.x).abs() <= 1.0 && (inner.y - fix.target_size.y).abs() <= 1.0;
     // 位置已经交给贴图（菜单挪窗期间），宿主这边不再判定也不再下发，免得互相覆盖。
     let pos_ok = fix.pos_owned
         || outer.is_some_and(|p| {
@@ -993,6 +1199,7 @@ fn apply_geometry_fix(
         fix.settled = true;
         if focus_on_settle {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
+            confirm_overlay_focus();
         }
         return;
     }
@@ -1056,14 +1263,141 @@ fn edit_geometry_fix(fix: &Shared<GeometryFix>, edit: impl FnOnce(&mut GeometryF
     edit(&mut guard);
 }
 
+/// 从真实窗口观测到的位置/尺寸是否已写进 `ViewportBuilder` 的哪几项。
+///
+/// 单独返回变更位而不是 bool：位置/尺寸的修正进度可能不同（例如只拖动了窗口、
+/// 或正在以另一套目标尺寸做校正），回写 `GeometryFix` 时只能覆盖真正变过的那一项，
+/// 不能拿 builder 里的旧尺寸去冲掉一个正在进行中的新目标尺寸。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PinGeometryUpdate {
+    position: bool,
+    size: bool,
+}
+
+impl PinGeometryUpdate {
+    fn any(self) -> bool {
+        self.position || self.size
+    }
+}
+
+/// 一次待写回宿主 `GeometryFix` 的贴图几何快照。
+type PendingPinGeometryWrite = (
+    Shared<GeometryFix>,
+    PinGeometryUpdate,
+    Option<Pos2>,
+    Option<Vec2>,
+);
+
+/// 判断一个浮点几何值是否与已记录的值相差到值得回写的程度。
+///
+/// 窗口位置/尺寸经过 `points -> physical -> points` 往返会有小数级误差；
+/// 不设容差会在静态窗口上每帧都判定“变了”，把持有者的几何目标一直搅动。
+const PIN_GEOMETRY_EPSILON: f32 = 0.25;
+
+/// 把观测到的真实窗口几何并入 deferred viewport 的 `ViewportBuilder`。
+///
+/// 隐藏/切组/截图抑制后重建视口用的是 `PinEntry.builder`；如果它一直停留在创建时
+/// 的 position/inner_size，用户拖动或缩放过的贴图下一次显示就会回到创建位置/大小。
+/// 这里只接受有限且合理的值：`inner_size` 至少 1×1（Windows 最小化会报 0×0），
+/// `None` 表示该次观测没有拿到对应项，保持原值并返回未变更。
+fn remember_pin_window_geometry(
+    builder: &mut ViewportBuilder,
+    outer_min: Option<Pos2>,
+    inner_size: Option<Vec2>,
+) -> PinGeometryUpdate {
+    let mut update = PinGeometryUpdate::default();
+    if let Some(pos) = outer_min
+        && pos.x.is_finite()
+        && pos.y.is_finite()
+        && builder.position.is_none_or(|old| {
+            (old.x - pos.x).abs() > PIN_GEOMETRY_EPSILON
+                || (old.y - pos.y).abs() > PIN_GEOMETRY_EPSILON
+        })
+    {
+        builder.position = Some(pos);
+        update.position = true;
+    }
+    if let Some(size) = inner_size
+        && size.x.is_finite()
+        && size.y.is_finite()
+        && size.x >= 1.0
+        && size.y >= 1.0
+        && builder.inner_size.is_none_or(|old| {
+            (old.x - size.x).abs() > PIN_GEOMETRY_EPSILON
+                || (old.y - size.y).abs() > PIN_GEOMETRY_EPSILON
+        })
+    {
+        builder.inner_size = Some(size);
+        update.size = true;
+    }
+    update
+}
+
+/// 只把**真正变过**的那一项写进 `GeometryFix` 的位置/尺寸目标。
+///
+/// 这样在程序化缩放的“目标尺寸已更新、窗口尺寸还没跟上”的过渡帧里，即使位置项
+/// 因拖动而回写，也不会用 builder 里的旧尺寸把新的目标尺寸覆盖掉。
+fn apply_pin_geometry_update(
+    fix: &mut GeometryFix,
+    update: PinGeometryUpdate,
+    position: Option<Pos2>,
+    size: Option<Vec2>,
+) -> bool {
+    let mut changed = false;
+    if update.position
+        && let Some(pos) = position
+    {
+        fix.target_pos = pos.to_vec2();
+        changed = true;
+    }
+    if update.size
+        && let Some(size) = size
+    {
+        fix.target_size = size;
+        changed = true;
+    }
+    changed
+}
+
+/// 哪些“辅助面板”当前由宿主登记为打开状态。
+///
+/// 这些 deferred viewport 的窗口在截图前也要一起收起来（`capture.hide_own_windows`），
+/// 但托盘菜单是一次性弹出层（收掉即可），OCR/历史/滚动三个是长期面板（截后要恢复）。
+/// 抽成纯数据结构是为了能在单测里覆盖“哪些需要抑制、哪些需要等待 OS 窗口消失”。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AuxiliaryWindows {
+    ocr: bool,
+    history: bool,
+    scroll: bool,
+    tray_menu: bool,
+}
+
+impl AuxiliaryWindows {
+    /// 是否有任何辅助窗口开着（截图前需要等待/处理）。
+    fn any(self) -> bool {
+        self.restorable_panels() || self.tray_menu
+    }
+
+    /// 是否有需要在截图后恢复声明的长期面板。
+    fn restorable_panels(self) -> bool {
+        self.ocr || self.history || self.scroll
+    }
+}
+
 /// 一个贴图视口的登记信息。
 struct PinEntry {
     pin: Shared<Pin>,
     fix: Shared<GeometryFix>,
-    /// 视口描述。**必须每帧原样重新声明**，见 [`CuterApp::declare_viewports`]。
+    /// 视口描述。每帧重新声明，但其中的 position/inner_size 会被回写成窗口**最近一次
+    /// 真实几何**（见 [`remember_pin_window_geometry`]），这样隐藏后重建不会跳回创建位置。
     builder: ViewportBuilder,
     /// 这张贴图属于哪一组（见 `PinConfig::groups`）。
     group: u32,
+    /// 上一轮 `declare_viewports` 是否声明了这个贴图视口。
+    ///
+    /// 从 `false -> true` 表示窗口刚被（重新）创建：需要清掉 `GeometryFix.settled`，
+    /// 让它用保存的几何目标重新核对一次（隐藏期间对象被销毁，不能再假设“已对齐”）。
+    declared: bool,
 }
 
 /// 用户在贴图窗口的右键菜单里改掉的偏好。
@@ -1133,6 +1467,12 @@ pub struct CuterApp {
     overlay_fix: Shared<Option<GeometryFix>>,
     /// 遮罩视口描述；`Some` 即表示当前存在一个遮罩。
     overlay_viewport: Option<ViewportBuilder>,
+    /// 阶段 2 试验：借用根窗口作为遮罩表面（`CUTER_OVERLAY_ROOT=1`）；默认 None。
+    overlay_root: Option<RootOverlayState>,
+    /// 启动时一次性读取的 deferred 回退开关。
+    overlay_deferred_fallback: bool,
+    /// 根窗口曾被遮挡，设置页首帧完成后再取消 cloak（避免恢复时露出上一帧遮罩）。
+    root_settings_reveal: RootSettingsReveal,
     /// 遮罩窗的命中判定是否已经抢过来（见 [`desktop::UiWake::take_over_hit_test`]）。
     /// 窗口是延迟建出来的，第一帧可能还拿不到句柄，所以留个旗标，摘成功就不再枚举窗口。
     overlay_hit_test_owned: bool,
@@ -1143,15 +1483,26 @@ pub struct CuterApp {
 
     pins: Shared<HashMap<ViewportId, PinEntry>>,
     pin_counter: u64,
+    /// 已进入交付阶段的截图序号（`{seq}` 用，1 开始；与贴图视口计数器无关）。
+    screenshot_seq: u64,
     /// 贴图窗口里改过的偏好。贴图视口的闭包是 `'static + Send`，拿不到 `&mut self`，
     /// 所以只能排队，回到主线程（`logic`）再写回配置——否则「在贴图菜单里调了不透明度，
     /// 下次开贴图又变回默认值」就是一枚假开关。
     pin_prefs: Shared<Vec<PinPrefPatch>>,
     /// 贴图窗口发起的 OCR 请求，同样排队回主线。
-    pin_ocr_requests: Shared<Vec<Frame>>,
+    ///
+    /// 带上发起请求的贴图：识别没跑起来时才能把失败原因 toast 回原来那张贴图；
+    /// 队列必须保留到真正开始识别为止（OCR 忙时不丢请求）。
+    pin_ocr_requests: Shared<Vec<(Shared<Pin>, Frame)>>,
     /// 主显示器的 DPI 缩放。用于把物理像素换算成 winit 期望的「逻辑点」，
     /// 见 [`CuterApp::open_overlay`] 里关于几何初值的说明。
     ui_scale: f32,
+    /// 最近一次枚举到的显示器信息（物理像素，含负坐标/右侧副屏）。
+    ///
+    /// 贴图右键菜单需要知道**窗口所在显示器的绝对矩形**才能精确贴边；egui 只给
+    /// `monitor_size`，推不出原点。启动时枚举一次，新贴图与每次抓屏成功时刷新缓存，
+    /// 贴图视口每帧只读这份缓存（不逐帧重枚举显示器）。
+    pin_monitors: Shared<Vec<MonitorInfo>>,
 
     /// OCR 结果回传通道（工作线程 → UI 线程）。
     ocr_tx: Sender<OcrMessage>,
@@ -1163,11 +1514,17 @@ pub struct CuterApp {
     ocr_actions: Shared<Vec<OcrAction>>,
     /// 是否有一次识别正在后台跑。
     ocr_busy: bool,
+    /// OCR 请求代次。每开始一次识别、以及每次关闭面板都递增；工作线程把发起时的
+    /// 代次随结果带回来，`poll_ocr` 只接受与当前代次一致的结果。这样「重试 OCR 后
+    /// 立刻关掉面板」时，迟到的 Done 不会把窗口重新弹开。
+    ocr_generation: u64,
 
     /// 滚动截屏会话（`Some` 表示正在采集）。
     scroll_session: Option<Arc<Mutex<ScrollSession>>>,
     /// 通知采集线程退出的旗标。
     scroll_stop: Option<Arc<AtomicBool>>,
+    /// 采集线程句柄；stop_scroll 会 unpark + join，保证取消返回后不会再补帧/补发滚轮。
+    scroll_worker: Option<std::thread::JoinHandle<()>>,
     /// 控制窗视口描述；`Some` 表示控制窗存在。
     scroll_viewport: Option<ViewportBuilder>,
     scroll_panel: Shared<Option<Box<ScrollPanel>>>,
@@ -1255,6 +1612,8 @@ pub struct CuterApp {
     /// 建它实测要 1.76 s，所以**绝不能**放在捕获路径或启动路径上：见 `spawn_dxgi_backend`。
     /// 这里一直是 `None` 就表示"当前在用 GDI"，设置窗口的诊断页会如实显示。
     dxgi_backend: Shared<Option<Box<dyn cuter_core::capture::ScreenCapture>>>,
+    /// DXGI 后台构建是否已经发起过（一次运行只发起一次，避免切换设置时重复建 D3D 设备）。
+    dxgi_started: bool,
     /// 贴图是否处于「全部隐藏」状态（`Shift+F3` 切）。
     ///
     /// 只收窗口、**不动 `Pin` 里的状态**：再按一次要能原样回来
@@ -1264,6 +1623,17 @@ pub struct CuterApp {
     ///
     /// 单独一个旗标而不是复用 `pins_hidden`：这是**临时**的，抓完图要自己回来。
     pins_suppressed: bool,
+    /// 截图期间把 OCR / 历史 / 滚动控制窗的声明暂停（窗口随之关闭），抓完图后恢复。
+    ///
+    /// 与 `pins_suppressed` 同理：这些也是每帧重新声明的 deferred 视口，单发
+    /// `Visible(false)` 对它们不可靠；停止声明才会真正从屏幕上撤下去。面板状态
+    /// （`ocr_panel` / `history_panel` / `scroll_panel` 与滚动会话）都留在宿主里，
+    /// 恢复声明后原样回来，不丢数据。
+    panels_suppressed: bool,
+    /// 本次抓取打开了遮罩：`open_overlay` 会把全局 zoom_factor 暂时改成 1/native。
+    /// 这期间重建辅助面板窗口会让它们按错误的逻辑尺寸落地（HiDPI 下会变小），所以
+    /// 辅助面板要等遮罩收尾、`drain_overlay_results` 恢复 zoom_factor=1.0 之后再恢复声明。
+    panels_restore_after_overlay: bool,
     /// 当前在哪一组贴图（`Ctrl+F3` 切）。
     ///
     /// 分组是"几套互不干扰的贴图"：切组时当前组整体隐藏、目标组整体显示，
@@ -1278,6 +1648,12 @@ pub struct CuterApp {
     /// `set_control_visible` 是唯一的写入点。用它而不是问 egui：见
     /// [`CuterApp::needs_hide_delay`]。
     control_visible: std::cell::Cell<bool>,
+    /// 本次截图开始隐藏自身窗口之前，根窗口是否真的可见。
+    ///
+    /// 收尾时只恢复“截图前本来就开着”的根窗口：否则退到托盘后截一张图、或 `--capture`
+    /// 启动，都会把设置窗口意外弹出来；而 `start_in_tray` 用户临时打开设置再截图，
+    /// 也不能因为启动偏好是托盘驻留就把窗口吞掉。
+    capture_restore_visible: bool,
     /// 设置界面上的热键编辑缓冲。
     hotkey_buffer: Vec<(String, String)>,
     status: String,
@@ -1391,12 +1767,23 @@ impl CuterApp {
             cuter_core::config::HistoryConfig::default().limit
         };
         let history_dir = config.history.dir();
+        let mut history_store = HistoryStore::open(history_dir);
+        if config.history.enabled()
+            && let Err(err) = history_store.apply_limit(config.history.limit)
+        {
+            // 清理旧记录失败不能挡住启动：面板仍可用，下次成功写入时会再尝试对账。
+            log::warn!("启动时应用历史保留上限失败：{err}");
+        }
         // 贴图分组：当前组要跟配置走（持久化的是"上次在第几组"）
         let pin_group = config.pin.active_group;
 
         // DXGI 要提前在后台建（下面用到）
         let wants_dxgi = config.capture.backend == cuter_core::capture::CaptureBackend::Dxgi;
         let ctx_for_dxgi = cc.egui_ctx.clone();
+        // 贴图所在显示器的真实矩形：启动时枚举一次缓存，避免每个贴图视口每帧重枚举。
+        let cached_pin_monitors = desktop_capture()
+            .and_then(|backend| backend.monitors())
+            .unwrap_or_default();
 
         let app = Self {
             config,
@@ -1424,14 +1811,19 @@ impl CuterApp {
             overlay: Arc::new(Mutex::new(None)),
             overlay_fix: Arc::new(Mutex::new(None)),
             overlay_viewport: None,
+            overlay_root: None,
+            overlay_deferred_fallback: overlay_deferred_requested(),
+            root_settings_reveal: RootSettingsReveal::Idle,
             overlay_hit_test_owned: false,
             waker_started: false,
             overlay_results: Arc::new(Mutex::new(Vec::new())),
             pins: Arc::new(Mutex::new(HashMap::new())),
             pin_counter: 0,
+            screenshot_seq: 0,
             pin_prefs: Arc::new(Mutex::new(Vec::new())),
             pin_ocr_requests: Arc::new(Mutex::new(Vec::new())),
             ui_scale: primary_scale_factor(),
+            pin_monitors: Arc::new(Mutex::new(cached_pin_monitors)),
             ocr_tx: tx,
             ocr_rx: rx,
             ocr_viewport: None,
@@ -1439,13 +1831,14 @@ impl CuterApp {
             ocr_actions: Arc::new(Mutex::new(Vec::new())),
             scroll_session: None,
             scroll_stop: None,
+            scroll_worker: None,
             scroll_viewport: None,
             scroll_panel: Arc::new(Mutex::new(None)),
             scroll_actions: Arc::new(Mutex::new(Vec::new())),
             // 历史：即使配置里关掉了也把 store 打开（用户可能想进去看看/清空旧记录），
             // 只是不再往里写新的——`remember_history` 会先看 `history.enabled()`。
             history_limit_backup,
-            history: Arc::new(Mutex::new(HistoryStore::open(history_dir))),
+            history: Arc::new(Mutex::new(history_store)),
             history_viewport: None,
             history_panel: Arc::new(Mutex::new(None)),
             history_actions: Arc::new(Mutex::new(Vec::new())),
@@ -1458,6 +1851,7 @@ impl CuterApp {
             update_started: false,
             update_report: None,
             ocr_busy: false,
+            ocr_generation: 0,
             start_hidden_frames: options.start_hidden.then_some(3),
             wake,
             // 当前在第几组贴图（持久化，见 `PinConfig::active_group`）
@@ -1470,24 +1864,28 @@ impl CuterApp {
             overlay_wait_frames: 0,
             // 后端按配置在后台建（见 `spawn_dxgi_backend` 的调用点）
             dxgi_backend: Arc::new(Mutex::new(None)),
+            dxgi_started: wants_dxgi,
             pins_hidden: false,
             pins_suppressed: false,
+            panels_suppressed: false,
+            panels_restore_after_overlay: false,
             hide_requested_at: None,
             // 初始可见性与 `main.rs` 建窗口时的 `with_visible(!start_hidden)` 一致
             control_visible: std::cell::Cell::new(!options.start_hidden),
+            capture_restore_visible: false,
             hotkey_buffer,
             status: match &config_recovery {
                 Some(recovery) => fill!(
                     tr!("配置文件读不出来，已回退默认值（原文件备份在 {}）"),
-                    recovery
-                        .backup
-                        .as_ref()
-                        .map_or_else(|| tr!("备份失败").to_owned(), |path| path.display().to_string())
+                    recovery.backup.as_ref().map_or_else(
+                        || tr!("备份失败").to_owned(),
+                        |path| path.display().to_string()
+                    )
                 ),
                 None => tr!("按 Alt+C 开始截图").to_owned(),
             },
             status_frames: 0,
-        idle_ticks: 0,
+            idle_ticks: 0,
             warnings,
             quit: false,
             last_saved: None,
@@ -1512,16 +1910,93 @@ impl CuterApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
     }
 
+    /// 当前由宿主登记为打开的辅助窗口（OCR / 历史 / 滚动控制窗 / 托盘菜单）。
+    fn auxiliary_windows(&self) -> AuxiliaryWindows {
+        AuxiliaryWindows {
+            ocr: self.ocr_viewport.is_some(),
+            history: self.history_viewport.is_some(),
+            scroll: self.scroll_viewport.is_some(),
+            tray_menu: self.tray_menu_viewport.is_some(),
+        }
+    }
+
+    /// 把每张贴图**此刻真实**的窗口几何写回它的 builder 与 `GeometryFix` 基线。
+    ///
+    /// 贴图窗口的整窗拖动走系统 `StartDrag`（`Pin::ui` 只发一条视口命令，不返回
+    /// `PinAction`），所以每次隐藏/切组之前必须从各视口的 `ViewportInfo` 读取一次
+    /// 实际 `outer_rect` / `inner_rect`，否则隐藏期间重建窗口会回到创建时的 geometry。
+    fn remember_pin_geometries(&self, ctx: &Context) {
+        // 先收集 id 再调用 ctx：不在持有 pins 锁时访问 egui Context（项目既定锁纪律）。
+        let ids: Vec<ViewportId> = lock(&self.pins).keys().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let snapshots: Vec<(ViewportId, Option<Pos2>, Option<Vec2>)> = ids
+            .into_iter()
+            .map(|id| {
+                let (outer_min, inner_size) = ctx.input_for(id, |input| {
+                    let viewport = input.viewport();
+                    (
+                        viewport.outer_rect.map(|rect| rect.min),
+                        viewport.inner_rect.map(|rect| rect.size()),
+                    )
+                });
+                (id, outer_min, inner_size)
+            })
+            .collect();
+        let mut updates: Vec<PendingPinGeometryWrite> = Vec::new();
+        {
+            let mut pins = lock(&self.pins);
+            for (id, outer_min, inner_size) in snapshots {
+                let Some(entry) = pins.get_mut(&id) else {
+                    continue;
+                };
+                let update =
+                    remember_pin_window_geometry(&mut entry.builder, outer_min, inner_size);
+                if update.any() {
+                    log::debug!(
+                        "贴图几何回写（隐藏前）：id={id:?} position={:?} size={:?}",
+                        entry.builder.position,
+                        entry.builder.inner_size
+                    );
+                    updates.push((
+                        Arc::clone(&entry.fix),
+                        update,
+                        entry.builder.position,
+                        entry.builder.inner_size,
+                    ));
+                }
+            }
+        }
+        for (fix, update, position, size) in updates {
+            edit_geometry_fix(&fix, |state| {
+                let _ = apply_pin_geometry_update(state, update, position, size);
+            });
+        }
+    }
+
     fn hide_all_windows(&mut self, ctx: &Context) {
         if !self.config.capture.hide_own_windows {
             return;
         }
+        // 必须先读取实际几何：下面一旦把贴图标记为 suppressed，本轮就不会再声明
+        // 贴图视口，闭包也没机会再把拖动后的位置写回来。
+        self.remember_pin_geometries(ctx);
         self.set_control_visible(ctx, false);
         // 贴图：不再声明它们的视口（窗口会被收掉），比 `Visible(false)` 可靠——
         // 后者对"每帧重新声明"的视口不生效，实测会让截图等满 900 ms 超时后
         // 还是把贴图截进去（HANDOFF 第 22 节）。
         if !lock(&self.pins).is_empty() {
             self.pins_suppressed = true;
+        }
+        // OCR / 历史 / 滚动控制窗：同样是每帧重新声明的 deferred 视口，截图期间停止
+        // 声明（窗口随之关闭），状态仍留在宿主里；托盘菜单是一次性弹出层，直接收起。
+        let aux = self.auxiliary_windows();
+        if aux.restorable_panels() {
+            self.panels_suppressed = true;
+        }
+        if aux.tray_menu {
+            self.close_tray_menu(ctx);
         }
         // 遮罩也要藏：它可能开在屏幕上（「重新截图」就是这条路）。
         // 不给它发命令的话，下面的等待永远等不到它消失，只能等到超时。
@@ -1536,14 +2011,30 @@ impl CuterApp {
     }
 
     fn restore_control(&mut self, ctx: &Context) {
-        // 已经进入正常交互了，"启动时先藏起来"这条要求就该作废
-        self.start_hidden_frames = None;
         // 截图期间撤下去的贴图要回来（`pins_hidden` / 分组规则仍然独立生效）
         self.pins_suppressed = false;
-        if self.config.general.start_in_tray {
+        // OCR / 历史 / 滚动控制窗恢复声明；下一帧 declare_viewports 重新创建窗口，
+        // 面板数据与滚动会话都在 Arc 里，不会丢。
+        // 如果本次抓取会打开遮罩，就要等到 `drain_overlay_results` 恢复
+        // `zoom_factor=1.0` 后再重建面板，避免在 1/native 的逻辑缩放下把窗口建小。
+        if !self.panels_restore_after_overlay {
+            self.panels_suppressed = false;
+        }
+        // 只恢复“截图开始隐藏前本来就开着”的根窗口。不能看 start_in_tray：
+        // 它只描述启动偏好，托盘驻留用户手动打开的设置窗也可能被截图临时藏起来，
+        // 而退到托盘后截图 / `--capture` 启动则不应该把设置窗弹出来。
+        let was_visible = self.capture_restore_visible;
+        let overlay_or_request_active = self.overlay_viewport.is_some()
+            || self.overlay_root.is_some()
+            || self.request.is_some()
+            || self.pending.is_some();
+        if !should_restore_root(was_visible, overlay_or_request_active) {
             return;
         }
-        self.set_control_visible(ctx, true);
+        self.capture_restore_visible = false;
+        // 它已经真实显示过，启动时“先藏几帧”的要求自然作废；恢复时也带回焦点，
+        // 不能只把窗口设为可见却让输入还落在已经销毁的遮罩上。
+        self.show_settings_window(ctx, None);
     }
 
     /// 按启动选项把主窗口收起来（托盘驻留 / `--capture` 直接进框选）。
@@ -1572,10 +2063,11 @@ impl CuterApp {
         // 而"非空"正是继续出帧的条件之一（鸡生蛋）。所以处理过命令就保持出帧一小段时间。
         let mut handled = false;
         if let Some(tray) = &self.tray
-            && let Some(command) = tray.poll() {
-                self.handle_tray(ctx, command);
-                handled = true;
-            }
+            && let Some(command) = tray.poll()
+        {
+            self.handle_tray(ctx, command);
+            handled = true;
+        }
         if let Some(command) = self.hotkeys.as_ref().and_then(Hotkeys::poll) {
             self.handle_hotkey(ctx, command);
             handled = true;
@@ -1644,13 +2136,28 @@ impl CuterApp {
             TrayCommand::OpenHistory => self.open_history(ctx),
             TrayCommand::OpenMenu => self.open_tray_menu(ctx),
             TrayCommand::OpenSettings => {
-                // 用户点名要窗口：作废"启动即隐藏"，避免和用户抢
-                self.start_hidden_frames = None;
-                self.set_control_visible(ctx, true);
+                self.show_settings_window(ctx, None);
             }
             TrayCommand::OpenSaveDir => self.open_save_dir(ctx),
             TrayCommand::Quit => self.quit = true,
         }
+    }
+
+    /// 显示设置窗口并把它带到前台；`page` 为 `Some` 时同时切到指定页。
+    ///
+    /// 不能只发 `Visible(true)`：窗口已经可见但被别的程序盖住、或处于最小化状态时，
+    /// 把可见性再设一遍既不会前置也不会还原。托盘菜单「打开设置」、第二个实例的
+    /// Show / About 请求以及启动参数 `--about` 都走这一个入口。
+    fn show_settings_window(&mut self, ctx: &Context, page: Option<SettingsPage>) {
+        if let Some(page) = page {
+            self.settings_page = page;
+        }
+        // 用户点名要窗口：作废“启动即隐藏”，避免几帧后又被 enforce_start_hidden 藏回去。
+        self.start_hidden_frames = None;
+        self.set_control_visible(ctx, true);
+        // 最小化状态下也要能叫回来：先取消最小化再要焦点。
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
     fn handle_hotkey(&mut self, ctx: &Context, command: HotkeyCommand) {
@@ -1687,7 +2194,7 @@ impl CuterApp {
             let cursor = self.cursor_global();
             self.open_pin(ctx, frame.clone(), cursor);
         }
-        self.start_ocr(ctx, frame);
+        let _ = self.start_ocr(ctx, frame);
     }
 
     /// 隐藏 / 显示屏幕上当前组的贴图（默认 `Shift+F3`）。
@@ -1699,10 +2206,17 @@ impl CuterApp {
             self.set_status(tr!("屏幕上还没有贴图"));
             return;
         }
+        // 隐藏前先记录每张贴图真实的窗口几何：拖动走的是系统 StartDrag，不经过
+        // PinAction，不在这里回写的话恢复显示会回到创建时的位置/大小。
+        self.remember_pin_geometries(ctx);
         self.pins_hidden = !self.pins_hidden;
         let count = self.pins_in_group(self.pin_group);
         self.set_status(if self.pins_hidden {
-            fill!(tr!("已隐藏第 {} 组的 {} 张贴图（再按一次可以恢复）"), self.pin_group + 1, count)
+            fill!(
+                tr!("已隐藏第 {} 组的 {} 张贴图（再按一次可以恢复）"),
+                self.pin_group + 1,
+                count
+            )
         } else {
             fill!(tr!("已恢复第 {} 组的 {} 张贴图"), self.pin_group + 1, count)
         });
@@ -1751,6 +2265,8 @@ impl CuterApp {
     /// 贴图组：把"参考资料"和"正在对着看的东西"分成两套，
     /// 切一下整体换掉，而不是一张张关。**只改可见性**，所以切回去东西都还在。
     fn switch_pin_group(&mut self, ctx: &Context) {
+        // 切走前保存当前组每张贴图的真实窗口几何，切回来时按最新位置/尺寸重建。
+        self.remember_pin_geometries(ctx);
         let groups = self.config.pin.groups.max(1);
         self.pin_group = (self.pin_group + 1) % groups;
         // 切组本身就是"要看这一组"，顺手取消"全部隐藏"
@@ -1759,7 +2275,12 @@ impl CuterApp {
         self.config.pin.active_group = self.pin_group;
         self.persist_config();
         let count = self.pins_in_group(self.pin_group);
-        self.set_status(fill!(tr!("已切到第 {}/{} 组贴图（本组 {} 张）"), self.pin_group + 1, groups, count));
+        self.set_status(fill!(
+            tr!("已切到第 {}/{} 组贴图（本组 {} 张）"),
+            self.pin_group + 1,
+            groups,
+            count
+        ));
         // 切走的那一组纹理放掉（它们的窗口已经收了，纹理白占内存）
         self.release_hidden_pin_textures(ctx);
         ctx.request_repaint();
@@ -1806,7 +2327,10 @@ impl CuterApp {
         if over && !self.pin_budget_warned {
             self.pin_budget_warned = true;
             let mb = total / (1024 * 1024);
-            log::warn!("pin-texture-budget total_mb={mb} budget_mb={}", self.config.pin.texture_budget_mb);
+            log::warn!(
+                "pin-texture-budget total_mb={mb} budget_mb={}",
+                self.config.pin.texture_budget_mb
+            );
             if let Some(notifier) = self.notifier.as_mut()
                 && self.config.general.show_tray_notifications
             {
@@ -1881,9 +2405,8 @@ impl CuterApp {
 
     /// 鼠标所在的全局物理坐标（取不到时退回主屏左上角内侧，保证贴图还能看见）。
     fn cursor_global(&self) -> cuter_core::geom::Point {
-        cuter_core::capture::cursor::cursor_position().unwrap_or_else(|| {
-            cuter_core::geom::Point::new(80, 80)
-        })
+        cuter_core::capture::cursor::cursor_position()
+            .unwrap_or_else(|| cuter_core::geom::Point::new(80, 80))
     }
 
     fn open_save_dir(&mut self, _ctx: &Context) {
@@ -1937,7 +2460,10 @@ impl CuterApp {
                 }
                 self.begin_hiding_or_capture(ctx, request);
             }
-            Some(PendingCapture::Hiding { deadline, hidden_at }) => {
+            Some(PendingCapture::Hiding {
+                deadline,
+                hidden_at,
+            }) => {
                 let now = Instant::now();
                 // 第一段：等"真的不可见"。判据是问操作系统（拿不到句柄时退回时间下限），
                 // 不猜时长——猜短了会把自己的窗口截进图里。
@@ -1952,7 +2478,10 @@ impl CuterApp {
                     None => {
                         std::thread::sleep(Duration::from_millis(4));
                         self.wake.wake(ctx);
-                        self.pending = Some(PendingCapture::Hiding { deadline, hidden_at });
+                        self.pending = Some(PendingCapture::Hiding {
+                            deadline,
+                            hidden_at,
+                        });
                         return;
                     }
                 };
@@ -1968,7 +2497,10 @@ impl CuterApp {
                     self.finish_capture(ctx, request);
                     return;
                 }
-                self.pending = Some(PendingCapture::Hiding { deadline, hidden_at });
+                self.pending = Some(PendingCapture::Hiding {
+                    deadline,
+                    hidden_at,
+                });
                 std::thread::sleep(Duration::from_millis(4));
                 self.wake.wake(ctx);
             }
@@ -1989,6 +2521,10 @@ impl CuterApp {
         // 所以"先隐藏再问需不需要等帧"永远得到"不需要"——实测就是这么漏掉的：
         // 设置窗口明明在屏幕上，却直接抓图，会把它一起冻进截图里。
         let wait_for_hide = self.needs_hide_delay();
+        // 记录“这次截图真正开始隐藏之前”根窗口是否可见；重入时保留第一次的结论，
+        // 收尾只恢复本来就开着的窗口（见 restore_control）。
+        let root_was_visible = self.control_visible.get();
+        self.capture_restore_visible |= root_was_visible;
         self.hide_all_windows(ctx);
         if wait_for_hide {
             let now = Instant::now();
@@ -2052,10 +2588,9 @@ impl CuterApp {
         }
         self.control_visible.get()
             || !lock(&self.pins).is_empty()
-            // 托盘菜单也是延迟视口：它开着的时候必须继续出帧，否则"按 Esc 关闭"
-            // 要等下一次心跳（待命时最长 4 s）才被画出来——tray_menu 探针
-            // 一直抓到的就是这个（菜单窗口能见状态比动作晚好几秒）。
-            || self.tray_menu_viewport.is_some()
+            // OCR / 历史 / 滚动控制窗 / 托盘菜单都是每帧重新声明的延迟视口：
+            // 截图前必须先把它们从屏幕上撤掉，不能直接抓（否则会被冻进截图）。
+            || self.auxiliary_windows().any()
             // ⚠️ **遮罩自己也要算**：点「重新截图」时遮罩正开在屏幕上，而
             // `control_visible` 是 false、贴图列表是空的——曾经因此判定"无需等帧"，
             // 直接把遮罩冻进了新的一帧（整屏变成遮罩底色，HANDOFF 第 20 节）。
@@ -2075,6 +2610,26 @@ impl CuterApp {
     fn own_window_on_screen(&self) -> bool {
         desktop::UiWake::window_with_title_on_desktop(OVERLAY_TITLE)
             || desktop::UiWake::window_with_title_visible(PIN_TITLE)
+            || self.auxiliary_windows_on_screen()
+    }
+
+    /// OCR / 历史 / 滚动控制窗 / 托盘菜单是否还有窗口真的显示在屏幕上。
+    ///
+    /// 隐藏时我们停止声明这些延迟视口，egui/eframe 到帧末才真正销毁窗口，
+    /// 所以 `hide_seen` 的等待判据也必须问操作系统，不能只看宿主状态。
+    fn auxiliary_windows_on_screen(&self) -> bool {
+        let aux = self.auxiliary_windows();
+        (aux.ocr
+            && desktop::UiWake::window_with_title_visible(cuter_ui::ocr_panel::window_title()))
+            || (aux.history
+                && desktop::UiWake::window_with_title_visible(
+                    cuter_ui::history_panel::window_title(),
+                ))
+            || (aux.scroll
+                && desktop::UiWake::window_with_title_visible(cuter_ui::scroll_panel::window_title()))
+            // 托盘菜单在 hide_all_windows 里已经被置空并关闭；这里无条件按标题兜底，
+            // 等它的原生窗口真的从屏幕上消失再结束等待。
+            || desktop::UiWake::window_with_title_visible(cuter_ui::tray_panel::window_title())
     }
 
     /// 记下"用户要求截图"的时刻，并登记请求。
@@ -2090,10 +2645,16 @@ impl CuterApp {
         let started = Instant::now();
         // 文件名模板的 `{app}`：现在就问，等保存时前台已经是我们的遮罩了。
         self.capture_app = desktop::foreground_app_name();
-        self.capture_monitor = cuter_core::capture::cursor::cursor_position()
-            .map_or(1, monitor_index_at);
+        self.capture_monitor =
+            cuter_core::capture::cursor::cursor_position().map_or(1, monitor_index_at);
         self.request = Some(request);
         self.request_at = Some(started);
+        // 新请求采用“最后一次请求生效”：上一请求如果还在延迟/隐藏阶段，它的计时
+        // 不能继承给新请求，否则会按旧 deadline 提前抓图。清掉 pending 后
+        // advance_request 会按本次请求的配置从完整延迟重新计时。
+        if reset_pending_for_new_request(&mut self.pending) {
+            log::debug!("新截图请求替换了尚未完成的请求，延迟/隐藏阶段重新计时");
+        }
         // 共享给遮罩视口闭包：它在**首帧落地那一刻**当场落日志（换到下一帧读会晚一帧，
         // 而这一帧恰好是 100 ms 级——曾经把 135 ms 报成 267 ms）
         *lock(&self.request_started) = Some(started);
@@ -2137,8 +2698,7 @@ impl CuterApp {
         if !self.config.capture.auto_detect_windows {
             return Vec::new();
         }
-        match cuter_core::capture::window_detector()
-            .and_then(|detector| detector.visible_windows())
+        match cuter_core::capture::window_detector().and_then(|detector| detector.visible_windows())
         {
             Ok(windows) => {
                 log::debug!("枚举到 {} 个可吸附窗口", windows.len());
@@ -2157,17 +2717,19 @@ impl CuterApp {
             .and_then(|result| result.map_err(|err| err.to_string()))
     }
 
-
     /// 在"当前实际可用的后端"上执行一段抓取。
     ///
-    /// * 后台已经建好 DXGI → 用它（**锁只在这一次抓取期间持有**，实测 6~17 ms）；
-    /// * 还没建好 / 建不起来 / 配置就是 GDI → 现场建一个 GDI 后端
+    /// * 配置当前是 DXGI 且后台已经建好 → 用它（**锁只在这一次抓取期间持有**，实测 6~17 ms）；
+    /// * 配置当前是 GDI，或 DXGI 还没建好 / 建不起来 → 现场建一个 GDI 后端
     ///   （`WindowsCapture::new()` 实测 0.00 ms，可以随用随建）。
+    ///
+    /// 不能只看 `dxgi_backend` 槽里有没有实例：用户可能在运行中把后端切回 GDI，
+    /// 这时槽里的 DXGI 仍在，但实际抓取必须遵从他当前的选择。
     fn with_capture_backend<R>(
         &self,
         f: impl FnOnce(&dyn cuter_core::capture::ScreenCapture) -> R,
     ) -> Result<R, String> {
-        {
+        if self.config.capture.backend == cuter_core::capture::CaptureBackend::Dxgi {
             let slot = lock(&self.dxgi_backend);
             if let Some(capture) = slot.as_deref() {
                 return Ok(f(capture));
@@ -2177,6 +2739,47 @@ impl CuterApp {
         Ok(f(gdi.as_ref()))
     }
 
+    /// 当前抓取**实际**会走的后端名（与 `with_capture_backend` 的决策保持一致）。
+    ///
+    /// 以前这里恒调 `desktop_capture()`（GDI），所以即使 DXGI 已在后台建好并在用，
+    /// 侧栏、截图设置页、诊断页也都显示 GDI。现在按“配置 + DXGI 槽是否就绪”判断：
+    /// DXGI 尚未就绪/构建失败时仍如实显示回退后的 GDI。
+    fn effective_capture_backend_name(&self) -> &'static str {
+        if self.config.capture.backend == cuter_core::capture::CaptureBackend::Dxgi {
+            let slot = lock(&self.dxgi_backend);
+            if let Some(capture) = slot.as_deref() {
+                return capture.backend_name();
+            }
+        }
+        match desktop_capture() {
+            Ok(backend) => backend.backend_name(),
+            Err(_) => tr!("不可用"),
+        }
+    }
+
+    /// 重新枚举显示器并刷新贴图菜单的显示器缓存；失败/空列表时沿用旧缓存。
+    ///
+    /// 只在低频节点调用（新贴图、启动），贴图视口每帧只读缓存。
+    fn refresh_pin_monitors(&self) {
+        match desktop_capture().and_then(|backend| backend.monitors()) {
+            Ok(monitors) if !monitors.is_empty() => {
+                *lock(&self.pin_monitors) = monitors;
+            }
+            Ok(_) => {}
+            Err(err) => log::debug!("刷新显示器缓存失败，沿用上次列表：{err}"),
+        }
+    }
+
+    /// 用一次成功抓屏里的 `MonitorInfo` 列表刷新贴图菜单缓存（不额外枚举显示器）。
+    fn remember_pin_monitors(&self, monitors: &[MonitorInfo]) {
+        if !monitors.is_empty() {
+            let mut cache = lock(&self.pin_monitors);
+            if *cache != monitors {
+                *cache = monitors.to_vec();
+            }
+        }
+    }
+
     fn perform_capture(&mut self, ctx: &Context, request: CaptureRequest) {
         self.log_request_stage_info("进入捕获");
         self.log_request_stage("捕获后端就绪");
@@ -2184,6 +2787,7 @@ impl CuterApp {
         match request {
             CaptureRequest::Region => match self.grab_desktop() {
                 Ok(mut shot) => {
+                    self.remember_pin_monitors(&shot.monitors);
                     self.decorate_shot(&mut shot);
                     self.log_request_stage_info("捕获完成");
                     let windows = self.snap_windows();
@@ -2193,6 +2797,7 @@ impl CuterApp {
             },
             CaptureRequest::Monitor => match self.grab_desktop() {
                 Ok(mut shot) => {
+                    self.remember_pin_monitors(&shot.monitors);
                     self.decorate_shot(&mut shot);
                     let cursor = shot.cursor.unwrap_or(shot.bounds.origin());
                     let Some(monitor) = shot.monitor_at(cursor) else {
@@ -2208,6 +2813,7 @@ impl CuterApp {
             },
             CaptureRequest::Desktop => match self.grab_desktop() {
                 Ok(shot) => {
+                    self.remember_pin_monitors(&shot.monitors);
                     let frame = shot.frame.clone();
                     self.deliver(frame, cuter_core::geom::Point::ZERO, DeliverMode::Save);
                 }
@@ -2215,6 +2821,7 @@ impl CuterApp {
             },
             CaptureRequest::Scroll => match self.grab_desktop() {
                 Ok(mut shot) => {
+                    self.remember_pin_monitors(&shot.monitors);
                     self.decorate_shot(&mut shot);
                     let windows = self.snap_windows();
                     self.open_overlay(ctx, shot, windows);
@@ -2236,8 +2843,17 @@ impl CuterApp {
         snap_windows: Vec<cuter_core::capture::SnapWindow>,
     ) {
         let bounds = shot.bounds;
+        // 必须在 set_pixels_per_point(1.0) 之前取：那是下一次 pass 才生效的。
+        // 这个值用于把遮罩的物理像素 bounds 换算成“创建这一帧”的逻辑点尺寸。
+        let creation_ppp = ctx.pixels_per_point();
 
         self.log_request_stage_info("开始构造遮罩");
+
+        // 字体必须在构造 Overlay 之前就位：root-host 不再经过 deferred 视口声明，
+        // 旧 needs_font 又只看 overlay_viewport；托盘启动后的第一次截图会拿到 font=None，
+        // egui 默认字体没有中文 → 工具条/More 弹层整片「口」乱码。set_fonts 下一 pass 生效；
+        // root-host 在 cloak 下首帧绘制，reveal 时已经用上新字体。
+        self.ensure_font(ctx);
 
         let overlay = Overlay::new(
             shot,
@@ -2275,7 +2891,50 @@ impl CuterApp {
             play_capture_sound();
         }
 
-        self.overlay_viewport = Some(overlay_builder(bounds));
+        // 阶段 2：默认借用已经存在的根窗口作为遮罩呈现层（sniplite prime→reveal→focus）。
+        // 先 cloak，再在隐藏状态下改几何/标题/topmost；首帧在 cloak 下画完后 reveal。
+        // CUTER_OVERLAY_DEFERRED=1 可退回 0.1.80 deferred 基线（回滚/对照用）。
+        if !self.overlay_deferred_fallback {
+            let raw = self.wake.hwnd();
+            if let Some(saved) = crate::desktop::UiWake::window_rect(raw)
+                && crate::desktop::UiWake::cloak_window(raw, CloakState::Cloaked)
+            {
+                let title_ok = crate::desktop::UiWake::set_window_title(raw, OVERLAY_TITLE);
+                log::debug!("root-overlay 改标题={title_ok} hwnd={raw:#x}");
+                if !title_ok {
+                    log::warn!("root-overlay 无法把根窗口标题改成遮罩标题");
+                }
+                if !crate::desktop::UiWake::set_window_rect(raw, bounds, WindowLayer::TopMost) {
+                    log::warn!("root-overlay 无法把根窗口摆成物理满屏/置顶");
+                }
+                self.panels_restore_after_overlay = self.panels_suppressed;
+                self.overlay_hit_test_owned = false;
+                self.overlay_root = Some(RootOverlayState {
+                    saved: SavedRootGeometry::from_rect(saved),
+                    // 先不 ShowWindow：hide_all_windows 在同一帧还会让 eframe 处理一条
+                    // Visible(false)，立即 show 会被它盖掉（焦点确认因此 false）。下一
+                    // pass 由 logic 在隐藏命令已被消费后再 show，同时保持 cloak。
+                    phase: RootOverlayPhase::Preparing,
+                    restore_visible: self.capture_restore_visible,
+                });
+                // 根窗口路径不走 deferred 闭包；一次性首帧等待标记在这里消费掉，
+                // 否则 logic 会一直以为“还没画出首帧”并每帧 wake 根窗口（旧的催帧上限 40 帧）。
+                self.overlay_first_pass_pending
+                    .store(false, Ordering::Relaxed);
+                self.log_request_stage_info("已借用根窗口作为遮罩（cloak 准备）");
+                ctx.request_repaint();
+                self.wake.wake(ctx);
+                return;
+            }
+            log::warn!(
+                "根窗口作为遮罩：几何或 DWM cloak 不可用，退回 deferred overlay（可设 CUTER_OVERLAY_DEFERRED=1 强制旧路径）"
+            );
+        }
+
+        self.overlay_viewport = Some(overlay_builder(bounds, creation_ppp));
+        // 遮罩期间全局 zoom_factor 会被设为 1/native；辅助面板若正处于截图抑制中，
+        // 要等遮罩结果收尾后再恢复声明（见 restore_control / drain_overlay_results）。
+        self.panels_restore_after_overlay = self.panels_suppressed;
         // 新窗口，标题栏样式还没摘过：`declare_viewports` 每帧会补一次。
         self.overlay_hit_test_owned = false;
         // 从这里往后是 eframe 真正建窗口 + 建 GL 上下文，不在我们的掌控内；
@@ -2285,6 +2944,9 @@ impl CuterApp {
         // （「重新截图」会走到），egui 复用那个窗口时它还是隐藏的——不补这一句，
         // 重新截图之后就再也看不到遮罩了。
         ctx.send_viewport_cmd_to(overlay_viewport_id(), ViewportCommand::Visible(true));
+        // 遮罩每次都是新建窗口；设置窗口在截图前刚被隐藏/刚从它上面的操作回来时，
+        // 显式要回焦点，确保所有鼠标键、Esc 都进入遮罩而不是落到后台根窗口。
+        ctx.send_viewport_cmd_to(overlay_viewport_id(), ViewportCommand::Focus);
         self.log_request_stage_info("已请求遮罩窗口");
 
         // **必须立刻要一帧，而且要绕开节流。**
@@ -2368,6 +3030,12 @@ impl CuterApp {
                 {
                     let mut guard = lock(&overlay);
                     if let Some(overlay) = guard.as_mut() {
+                        // Windows 新建视口的鼠标事件可能迟到数秒；用全局光标/按键状态
+                        // 直接驱动框选，避免“立即拖动丢按下→巨块选区/异常范围”。
+                        let pointer = cuter_core::capture::cursor::pointer_position();
+                        let left_down = cuter_core::capture::cursor::left_button_down();
+                        let right_down = cuter_core::capture::cursor::right_button_down();
+                        overlay.set_polled_pointer(pointer, left_down, right_down);
                         result = overlay.ui(&ctx);
                         // **不发 `Close`**：窗口要留着复用（下一次截图只需改几何 + 重绘）。
                         // 收尾由 `drain_overlay_results` 做——它把 `overlay` 置空并把视口
@@ -2391,6 +3059,23 @@ impl CuterApp {
         // 想再显示时重新声明即可——`Pin` 的状态（缩放 / 透明度 / 标注）都留在这个 map 里。
         //
         // 先把需要的句柄收集出来，避免在持有锁的情况下调用 `ctx.*`（同线程重入会死锁）
+        // 贴图从“不声明”变为“重新声明”的那一帧，窗口是新建的：清掉 GeometryFix 的
+        // settled/attempts，让它按 builder 里保存的最新几何重新核对并对齐。
+        {
+            let (suppressed, hidden, group) =
+                (self.pins_suppressed, self.pins_hidden, self.pin_group);
+            let mut pins = lock(&self.pins);
+            for entry in pins.values_mut() {
+                let show = !suppressed && !hidden && entry.group == group;
+                if show && !entry.declared {
+                    let mut fix = lock(&entry.fix);
+                    fix.settled = false;
+                    fix.attempts = 0;
+                    fix.pos_owned = false;
+                }
+                entry.declared = show;
+            }
+        }
         let entries: Vec<_> = lock(&self.pins)
             .iter()
             .filter(|(_, entry)| self.pin_should_show(entry))
@@ -2412,12 +3097,7 @@ impl CuterApp {
                     } else {
                         WindowLevel::Normal
                     });
-                (
-                    *id,
-                    Arc::clone(&entry.pin),
-                    Arc::clone(&entry.fix),
-                    builder,
-                )
+                (*id, Arc::clone(&entry.pin), Arc::clone(&entry.fix), builder)
             })
             .collect();
 
@@ -2425,6 +3105,7 @@ impl CuterApp {
             let pins = Arc::clone(&self.pins);
             let prefs = Arc::clone(&self.pin_prefs);
             let ocr_requests = Arc::clone(&self.pin_ocr_requests);
+            let pin_monitors = Arc::clone(&self.pin_monitors);
             let theme = self.theme;
             let light = light_mode(self.config.general.theme, ctx);
             // 视口回调要求 Send + 'static，不能在里面碰 `self`；
@@ -2434,6 +3115,16 @@ impl CuterApp {
             ctx.show_viewport_deferred(id, builder, move |ui, _class| {
                 pin_viewport_theme(ui, &theme, light);
                 let ctx = ui.ctx().clone();
+                // 把窗口所在显示器的真实物理矩形（按当前视口 ppp 换成 egui 点）交给 Pin，
+                // 右键菜单据此精确贴住副屏边缘（含主屏左侧的负坐标屏/右侧屏）。
+                // 首帧还没有外框或找不到所属显示器时传 None，保留 Pin 原来的保守推断。
+                let current_monitor_rect = {
+                    let outer = ctx.input(|i| i.viewport().outer_rect);
+                    let pixels_per_point = ctx.pixels_per_point();
+                    let monitors = lock(&pin_monitors);
+                    select_pin_monitor_rect(&monitors, outer, pixels_per_point)
+                };
+                lock(&pin).set_monitor_rect(current_monitor_rect);
                 // 先并偏移再对齐：偏移在 `Pin::ui` 里算，所以这里用的是上一帧的值，
                 // 正好比 `Pin::ui` 早一步把「窗口该在哪」摆正。
                 edit_geometry_fix(&fix, |state| {
@@ -2501,12 +3192,18 @@ impl CuterApp {
                         // 真正的识别在主线程上发起（`start_ocr`），这里只排队——
                         // 视口闭包拿不到 `&mut CuterApp`。
                         let frame = lock(&pin).frame().clone();
-                        lock(&ocr_requests).push(frame);
+                        // 带上发起请求的贴图：主线程若因引擎关闭/配置缺失拒绝识别，
+                        // 才能把原因回传到这张贴图上，而不是只留一句假的“正在识别…”。
+                        lock(&ocr_requests).push((Arc::clone(&pin), frame));
                         lock(&pin).toast(&ctx, tr!("正在识别文字…"));
                     }
                     Some(PinAction::Resize { size, at }) => {
                         // 只更新目标；真正的尺寸下发交给 `apply_geometry_fix`，
                         // 它会顺带做 ppp 换算与对齐校验
+                        // 窗口被系统 StartDrag 拖走后，GeometryFix 里记的还是创建位置。
+                        // `at=None`（滚轮缩放/拖右边下边）时必须用窗口此刻的真实外框位置
+                        // 作为新的位置目标，否则一缩放就会被拉回最初贴出的位置。
+                        let outer_now = ctx.input(|i| i.viewport().outer_rect.map(|rect| rect.min));
                         edit_geometry_fix(&fix, |state| {
                             // 贴图可能为「右键菜单完整可见」把窗口挪了（见 `Pin::grow_for_menu`）。
                             // 这个偏移必须并进目标位置，否则尺寸一变就让 `apply_geometry_fix`
@@ -2527,6 +3224,12 @@ impl CuterApp {
                             if let Some(at) = at {
                                 // `target_pos` 存的是 `Vec2`（历史上就是），这里换算一下
                                 state.target_pos = at.to_vec2();
+                            } else if !state.pos_owned
+                                && let Some(outer) = outer_now
+                            {
+                                // 菜单挪窗期间位置由贴图负责（pos_owned），不能用当前
+                                // 外框覆盖它已经算好的菜单目标原点。
+                                state.target_pos = outer.to_vec2();
                             }
                         });
                     }
@@ -2542,7 +3245,9 @@ impl CuterApp {
                             if enabled {
                                 // 这句必须写清"去哪儿关"：穿透一开，这个窗口就再也收不到
                                 // 鼠标事件了，「在菜单里可关闭」是句做不到的承诺。
-                                tr!("已开启鼠标穿透：要取消请点托盘图标 →「取消所有贴图的鼠标穿透」")
+                                tr!(
+                                    "已开启鼠标穿透：要取消请点托盘图标 →「取消所有贴图的鼠标穿透」"
+                                )
                             } else {
                                 tr!("已关闭鼠标穿透")
                             },
@@ -2563,11 +3268,46 @@ impl CuterApp {
                     }
                     None => {}
                 }
+
+                // ---- 把真实窗口几何回写到宿主 ----
+                // StartDrag 是系统整窗拖动，不产生 PinAction；只有在这里观测 outer_rect
+                // 才能知道用户把贴图拖去了哪里。只在“几何已稳定且位置不由菜单暂管”时回写，
+                // 避免把程序化缩放 / 菜单撑窗的中间态存成新的基准。
+                let geometry_settled = {
+                    let state = lock(&fix);
+                    state.settled && !state.pos_owned
+                };
+                if geometry_settled {
+                    let outer_min = ctx.input(|i| i.viewport().outer_rect.map(|rect| rect.min));
+                    let inner_size = Some(ctx.viewport_rect().size());
+                    let (update, position, size) = {
+                        let mut pins = lock(&pins);
+                        match pins.get_mut(&id) {
+                            Some(entry) => {
+                                let update = remember_pin_window_geometry(
+                                    &mut entry.builder,
+                                    outer_min,
+                                    inner_size,
+                                );
+                                (update, entry.builder.position, entry.builder.inner_size)
+                            }
+                            None => (PinGeometryUpdate::default(), None, None),
+                        }
+                    };
+                    if update.any() {
+                        log::debug!("贴图几何已更新：id={id:?} pos={position:?} size={size:?}");
+                        edit_geometry_fix(&fix, |state| {
+                            let _ = apply_pin_geometry_update(state, update, position, size);
+                        });
+                    }
+                }
             });
         }
 
         // ---- OCR 结果面板 ----
-        if let Some(builder) = self.ocr_viewport.clone() {
+        if !self.panels_suppressed
+            && let Some(builder) = self.ocr_viewport.clone()
+        {
             let panel = Arc::clone(&self.ocr_panel);
             let actions = Arc::clone(&self.ocr_actions);
             let theme = self.theme;
@@ -2575,25 +3315,32 @@ impl CuterApp {
 
             ctx.show_viewport_deferred(ocr_viewport_id(), builder, move |ui, _class| {
                 pin_viewport_theme(ui, &theme, light);
+                // 用户点了 OCR 窗口的关闭按钮：通知宿主收起面板、停止声明该视口。
+                // eframe 对子视口的 CloseRequested 只投递 close_requested 标志，不会自行销毁窗口。
+                if ui.ctx().input(|i| i.viewport().close_requested()) {
+                    lock(&actions).push(OcrAction::Close);
+                }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(theme.surface))
                     .show(ui, |ui| {
-                    let mut guard = lock(&panel);
-                    match guard.as_mut() {
-                        Some(panel) => {
-                            if let Some(action) = panel.ui(ui) {
-                                lock(&actions).push(action);
+                        let mut guard = lock(&panel);
+                        match guard.as_mut() {
+                            Some(panel) => {
+                                if let Some(action) = panel.ui(ui) {
+                                    lock(&actions).push(action);
+                                }
+                            }
+                            None => {
+                                ui.label(tr!("识别结果面板已关闭，可以关掉这个窗口了。"));
                             }
                         }
-                        None => {
-                            ui.label(tr!("识别结果面板已关闭，可以关掉这个窗口了。"));
-                        }
-                    }
-                });
+                    });
             });
         }
         // ---- 托盘菜单（自绘）----
-        if let Some(builder) = self.tray_menu_viewport.clone() {
+        if !self.panels_suppressed
+            && let Some(builder) = self.tray_menu_viewport.clone()
+        {
             let actions = Arc::clone(&self.tray_menu_actions);
             let focused = Arc::clone(&self.tray_menu_focused);
             let theme = self.theme;
@@ -2626,6 +3373,25 @@ impl CuterApp {
             let wake_for_menu = self.wake.clone();
             ctx.show_viewport_deferred(tray_menu_viewport_id(), builder, move |ui, _class| {
                 pin_viewport_theme(ui, &theme, light);
+                // 菜单只存活几秒：打开期间按 60fps 自驱重绘，并用系统光标轮询覆盖 hover。
+                // 这样即使鼠标移动消息迟到（0.1.74/0.1.75 实测仍会迟 2–3s），下一帧也能亮起。
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
+                // hover 可能要到下一帧的 hit-test 才稳定；按 last_move_time 判断
+                // （不能用 velocity：首帧移动它还是 0），别让预选底色等根窗口的心跳。
+                if ui
+                    .ctx()
+                    .input(|i| tray_pointer_needs_followup_frame(&i.pointer))
+                {
+                    ui.ctx().request_repaint();
+                }
+                let hover_pointer = tray_pointer_in_viewport(ui);
+                if let Some(pointer) = hover_pointer {
+                    let inner = ui.ctx().input(|i| i.viewport().inner_rect);
+                    log::debug!(
+                        "tray-pointer local={pointer:?} inner={inner:?} ppp={}",
+                        ui.ctx().pixels_per_point()
+                    );
+                }
                 let mut close_now = ui.ctx().input(|i| i.viewport().close_requested());
                 // 点到别处（视口失去焦点）就收起来——系统菜单也是这个行为。
                 // 首帧可能还没聚焦，所以要"曾经聚焦过"才算数。
@@ -2641,7 +3407,8 @@ impl CuterApp {
                 }
                 if close_now {
                     lock(&actions).push(TrayAction::Close);
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     wake_for_menu.nudge();
                     ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
@@ -2652,6 +3419,7 @@ impl CuterApp {
                     pin: &pin,
                     toggle_pins: &toggle_pins,
                     next_group: &next_group,
+                    hover_pointer,
                     pins_hidden,
                     pin_count,
                 };
@@ -2665,7 +3433,8 @@ impl CuterApp {
                             // 菜单是一次性的：动作一出去就当场收窗口，别等根视口。
                             // 根在托盘待命时可能几秒才跑一帧（隐藏窗口 + 心跳退避），
                             // 等它来收的话菜单会在屏幕上僵三四秒（tray_menu 探针）。
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                             wake_for_menu.nudge();
                             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
@@ -2675,7 +3444,9 @@ impl CuterApp {
         }
 
         // ---- 历史面板 ----
-        if let Some(builder) = self.history_viewport.clone() {
+        if !self.panels_suppressed
+            && let Some(builder) = self.history_viewport.clone()
+        {
             let panel = Arc::clone(&self.history_panel);
             let actions = Arc::clone(&self.history_actions);
             let theme = self.theme;
@@ -2690,23 +3461,25 @@ impl CuterApp {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(theme.surface))
                     .show(ui, |ui| {
-                    let mut guard = lock(&panel);
-                    match guard.as_mut() {
-                        Some(panel) => {
-                            if let Some(action) = panel.ui(ui) {
-                                lock(&actions).push(action);
+                        let mut guard = lock(&panel);
+                        match guard.as_mut() {
+                            Some(panel) => {
+                                if let Some(action) = panel.ui(ui) {
+                                    lock(&actions).push(action);
+                                }
+                            }
+                            None => {
+                                ui.label(tr!("历史面板已关闭，可以关掉这个窗口了。"));
                             }
                         }
-                        None => {
-                            ui.label(tr!("历史面板已关闭，可以关掉这个窗口了。"));
-                        }
-                    }
-                });
+                    });
             });
         }
 
         // ---- 滚动截屏控制窗 ----
-        if let Some(builder) = self.scroll_viewport.clone() {
+        if !self.panels_suppressed
+            && let Some(builder) = self.scroll_viewport.clone()
+        {
             let session = self.scroll_session.clone();
             let panel = Arc::clone(&self.scroll_panel);
             let actions = Arc::clone(&self.scroll_actions);
@@ -2730,43 +3503,52 @@ impl CuterApp {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(theme.surface))
                     .show(ui, |ui| {
-                    let mut panel_guard = lock(&panel);
-                    let Some(panel) = panel_guard.as_mut() else {
-                        ui.label(tr!("采集已结束。"));
-                        return;
-                    };
+                        let mut panel_guard = lock(&panel);
+                        let Some(panel) = panel_guard.as_mut() else {
+                            ui.label(tr!("采集已结束。"));
+                            return;
+                        };
 
-                    // 会话锁只在这一段里持有：面板绘制不能跨越它
-                    let session_guard = session.as_ref().and_then(|s| s.lock().ok());
-                    let input = match session_guard.as_deref() {
-                        Some(session) => ScrollPanelInput {
-                            size: session.stitcher.size(),
-                            frames: session.stitcher.frames(),
-                            axis: session.stitcher.axis().label(),
-                            status: &session.status,
-                            paused: session.paused,
-                            auto: session.auto,
-                            max_height,
-                            preview_generation: session.preview_generation,
-                            preview: session.preview.as_ref(),
-                        },
-                        None => ScrollPanelInput {
-                            size: Size::ZERO,
-                            frames: 0,
-                            axis: "纵向",
-                            status: tr!("采集已结束"),
-                            paused: false,
-                            auto: false,
-                            max_height,
-                            preview_generation: 0,
-                            preview: None,
-                        },
-                    };
+                        // 会话锁只在这一段里持有：面板绘制不能跨越它
+                        let session_guard = session.as_ref().and_then(|s| s.lock().ok());
+                        let input = match session_guard.as_deref() {
+                            Some(session) => {
+                                let stitched = session.stitcher.size();
+                                let length = match session.stitcher.axis() {
+                                    cuter_core::scroll::Axis::Horizontal => stitched.w,
+                                    cuter_core::scroll::Axis::Vertical => stitched.h,
+                                };
+                                ScrollPanelInput {
+                                    size: stitched,
+                                    length,
+                                    frames: session.stitcher.frames(),
+                                    axis: session.stitcher.axis().label(),
+                                    status: &session.status,
+                                    paused: session.paused,
+                                    auto: session.auto,
+                                    max_height,
+                                    preview_generation: session.preview_generation,
+                                    preview: session.preview.as_ref(),
+                                }
+                            }
+                            None => ScrollPanelInput {
+                                size: Size::ZERO,
+                                length: 0,
+                                frames: 0,
+                                axis: "纵向",
+                                status: tr!("采集已结束"),
+                                paused: false,
+                                auto: false,
+                                max_height,
+                                preview_generation: 0,
+                                preview: None,
+                            },
+                        };
 
-                    if let Some(action) = panel.ui(ui, &input) {
-                        lock(&actions).push(action);
-                    }
-                });
+                        if let Some(action) = panel.ui(ui, &input) {
+                            lock(&actions).push(action);
+                        }
+                    });
             });
         }
     }
@@ -2777,10 +3559,39 @@ impl CuterApp {
         if results.is_empty() {
             return;
         }
+        // 阶段 2：若这次遮罩借用了根窗口，先恢复设置窗口的标题/几何/层级并取消 cloak，
+        // 再执行动作（OpenSettings/粘贴等可能立刻要求根窗口作为设置窗显示）。
+        let root_restored = self.overlay_root.take();
+        let root_was_active = root_restored.is_some();
+        let mut root_keep_visible = false;
+        if let Some(root) = root_restored {
+            let raw = self.wake.hwnd();
+            crate::desktop::UiWake::restore_hit_test(raw);
+            self.overlay_hit_test_owned = false;
+            if !crate::desktop::UiWake::cloak_window(raw, CloakState::Cloaked) {
+                log::warn!("root-overlay 收尾：无法 cloak 根窗口，恢复过程可能露出旧帧");
+            }
+            if !crate::desktop::UiWake::set_window_title(raw, SETTINGS_TITLE) {
+                log::warn!("root-overlay 收尾：设置窗口标题恢复失败");
+            }
+            if !crate::desktop::UiWake::set_window_rect(
+                raw,
+                root.saved.to_rect(),
+                WindowLayer::Normal,
+            ) {
+                log::warn!("root-overlay 收尾：设置窗口几何恢复失败");
+            }
+            log::debug!(
+                "root-overlay 收尾：恢复设置几何 {:?}，原可见={}",
+                root.saved,
+                root.restore_visible
+            );
+        }
         for result in results {
             let origin = result.origin;
             let region = result.region;
             let action = result.action;
+            let pin_opacity = result.pin_opacity;
             match (action, result.frame) {
                 (OverlayAction::Cancel, _) => {
                     self.set_status(tr!("已取消"));
@@ -2789,7 +3600,11 @@ impl CuterApp {
                     self.begin_request(CaptureRequest::Region);
                 }
                 (OverlayAction::OpenSettings, _) => {
-                    self.set_control_visible(ctx, true);
+                    // 用户从遮罩里点“设置…”，必须像托盘/第二实例那样真正前置并给焦点；
+                    // 只做 Visible(true) 会留下一个可见但不接收输入的根窗口。
+                    self.capture_restore_visible = false;
+                    root_keep_visible = true;
+                    self.show_settings_window(ctx, None);
                 }
                 (OverlayAction::Copy, Some(frame)) => {
                     self.deliver(frame, origin, DeliverMode::Copy);
@@ -2804,12 +3619,12 @@ impl CuterApp {
                     self.remember_region(region);
                 }
                 (OverlayAction::Pin, Some(frame)) => {
-                    self.open_pin(ctx, frame, origin);
+                    self.open_pin_with_opacity(ctx, frame, origin, Some(pin_opacity));
                     self.remember_region(region);
                 }
                 (OverlayAction::Ocr, Some(frame)) => {
                     self.remember_region(region);
-                    self.start_ocr(ctx, frame);
+                    let _ = self.start_ocr(ctx, frame);
                 }
                 (OverlayAction::ScrollCapture, Some(frame)) => {
                     self.remember_region(region);
@@ -2831,6 +3646,38 @@ impl CuterApp {
         *lock(&self.overlay_fix) = None;
         self.overlay_viewport = None;
         ctx.set_zoom_factor(1.0);
+        if self.panels_restore_after_overlay {
+            self.panels_restore_after_overlay = false;
+            self.panels_suppressed = false;
+            // 本帧 declare_viewports 已经跑过（当时仍被抑制），催一帧让面板立刻回来。
+            ctx.request_repaint();
+        }
+        // 截图开始前本来就可见的设置窗：等遮罩真正收尾后再恢复并带回焦点。
+        // 若结果是 Recapture，request 已排上，继续等下一次遮罩，别在中间把根窗口弹出来。
+        let restore_settings = should_restore_root(
+            self.capture_restore_visible,
+            self.request.is_some() || self.pending.is_some(),
+        );
+        if restore_settings {
+            self.capture_restore_visible = false;
+            self.show_settings_window(ctx, None);
+        }
+        if root_was_active {
+            let raw = self.wake.hwnd();
+            if restore_settings || root_keep_visible {
+                // 根窗口仍 cloaked；等设置页在自己的 ui pass 里画完之后再取消 cloak。
+                self.root_settings_reveal = RootSettingsReveal::WaitingPaint;
+                ctx.request_repaint();
+            } else {
+                // 托盘模式（截图前根窗口隐藏）或开始重新截图：遮罩结束后根窗口必须藏回去。
+                if !crate::desktop::UiWake::show_window(raw, WindowVisibility::Hidden) {
+                    log::warn!("root-overlay 收尾：隐藏根窗口失败");
+                }
+                if !crate::desktop::UiWake::cloak_window(raw, CloakState::Uncloaked) {
+                    log::warn!("root-overlay 收尾：根窗口仍被 DWM cloak，之后打开设置会不可见");
+                }
+            }
+        }
     }
 
     /// 记录最后一次成功框选的区域，供遮罩里的 `Ctrl+R` 复原。
@@ -2845,12 +3692,10 @@ impl CuterApp {
         self.persist_config();
     }
 
-    fn deliver(
-        &mut self,
-        frame: Frame,
-        origin: cuter_core::geom::Point,
-        mode: DeliverMode,
-    ) {
+    fn deliver(&mut self, frame: Frame, origin: cuter_core::geom::Point, mode: DeliverMode) {
+        // `{seq}` 是“本次进程内第几张截图”，每进入一次交付就占用一个新序号；
+        // 和贴图视口编号（pin_counter）彻底分开，否则不贴图时序号永远是 1。
+        bump_screenshot_seq(&mut self.screenshot_seq);
         // 只有"真的交付成功"才进历史：用户取消了另存为、或者剪贴板被别的程序占着，
         // 那些都不该在历史里留下一条"看起来截到了"的记录。
         let mut delivered = false;
@@ -2858,7 +3703,11 @@ impl CuterApp {
             DeliverMode::Copy => match desktop::copy_image(&frame) {
                 Ok(()) => {
                     delivered = true;
-                    self.set_status(fill!(tr!("已复制到剪贴板（{} × {}）"), frame.size().w, frame.size().h));
+                    self.set_status(fill!(
+                        tr!("已复制到剪贴板（{} × {}）"),
+                        frame.size().w,
+                        frame.size().h
+                    ));
                 }
                 Err(err) => self.set_status(err),
             },
@@ -2948,7 +3797,7 @@ impl CuterApp {
     fn name_context(&self, size: cuter_core::geom::Size) -> cuter_core::config::NameContext {
         cuter_core::config::NameContext {
             now: LocalTime::now(),
-            seq: self.pin_counter + 1,
+            seq: self.screenshot_seq.max(1),
             size,
             monitor: self.capture_monitor,
             app: self.capture_app.clone(),
@@ -2989,13 +3838,13 @@ impl CuterApp {
     ///
     /// 不夹的话会出现「在屏幕右下角贴一张 4K 图 → 只看得到左上角一小块」，
     /// 用户还得先把它拖回来。
-    fn clamp_pin_origin(&self, origin: cuter_core::geom::Point, size: Vec2) -> cuter_core::geom::Point {
-        let fallback = cuter_core::geom::Rect::new(
-            0,
-            0,
-            size.x.max(1.0) as u32,
-            size.y.max(1.0) as u32,
-        );
+    fn clamp_pin_origin(
+        &self,
+        origin: cuter_core::geom::Point,
+        size: Vec2,
+    ) -> cuter_core::geom::Point {
+        let fallback =
+            cuter_core::geom::Rect::new(0, 0, size.x.max(1.0) as u32, size.y.max(1.0) as u32);
         let bounds = desktop_capture()
             .and_then(|backend| backend.monitors())
             .map(|monitors| cuter_core::capture::virtual_bounds(&monitors))
@@ -3009,11 +3858,28 @@ impl CuterApp {
     }
 
     fn open_pin(&mut self, ctx: &Context, frame: Frame, origin: cuter_core::geom::Point) {
+        self.open_pin_with_opacity(ctx, frame, origin, None);
+    }
+
+    /// `opacity` 来自遮罩“更多”菜单，只影响这一次贴图；普通入口沿用配置里的默认值。
+    fn open_pin_with_opacity(
+        &mut self,
+        ctx: &Context,
+        frame: Frame,
+        origin: cuter_core::geom::Point,
+        opacity: Option<f32>,
+    ) {
+        // 显示器拓扑/分辨率可能在上次抓屏之后变过：新贴图时低频刷新一次缓存。
+        self.refresh_pin_monitors();
         self.pin_counter += 1;
         let id = ViewportId::from_hash_of(format!("cuter-pin/{}", self.pin_counter));
-        let size = Pin::initial_window_size(&frame, &self.config.pin);
+        let mut pin_config = self.config.pin.clone();
+        if let Some(opacity) = opacity.filter(|value| value.is_finite()) {
+            pin_config.opacity = opacity.clamp(0.1, 1.0);
+        }
+        let size = Pin::initial_window_size(&frame, &pin_config);
         let origin = self.clamp_pin_origin(origin, size);
-        let pin = Pin::new(frame, &self.config.pin, self.theme, size);
+        let pin = Pin::new(frame, &pin_config, self.theme, size);
         // 新贴图一定看得见：用户刚要求贴出来，不能因为"上一组正被隐藏"就什么都不出现
         self.pins_hidden = false;
 
@@ -3052,6 +3918,7 @@ impl CuterApp {
                         size.x / self.ui_scale.max(0.1),
                         size.y / self.ui_scale.max(0.1),
                     ]),
+                declared: false,
             },
         );
         // 立刻重绘一帧：贴图的窗口是在 `declare_viewports` 里声明的，
@@ -3145,7 +4012,7 @@ impl CuterApp {
     fn needs_font(&self) -> bool {
         let terms = (
             self.control_visible.get(),
-            self.overlay_viewport.is_some(),
+            self.overlay_viewport.is_some() || self.overlay_root.is_some(),
             !lock(&self.pins).is_empty(),
             self.history_viewport.is_some(),
             self.ocr_viewport.is_some(),
@@ -3173,23 +4040,29 @@ impl CuterApp {
     /// MTA 套间；而 winit 的事件循环线程可能是 STA，在它上面阻塞等待异步结果会与
     /// 套间消息泵互相等待而死锁。后台线程由我们创建，[`cuter_core::ocr::WindowsOcr::new`]
     /// 会在其上初始化 MTA，因此可以安全地阻塞。
-    fn start_ocr(&mut self, ctx: &Context, frame: Frame) {
+    ///
+    /// 返回 `Err(原因)` 表示这次识别**没有**发起（上一次还在跑、引擎关闭、在线地址为空）；
+    /// 调用方据此决定保留请求（贴图队列）还是提示用户。`Err` 时内部状态不变。
+    fn start_ocr(&mut self, ctx: &Context, frame: Frame) -> Result<(), String> {
         use cuter_core::config::OcrEngine;
 
         if self.ocr_busy {
-            self.set_status(tr!("上一次识别还没结束，请稍候"));
-            return;
+            let message = tr!("上一次识别还没结束，请稍候").to_owned();
+            self.set_status(message.clone());
+            return Err(message);
         }
         match self.config.ocr.engine {
             OcrEngine::Disabled => {
-                self.set_status(tr!("OCR 已关闭：在「设置 → 文字识别」里启用后即可使用"));
-                return;
+                let message = tr!("OCR 已关闭：在「设置 → 文字识别」里启用后即可使用").to_owned();
+                self.set_status(message.clone());
+                return Err(message);
             }
             // 在线接口的唯一必备条件是地址；空地址时给一句能直接照做的提示，
             // 比让它跑一趟后台线程再拿回一句“连不上”强。
             OcrEngine::Http if self.config.ocr.http_endpoint.trim().is_empty() => {
-                self.set_status(tr!("在线 OCR 需要在「设置 → 文字识别」里填接口地址"));
-                return;
+                let message = tr!("在线 OCR 需要在「设置 → 文字识别」里填接口地址").to_owned();
+                self.set_status(message.clone());
+                return Err(message);
             }
             _ => {}
         }
@@ -3208,6 +4081,9 @@ impl CuterApp {
         let tx = self.ocr_tx.clone();
         let ctx = ctx.clone();
 
+        // 每次真正发起的识别都有自己的代次；关闭面板时再递增一次，使在飞结果作废。
+        self.ocr_generation = self.ocr_generation.wrapping_add(1);
+        let generation = self.ocr_generation;
         self.ocr_busy = true;
         self.set_status(tr!("正在识别文字…"));
         log::info!(
@@ -3220,22 +4096,43 @@ impl CuterApp {
 
         std::thread::spawn(move || {
             let message = match recognize_frame(frame, ocr, theme) {
-                Ok(panel) => OcrMessage::Done(Box::new(panel)),
-                Err(err) => OcrMessage::Failed(err),
+                Ok(panel) => OcrMessage::Done {
+                    generation,
+                    panel: Box::new(panel),
+                },
+                Err(err) => OcrMessage::Failed {
+                    generation,
+                    message: err,
+                },
             };
             // 发送失败说明 UI 已经退出，忽略即可
             let _ = tx.send(message);
             // 唤醒 UI 线程来处理结果
             ctx.request_repaint();
         });
+        Ok(())
     }
 
     /// 收取 OCR 结果并挂上结果面板。
     fn poll_ocr(&mut self, ctx: &Context) {
         while let Ok(message) = self.ocr_rx.try_recv() {
+            let generation = match &message {
+                OcrMessage::Done { generation, .. } | OcrMessage::Failed { generation, .. } => {
+                    *generation
+                }
+            };
             self.ocr_busy = false;
+            if !ocr_result_is_current(generation, self.ocr_generation) {
+                // 面板在识别期间被关闭（或已被更新的请求取代）：只收掉 busy，
+                // 绝不能把迟到的结果重新挂上、把用户已经关掉的窗口弹回来。
+                log::info!(
+                    "忽略过期的 OCR 结果：请求代次 {generation}，当前代次 {}",
+                    self.ocr_generation
+                );
+                continue;
+            }
             match message {
-                OcrMessage::Done(panel) => {
+                OcrMessage::Done { panel, .. } => {
                     let blocks = panel.block_count();
                     let text = panel.text().to_owned();
                     log::info!(
@@ -3245,8 +4142,14 @@ impl CuterApp {
 
                     if self.config.ocr.auto_copy && !text.trim().is_empty() {
                         match desktop::copy_text(&text) {
-                            Ok(()) => self.set_status(fill!(tr!("识别到 {} 行，已复制到剪贴板"), blocks)),
-                            Err(err) => self.set_status(fill!(tr!("识别到 {} 行，但复制失败：{}"), blocks, err)),
+                            Ok(()) => {
+                                self.set_status(fill!(tr!("识别到 {} 行，已复制到剪贴板"), blocks))
+                            }
+                            Err(err) => self.set_status(fill!(
+                                tr!("识别到 {} 行，但复制失败：{}"),
+                                blocks,
+                                err
+                            )),
                         }
                     } else {
                         self.set_status(fill!(tr!("识别到 {} 行"), blocks));
@@ -3255,9 +4158,9 @@ impl CuterApp {
                     *lock(&self.ocr_panel) = Some(panel);
                     self.ocr_viewport = Some(ocr_viewport_builder());
                 }
-                OcrMessage::Failed(err) => {
-                    log::warn!("OCR 失败：{err}");
-                    self.set_status(err);
+                OcrMessage::Failed { message, .. } => {
+                    log::warn!("OCR 失败：{message}");
+                    self.set_status(message);
                 }
             }
         }
@@ -3266,6 +4169,9 @@ impl CuterApp {
 
     /// 关闭结果面板（停止每帧声明它，egui 下一帧就会回收窗口）。
     fn close_ocr_panel(&mut self) {
+        // 递增代次：正在后台跑的识别（例如点了“重试”又马上关闭）完成后会被丢弃，
+        // 不会再自动打开面板。busy 仍由工作线程的迟到消息清掉。
+        self.ocr_generation = self.ocr_generation.wrapping_add(1);
         *lock(&self.ocr_panel) = None;
         self.ocr_viewport = None;
     }
@@ -3278,7 +4184,7 @@ impl CuterApp {
                     .as_ref()
                     .map(|panel| panel.frame().clone());
                 if let Some(frame) = frame {
-                    self.start_ocr(ctx, frame);
+                    let _ = self.start_ocr(ctx, frame);
                 }
             }
             OcrAction::Copy | OcrAction::CopyAndClose => {
@@ -3373,7 +4279,8 @@ impl CuterApp {
         let size = cuter_ui::tray_panel::PANEL_SIZE;
         let (width, height) = (size.0 * ppp, size.1 * ppp);
         // 鼠标位置（物理像素）；拿不到就退回屏幕原点，菜单照样能开
-        let (ax, ay) = cuter_core::capture::cursor::cursor_position().map_or((0, 0), |p| (p.x, p.y));
+        let (ax, ay) =
+            cuter_core::capture::cursor::pointer_position().map_or((0, 0), |p| (p.x, p.y));
         let work = monitor_work_area(Rect::new(ax, ay, 1, 1));
         let (right, bottom) = (work.x + work.w as i32, work.y + work.h as i32);
         // 鼠标贴着屏幕右下角时菜单要往左上收，否则会有一半落在屏幕外
@@ -3433,7 +4340,11 @@ impl CuterApp {
                     Ok(frame) => match desktop::copy_image(&frame) {
                         Ok(()) => {
                             self.set_history_status("已复制这一张（原图）");
-                            self.set_status(fill!(tr!("已复制历史中的 {}×{}"), frame.width(), frame.height()));
+                            self.set_status(fill!(
+                                tr!("已复制历史中的 {}×{}"),
+                                frame.width(),
+                                frame.height()
+                            ));
                         }
                         Err(err) => self.set_history_status(err),
                     },
@@ -3470,7 +4381,10 @@ impl CuterApp {
                                 match frame.save_as(&path, effective) {
                                     Ok(()) => {
                                         self.last_saved = Some(path.clone());
-                                        self.set_history_status(fill!(tr!("已另存为 {}"), path.display()));
+                                        self.set_history_status(fill!(
+                                            tr!("已另存为 {}"),
+                                            path.display()
+                                        ));
                                     }
                                     Err(err) => {
                                         self.set_history_status(fill!(tr!("保存失败：{}"), err))
@@ -3551,7 +4465,8 @@ impl CuterApp {
             region,
             options,
             paused: false,
-            status: tr!("开始采集：在目标窗口里正常滚动（横着滚、往回滚都行，方向会自动判定）").to_owned(),
+            status: tr!("开始采集：在目标窗口里正常滚动（横着滚、往回滚都行，方向会自动判定）")
+                .to_owned(),
             preview: None,
             preview_generation: 0,
             last_preview: Instant::now(),
@@ -3585,17 +4500,13 @@ impl CuterApp {
         let worker_stop = Arc::clone(&stop);
         let worker_ctx = ctx.clone();
         let worker_dxgi = Arc::clone(&self.dxgi_backend);
-        std::thread::spawn(move || {
-            scroll_worker(
-                worker_state,
-                worker_stop,
-                worker_ctx,
-                worker_dxgi,
-            )
+        let worker = std::thread::spawn(move || {
+            scroll_worker(worker_state, worker_stop, worker_ctx, worker_dxgi)
         });
 
         self.scroll_session = Some(state);
         self.scroll_stop = Some(stop);
+        self.scroll_worker = Some(worker);
         *lock(&self.scroll_panel) = Some(Box::new(ScrollPanel::new(self.theme)));
         self.scroll_viewport = Some(scroll_viewport_builder([
             pos.x as f32 / scale,
@@ -3613,7 +4524,13 @@ impl CuterApp {
     /// 结束采集（无论完成还是取消都要先停掉线程）。
     fn stop_scroll(&mut self) {
         if let Some(stop) = self.scroll_stop.take() {
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
+        }
+        if let Some(worker) = self.scroll_worker.take() {
+            worker.thread().unpark();
+            if worker.join().is_err() {
+                log::warn!("滚动截屏采集线程异常退出");
+            }
         }
         self.scroll_session = None;
         *lock(&self.scroll_panel) = None;
@@ -3693,7 +4610,12 @@ impl CuterApp {
                     canvas.size().w,
                     canvas.size().h
                 );
-                self.set_status(fill!(tr!("滚动截屏完成：{} 帧，{}×{}"), frames, canvas.size().w, canvas.size().h));
+                self.set_status(fill!(
+                    tr!("滚动截屏完成：{} 帧，{}×{}"),
+                    frames,
+                    canvas.size().w,
+                    canvas.size().h
+                ));
                 self.deliver(canvas, origin, mode);
             }
         }
@@ -3751,7 +4673,11 @@ impl CuterApp {
         );
 
         // 右侧三个按钮：先收交互结果、再画，避免同时借用 ui 与 painter
-        let kinds = [TitleButton::Minimize, TitleButton::Maximize, TitleButton::Close];
+        let kinds = [
+            TitleButton::Minimize,
+            TitleButton::Maximize,
+            TitleButton::Close,
+        ];
         let count = kinds.len();
         let mut rects = Vec::with_capacity(count);
         let mut responses = Vec::with_capacity(count);
@@ -3787,7 +4713,9 @@ impl CuterApp {
             paint_title_button_glyph(&painter, *rect, kind, color);
             if response.clicked() {
                 match kind {
-                    TitleButton::Minimize => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+                    TitleButton::Minimize => {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true))
+                    }
                     TitleButton::Maximize => {
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                     }
@@ -3830,13 +4758,34 @@ impl CuterApp {
                 egui::ResizeDirection::NorthWest,
                 egui::CursorIcon::ResizeNwSe,
             ),
-            (_, true, true, _) => (egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw),
-            (true, _, _, true) => (egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw),
-            (_, true, _, true) => (egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe),
-            (true, _, _, _) => (egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal),
-            (_, true, _, _) => (egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal),
-            (_, _, true, _) => (egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical),
-            (_, _, _, true) => (egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical),
+            (_, true, true, _) => (
+                egui::ResizeDirection::NorthEast,
+                egui::CursorIcon::ResizeNeSw,
+            ),
+            (true, _, _, true) => (
+                egui::ResizeDirection::SouthWest,
+                egui::CursorIcon::ResizeNeSw,
+            ),
+            (_, true, _, true) => (
+                egui::ResizeDirection::SouthEast,
+                egui::CursorIcon::ResizeNwSe,
+            ),
+            (true, _, _, _) => (
+                egui::ResizeDirection::West,
+                egui::CursorIcon::ResizeHorizontal,
+            ),
+            (_, true, _, _) => (
+                egui::ResizeDirection::East,
+                egui::CursorIcon::ResizeHorizontal,
+            ),
+            (_, _, true, _) => (
+                egui::ResizeDirection::North,
+                egui::CursorIcon::ResizeVertical,
+            ),
+            (_, _, _, true) => (
+                egui::ResizeDirection::South,
+                egui::CursorIcon::ResizeVertical,
+            ),
             _ => return,
         };
         ctx.set_cursor_icon(cursor);
@@ -3852,6 +4801,7 @@ impl CuterApp {
         // 顶栏按钮用中性底色，只有主操作（框选截图）用强调色——
         // 一排名词按钮全蓝会非常吵（实测）。
         let bar_visuals = settings_visuals(ui, &self.theme);
+        let actual_backend_name = self.effective_capture_backend_name();
 
         // 所有控件统一高矮胖瘦。egui 的 singleline `TextEdit` 高度、`ComboBox`
         // 按钮高度都取 `interact_size.y`，所以一处设置就把输入框和下拉框拉齐了；
@@ -3875,10 +4825,8 @@ impl CuterApp {
         // （实测：导航项跑到内容卡片上面去了）。
         // 标题栏之后剩下的客户区（用光标位置而不是 `max_rect`，后者还含标题栏那 36px）
         let panel = egui::Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
-        let sidebar = egui::Rect::from_min_max(
-            panel.min,
-            egui::pos2(panel.left() + 200.0, panel.bottom()),
-        );
+        let sidebar =
+            egui::Rect::from_min_max(panel.min, egui::pos2(panel.left() + 200.0, panel.bottom()));
         ui.painter()
             .rect_filled(sidebar, egui::CornerRadius::ZERO, self.theme.surface_sunken);
 
@@ -3908,8 +4856,14 @@ impl CuterApp {
                                     );
                                     ui.add_space(2.0);
                                 }
-                                if nav_row(ui, &self.theme, page, page.label(), self.settings_page == page)
-                                    .clicked()
+                                if nav_row(
+                                    ui,
+                                    &self.theme,
+                                    page,
+                                    page.label(),
+                                    self.settings_page == page,
+                                )
+                                .clicked()
                                 {
                                     self.settings_page = page;
                                 }
@@ -3920,7 +4874,7 @@ impl CuterApp {
                                 egui::RichText::new(fill!(
                                     tr!("v{} · {}"),
                                     cuter_core::VERSION,
-                                    capture_backend_name()
+                                    actual_backend_name
                                 ))
                                 .size(10.0)
                                 .color(self.theme.on_surface_faint),
@@ -3934,159 +4888,177 @@ impl CuterApp {
                 // 右边距：侧栏那边留了 16 px，内容列右边也得留同样的 16 px。
                 // 以前这里是零边距，卡片和主按钮直接贴着窗口边（用户："左边有边距右边舍不得给么"）。
                 ui.set_max_width((ui.available_width() - 16.0).max(320.0));
-                ui.add_space(16.0);        // ---- 头部：页面标题 + 一句说明 + 一个主操作 + 溢出菜单 ----
-        //
-        // 设计系统 v1 的取舍：**一屏一个主操作**。这里原来横铺七个按钮（框选/当前显示器/
-        // 整个桌面/滚动截屏/贴图剪贴板/截图历史/退出），既和标题抢同一行，也让人不知道该按哪个。
-        // 现在只留主操作「开始截图」，其余全部收进 ⋯ 菜单。
-        ui.scope(|ui| {
-            ui.set_visuals(bar_visuals.clone());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new(self.settings_page.label())
-                            .size(20.0)
-                            .color(self.theme.on_surface),
-                    );
-                    ui.label(
-                        egui::RichText::new(page_description(self.settings_page))
-                            .size(12.0)
-                            .color(self.theme.on_surface_dim),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // 一体式分裂按钮：左半「开始截图」，右半「▾」开同一份菜单。
-                    //
-                    // 以前是两个独立控件（蓝色按钮 + 一个透明底的 ⋯ 方块），中间还有
-                    // 间隙，看着像"按钮旁边挂了个不明方块"（用户截图指出）。截图文具的
-                    // 惯例是把它做成一个圆角矩形、左右两半、中间一条细线。
-                    let more_width = 28.0;
-                    let bar = egui::Vec2::new(96.0 + more_width, 32.0);
-                    let (rect, _) = ui.allocate_exact_size(bar, egui::Sense::hover());
-                    let divider = rect.right() - more_width;
-                    let left_rect =
-                        egui::Rect::from_min_max(rect.min, egui::pos2(divider, rect.max.y));
-                    let right_rect =
-                        egui::Rect::from_min_max(egui::pos2(divider, rect.min.y), rect.max);
-                    let left = ui
-                        .interact(left_rect, ui.id().with("capture-primary"), egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let right = ui
-                        .interact(right_rect, ui.id().with("capture-more"), egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                ui.add_space(16.0); // ---- 头部：页面标题 + 一句说明 + 一个主操作 + 溢出菜单 ----
+                //
+                // 设计系统 v1 的取舍：**一屏一个主操作**。这里原来横铺七个按钮（框选/当前显示器/
+                // 整个桌面/滚动截屏/贴图剪贴板/截图历史/退出），既和标题抢同一行，也让人不知道该按哪个。
+                // 现在只留主操作「开始截图」，其余全部收进 ⋯ 菜单。
+                ui.scope(|ui| {
+                    ui.set_visuals(bar_visuals.clone());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(self.settings_page.label())
+                                    .size(20.0)
+                                    .color(self.theme.on_surface),
+                            );
+                            ui.label(
+                                egui::RichText::new(page_description(self.settings_page))
+                                    .size(12.0)
+                                    .color(self.theme.on_surface_dim),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // 一体式分裂按钮：左半「开始截图」，右半「▾」开同一份菜单。
+                            //
+                            // 以前是两个独立控件（蓝色按钮 + 一个透明底的 ⋯ 方块），中间还有
+                            // 间隙，看着像"按钮旁边挂了个不明方块"（用户截图指出）。截图文具的
+                            // 惯例是把它做成一个圆角矩形、左右两半、中间一条细线。
+                            let more_width = 28.0;
+                            let bar = egui::Vec2::new(96.0 + more_width, 32.0);
+                            let (rect, _) = ui.allocate_exact_size(bar, egui::Sense::hover());
+                            let divider = rect.right() - more_width;
+                            let left_rect =
+                                egui::Rect::from_min_max(rect.min, egui::pos2(divider, rect.max.y));
+                            let right_rect =
+                                egui::Rect::from_min_max(egui::pos2(divider, rect.min.y), rect.max);
+                            let left = ui
+                                .interact(
+                                    left_rect,
+                                    ui.id().with("capture-primary"),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let right = ui
+                                .interact(
+                                    right_rect,
+                                    ui.id().with("capture-more"),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
 
-                    let outer = egui::CornerRadius::same(8);
-                    ui.painter().rect_filled(rect, outer, self.theme.accent);
-                    let half = |right_side: bool| {
-                        if right_side {
-                            egui::CornerRadius {
-                                nw: 0,
-                                sw: 0,
-                                ne: 8,
-                                se: 8,
-                            }
-                        } else {
-                            egui::CornerRadius {
-                                nw: 8,
-                                sw: 8,
-                                ne: 0,
-                                se: 0,
-                            }
-                        }
-                    };
-                    if left.hovered() {
-                        ui.painter()
-                            .rect_filled(left_rect, half(false), self.theme.accent_hover);
-                    }
-                    if right.hovered() {
-                        ui.painter()
-                            .rect_filled(right_rect, half(true), self.theme.accent_hover);
-                    }
-                    // 中间那条细线：两半同色时它是唯一的"这是两个热区"的暗示。
-                    ui.painter().vline(
-                        divider,
-                        (rect.top() + 7.0)..=(rect.bottom() - 7.0),
-                        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(40)),
-                    );
-                    ui.painter().text(
-                        left_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        tr!("开始截图"),
-                        egui::FontId::proportional(12.0),
-                        egui::Color32::WHITE,
-                    );
-                    // 箭头自己画：`▾`（U+25BE）不在微软雅黑里，用文字画出来是一个方框
-                    // （截图验证过）。两条线段组成 V 形，任何字体、任何 DPI 都稳。
-                    let center = right_rect.center();
-                    let caret = egui::Stroke::new(1.6, egui::Color32::WHITE);
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(center.x - 4.0, center.y - 2.0),
-                            egui::pos2(center.x, center.y + 2.0),
-                        ],
-                        caret,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(center.x, center.y + 2.0),
-                            egui::pos2(center.x + 4.0, center.y - 2.0),
-                        ],
-                        caret,
-                    );
-                    if left.clicked() {
-                        self.begin_request(CaptureRequest::Region);
-                    }
-                    // 右半开的是同一份菜单（原来挂在 ⋯ 上，2026-10-20 起改成 ▾）。
-                    egui::Popup::menu(&right).show(|ui| {
-                        ui.set_min_width(150.0);
-                        if ui.button(tr!("当前显示器")).clicked() {
-                            self.begin_request(CaptureRequest::Monitor);
-                            ui.close();
-                        }
-                        if ui.button(tr!("整个桌面")).clicked() {
-                            self.begin_request(CaptureRequest::Desktop);
-                            ui.close();
-                        }
-                        if ui.button(tr!("滚动截屏")).clicked() {
-                            self.request_scroll(ctx);
-                            ui.close();
-                        }
-                        if ui.button(tr!("贴图剪贴板")).clicked() {
-                            match desktop::paste_image() {
-                                Ok(frame) => {
-                                    self.open_pin(ctx, frame, cuter_core::geom::Point::new(120, 120));
+                            let outer = egui::CornerRadius::same(8);
+                            ui.painter().rect_filled(rect, outer, self.theme.accent);
+                            let half = |right_side: bool| {
+                                if right_side {
+                                    egui::CornerRadius {
+                                        nw: 0,
+                                        sw: 0,
+                                        ne: 8,
+                                        se: 8,
+                                    }
+                                } else {
+                                    egui::CornerRadius {
+                                        nw: 8,
+                                        sw: 8,
+                                        ne: 0,
+                                        se: 0,
+                                    }
                                 }
-                                Err(err) => self.set_status(err),
+                            };
+                            if left.hovered() {
+                                ui.painter().rect_filled(
+                                    left_rect,
+                                    half(false),
+                                    self.theme.accent_hover,
+                                );
                             }
-                            ui.close();
-                        }
-                        if ui.button(tr!("截图历史")).clicked() {
-                            self.open_history(ctx);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button(tr!("退出 Cuter")).clicked() {
-                            self.quit = true;
-                            ui.close();
-                        }
+                            if right.hovered() {
+                                ui.painter().rect_filled(
+                                    right_rect,
+                                    half(true),
+                                    self.theme.accent_hover,
+                                );
+                            }
+                            // 中间那条细线：两半同色时它是唯一的"这是两个热区"的暗示。
+                            ui.painter().vline(
+                                divider,
+                                (rect.top() + 7.0)..=(rect.bottom() - 7.0),
+                                egui::Stroke::new(1.0, egui::Color32::from_white_alpha(40)),
+                            );
+                            ui.painter().text(
+                                left_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                tr!("开始截图"),
+                                egui::FontId::proportional(12.0),
+                                egui::Color32::WHITE,
+                            );
+                            // 箭头自己画：`▾`（U+25BE）不在微软雅黑里，用文字画出来是一个方框
+                            // （截图验证过）。两条线段组成 V 形，任何字体、任何 DPI 都稳。
+                            let center = right_rect.center();
+                            let caret = egui::Stroke::new(1.6, egui::Color32::WHITE);
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(center.x - 4.0, center.y - 2.0),
+                                    egui::pos2(center.x, center.y + 2.0),
+                                ],
+                                caret,
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(center.x, center.y + 2.0),
+                                    egui::pos2(center.x + 4.0, center.y - 2.0),
+                                ],
+                                caret,
+                            );
+                            if left.clicked() {
+                                self.begin_request(CaptureRequest::Region);
+                            }
+                            // 右半开的是同一份菜单（原来挂在 ⋯ 上，2026-10-20 起改成 ▾）。
+                            egui::Popup::menu(&right).show(|ui| {
+                                ui.set_min_width(150.0);
+                                if ui.button(tr!("当前显示器")).clicked() {
+                                    self.begin_request(CaptureRequest::Monitor);
+                                    ui.close();
+                                }
+                                if ui.button(tr!("整个桌面")).clicked() {
+                                    self.begin_request(CaptureRequest::Desktop);
+                                    ui.close();
+                                }
+                                if ui.button(tr!("滚动截屏")).clicked() {
+                                    self.request_scroll(ctx);
+                                    ui.close();
+                                }
+                                if ui.button(tr!("贴图剪贴板")).clicked() {
+                                    match desktop::paste_image() {
+                                        Ok(frame) => {
+                                            self.open_pin(
+                                                ctx,
+                                                frame,
+                                                cuter_core::geom::Point::new(120, 120),
+                                            );
+                                        }
+                                        Err(err) => self.set_status(err),
+                                    }
+                                    ui.close();
+                                }
+                                if ui.button(tr!("截图历史")).clicked() {
+                                    self.open_history(ctx);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button(tr!("退出 Cuter")).clicked() {
+                                    self.quit = true;
+                                    ui.close();
+                                }
+                            });
+                        });
                     });
                 });
-            });
-        });
 
-        // 状态行在内容列**底栏**（稿子如此）：以前就贴在标题下面，
-        // 每次启动那句"Cuter 一直在后台运行"都挤在标题和卡片之间，看着像标题的一部分。
-        let show_status = self.status_frames > 0;
-        if show_status {
-            self.status_frames = self.status_frames.saturating_sub(1);
-        }
+                // 状态行在内容列**底栏**（稿子如此）：以前就贴在标题下面，
+                // 每次启动那句"Cuter 一直在后台运行"都挤在标题和卡片之间，看着像标题的一部分。
+                let show_status = self.status_frames > 0;
+                if show_status {
+                    self.status_frames = self.status_frames.saturating_sub(1);
+                }
 
-        // ---- 左侧分类导航 + 右侧卡片 ----
-        //
-        // 用 `horizontal_top` 手搭两栏，而不是 `SidePanel::show_inside`：
-        // 后者在这个 egui 版本里已经改过名字（`show_inside` → `show`），
-        // 而这里只需要"一个固定宽度的左栏 + 剩下的内容区"，手搭更稳。
+                // ---- 左侧分类导航 + 右侧卡片 ----
+                //
+                // 用 `horizontal_top` 手搭两栏，而不是 `SidePanel::show_inside`：
+                // 后者在这个 egui 版本里已经改过名字（`show_inside` → `show`），
+                // 而这里只需要"一个固定宽度的左栏 + 剩下的内容区"，手搭更稳。
                 ui.add_space(8.0);
                 let footer = if self.status_frames > 0 { 26.0 } else { 0.0 };
                 egui::ScrollArea::vertical()
@@ -4188,7 +5160,10 @@ impl CuterApp {
                 if manifest.version == self.config.general.skipped_version {
                     // 用户说过"这个版本我不想看到"：仍然记下结果（「关于」页要能取消跳过），
                     // 但不再往状态栏上推。
-                    log::info!("[update] skip-hit 版本 {} 已在跳过名单里，不提示", manifest.version);
+                    log::info!(
+                        "[update] skip-hit 版本 {} 已在跳过名单里，不提示",
+                        manifest.version
+                    );
                     self.set_status(fill!(
                         tr!("新版本 {} 已跳过（到「设置 → 关于」可以取消）"),
                         manifest.version
@@ -4215,10 +5190,7 @@ impl CuterApp {
         }
         // 只有"真的问到了服务端"才算查过：失败不写时间戳，否则一次断网就能让
         // 用户二十四小时内都不再检查了（`last_update_check` 是启动节流的依据）。
-        let reached = matches!(
-            outcome,
-            UpdateOutcome::Newer(_) | UpdateOutcome::Current(_)
-        );
+        let reached = matches!(outcome, UpdateOutcome::Newer(_) | UpdateOutcome::Current(_));
         self.update_report = Some(outcome);
         if reached {
             self.config.general.last_update_check = now_unix();
@@ -4262,12 +5234,18 @@ impl CuterApp {
                     );
                 },
             );
-            settings_row(ui, &theme, tr!("许可"), tr!("GPL-3.0-or-later"), |ui| {
-                ui.label(
-                    egui::RichText::new(tr!("GNU GPL v3 或更新"))
-                        .color(theme.on_surface_faint),
-                );
-            });
+            settings_row(
+                ui,
+                &theme,
+                tr!("许可"),
+                tr!("LicenseRef-MITNC-1.0"),
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(tr!("MITNC-1.0 · 源码可用（非 OSI 开源）"))
+                            .color(theme.on_surface_faint),
+                    );
+                },
+            );
             settings_row(
                 ui,
                 &theme,
@@ -4323,10 +5301,7 @@ impl CuterApp {
                 let (text, color) = match &self.update_report {
                     _ if waiting => (tr!("正在检查…").to_owned(), theme.on_surface_dim),
                     Some(UpdateOutcome::Newer(manifest)) if skipped => (
-                        fill!(
-                            tr!("新版本 {}（已跳过，不再提示）"),
-                            manifest.version
-                        ),
+                        fill!(tr!("新版本 {}（已跳过，不再提示）"), manifest.version),
                         theme.on_surface_dim,
                     ),
                     Some(UpdateOutcome::Newer(manifest)) => (
@@ -4351,8 +5326,7 @@ impl CuterApp {
             if let Some(UpdateOutcome::Newer(manifest)) = &self.update_report {
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
-                    if !manifest.url.trim().is_empty()
-                        && ui.button(tr!("打开下载页")).clicked()
+                    if !manifest.url.trim().is_empty() && ui.button(tr!("打开下载页")).clicked()
                     {
                         open_url = Some(manifest.url.clone());
                     }
@@ -4461,9 +5435,19 @@ impl CuterApp {
                 tr!("语言"),
                 tr!("「跟随系统」按 Windows 显示语言决定"),
                 |ui| {
-                    picked_language = settings_select(ui, &theme, "general-language", current, &options, |value| {
-                        value.map_or_else(|| tr!("跟随系统").to_owned(), |l| l.label().to_owned())
-                    });
+                    picked_language = settings_select(
+                        ui,
+                        &theme,
+                        "general-language",
+                        current,
+                        &options,
+                        |value| {
+                            value.map_or_else(
+                                || tr!("跟随系统").to_owned(),
+                                |l| l.label().to_owned(),
+                            )
+                        },
+                    );
                 },
             );
             if let Some(picked) = picked_language {
@@ -4481,7 +5465,10 @@ impl CuterApp {
             let themes = [
                 (cuter_core::config::ThemeKind::Auto, tr!("跟随系统")),
                 (cuter_core::config::ThemeKind::Dark, tr!("曜夜紫（深色）")),
-                (cuter_core::config::ThemeKind::Light, tr!("薄荷奶白（浅色）")),
+                (
+                    cuter_core::config::ThemeKind::Light,
+                    tr!("薄荷奶白（浅色）"),
+                ),
             ];
             let mut picked_theme = None;
             settings_row(
@@ -4490,13 +5477,20 @@ impl CuterApp {
                 tr!("主题"),
                 tr!("配色与图标皮肤一起换"),
                 |ui| {
-                    picked_theme = settings_select(ui, &theme, "general-theme", self.config.general.theme, &themes, |kind| {
-                        match kind {
+                    picked_theme = settings_select(
+                        ui,
+                        &theme,
+                        "general-theme",
+                        self.config.general.theme,
+                        &themes,
+                        |kind| match kind {
                             cuter_core::config::ThemeKind::Auto => tr!("跟随系统").to_owned(),
                             cuter_core::config::ThemeKind::Dark => tr!("曜夜紫（深色）").to_owned(),
-                            cuter_core::config::ThemeKind::Light => tr!("薄荷奶白（浅色）").to_owned(),
-                        }
-                    });
+                            cuter_core::config::ThemeKind::Light => {
+                                tr!("薄荷奶白（浅色）").to_owned()
+                            }
+                        },
+                    );
                 },
             );
             if let Some(kind) = picked_theme {
@@ -4603,33 +5597,22 @@ impl CuterApp {
             );
             ui.add_space(6.0);
             let mut changed = false;
-            for key in [
-                "capture",
-                "capture_monitor",
-                "capture_desktop",
-                "scroll_capture",
-                "pin_from_clipboard",
-                "ocr",
-                "ocr_clipboard",
-            ] {
-                let (label, hint) = match key {
-                    "capture" => (tr!("框选截图"), tr!("最常用：框一块区域，回车保存")),
-                    "capture_monitor" => (tr!("截取当前显示器"), tr!("抓下鼠标所在的那块屏幕")),
-                    "capture_desktop" => (
-                        tr!("截取整个桌面"),
-                        tr!("多显示器时把所有屏幕拼成一张"),
-                    ),
-                    "scroll_capture" => (
-                        tr!("滚动截屏"),
-                        tr!("框选后回车开始滚；长内容才用得上"),
-                    ),
-                    "pin_from_clipboard" => (
-                        tr!("贴图（剪贴板）"),
-                        tr!("把剪贴板里的图贴到屏幕上"),
-                    ),
-                    "ocr" => (tr!("识别文字"), tr!("框选一块区域，取出里面的文字")),
-                    "ocr_clipboard" => (tr!("贴图并识别"), tr!("先贴图，再对这张贴图取字")),
-                    _ => continue,
+            // 必须遍历 `HotkeyCommand::ALL`：以前这里硬编码了 7 条，漏掉了
+            // `toggle_pins` / `next_pin_group`，它们已注册、也出现在关于页的速查里，
+            // 却在设置里既看不到也改不了。
+            for command in HotkeyCommand::ALL {
+                let key = command.key();
+                let label = cuter_ui::i18n::tr(command.label());
+                let hint = match command {
+                    HotkeyCommand::Capture => tr!("最常用：框一块区域，回车保存"),
+                    HotkeyCommand::CaptureMonitor => tr!("抓下鼠标所在的那块屏幕"),
+                    HotkeyCommand::CaptureDesktop => tr!("多显示器时把所有屏幕拼成一张"),
+                    HotkeyCommand::ScrollCapture => tr!("框选后回车开始滚；长内容才用得上"),
+                    HotkeyCommand::PinFromClipboard => tr!("把剪贴板里的图贴到屏幕上"),
+                    HotkeyCommand::Ocr => tr!("框选一块区域，取出里面的文字"),
+                    HotkeyCommand::OcrClipboard => tr!("先贴图，再对这张贴图取字"),
+                    HotkeyCommand::TogglePins => tr!("隐藏/显示所有贴图"),
+                    HotkeyCommand::NextPinGroup => tr!("切换到下一个贴图组"),
                 };
                 let Some(entry) = self
                     .hotkey_buffer
@@ -4745,7 +5728,12 @@ impl CuterApp {
                         &theme,
                         "format",
                         self.config.save.format.as_str(),
-                        &[("png", "png"), ("jpg", "jpg"), ("webp", "webp"), ("bmp", "bmp")],
+                        &[
+                            ("png", "png"),
+                            ("jpg", "jpg"),
+                            ("webp", "webp"),
+                            ("bmp", "bmp"),
+                        ],
                         |value| value.to_owned(),
                     ) {
                         self.config.save.format = next.to_owned();
@@ -4820,6 +5808,7 @@ impl CuterApp {
 
     fn section_capture(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
+        let actual_backend_name = self.effective_capture_backend_name();
         settings_card(ui, &theme, tr!("截图"), |ui| {
             let mut changed = false;
             ui.add_space(4.0);
@@ -4851,8 +5840,24 @@ impl CuterApp {
                 },
             );
             if let Some(backend) = picked_backend {
+                let previous = self.config.capture.backend;
                 self.config.capture.backend = backend;
                 changed = true;
+                if backend == cuter_core::capture::CaptureBackend::Dxgi
+                    && previous != backend
+                    && !self.dxgi_started
+                {
+                    // 运行中从 GDI 切到 DXGI：立即在后台预热（约 1.7 s），
+                    // 就绪前截图继续走 GDI 回退，就绪后 with_capture_backend 自动采用。
+                    self.dxgi_started = true;
+                    log::info!("捕获后端切换为 DXGI：开始在后台初始化桌面复制");
+                    spawn_dxgi_backend(Arc::clone(&self.dxgi_backend), ui.ctx().clone());
+                } else if backend != previous {
+                    log::info!(
+                        "捕获后端切换为 {:?}：后续抓取按当前配置选择（with_capture_backend）",
+                        backend
+                    );
+                }
             }
 
             changed |= settings_switch_row(
@@ -4927,9 +5932,12 @@ impl CuterApp {
 
             ui.add_space(2.0);
             ui.label(
-                egui::RichText::new(fill!(tr!("当前实际在用：{}（不可用时自动回退 GDI）"), capture_backend_name()))
-                    .size(11.0)
-                    .color(theme.on_surface_dim),
+                egui::RichText::new(fill!(
+                    tr!("当前实际在用：{}（不可用时自动回退 GDI）"),
+                    actual_backend_name
+                ))
+                .size(11.0)
+                .color(theme.on_surface_dim),
             );
             if changed {
                 self.persist_config();
@@ -5134,8 +6142,8 @@ impl CuterApp {
             );
             ui.label(
                 egui::RichText::new(tr!("只影响之后新开的贴图。"))
-                .size(11.0)
-                .color(self.theme.on_surface_dim),
+                    .size(11.0)
+                    .color(self.theme.on_surface_dim),
             );
             if changed {
                 self.config.sanitize();
@@ -5190,12 +6198,24 @@ impl CuterApp {
                 },
             );
             ui.label(
-                egui::RichText::new(tr!("几套互不干扰的贴图，切一下整体换掉；只改可见性，切回去东西都还在。"))
+                egui::RichText::new(tr!(
+                    "几套互不干扰的贴图，切一下整体换掉；只改可见性，切回去东西都还在。"
+                ))
                 .size(11.0)
                 .color(self.theme.on_surface_dim),
             );
             if changed {
+                // 分组数量调小后，sanitize 会把 config.pin.active_group 夹到新范围内。
+                // self.pin_group 必须同步，否则当前组号越界，pin_should_show 会让
+                // 所有贴图（包括仍合法的低编号组）全部隐藏。
+                let before = self.pin_group;
+                self.remember_pin_geometries(ui.ctx());
                 self.config.sanitize();
+                self.pin_group = self.config.pin.active_group;
+                if self.pin_group != before {
+                    self.release_hidden_pin_textures(ui.ctx());
+                    ui.ctx().request_repaint();
+                }
                 self.persist_config();
             }
         });
@@ -5238,20 +6258,18 @@ impl CuterApp {
             match self.config.ocr.engine {
                 cuter_core::config::OcrEngine::Builtin => {
                     ui.label(
-                        egui::RichText::new(
-                            tr!("语言取决于系统里装了哪些 OCR 语言组件（见下方列表）。"),
-                        )
+                        egui::RichText::new(tr!(
+                            "语言取决于系统里装了哪些 OCR 语言组件（见下方列表）。"
+                        ))
                         .size(11.0)
                         .color(self.theme.on_surface_dim),
                     );
                 }
                 cuter_core::config::OcrEngine::Disabled => {
                     ui.label(
-                        egui::RichText::new(
-                            tr!("识别功能已关闭；遮罩里按 Ctrl+O 会提示未启用。"),
-                        )
-                        .size(11.0)
-                        .color(self.theme.on_surface_dim),
+                        egui::RichText::new(tr!("识别功能已关闭；遮罩里按 Ctrl+O 会提示未启用。"))
+                            .size(11.0)
+                            .color(self.theme.on_surface_dim),
                     );
                 }
                 cuter_core::config::OcrEngine::Http => {
@@ -5259,7 +6277,9 @@ impl CuterApp {
                         ui,
                         &theme,
                         tr!("接口地址"),
-                        tr!("把框选的图 POST 到这里：multipart 的 image 字段，内容是 PNG 的 base64"),
+                        tr!(
+                            "把框选的图 POST 到这里：multipart 的 image 字段，内容是 PNG 的 base64"
+                        ),
                         |ui| {
                             let edit = ui.add(
                                 egui::TextEdit::singleline(&mut self.config.ocr.http_endpoint)
@@ -5346,19 +6366,20 @@ impl CuterApp {
                     );
                 } else {
                     ui.label(
-                        egui::RichText::new(fill!(tr!("系统可用的 OCR 语言：{}"), languages.join("、")))
-                            .size(11.0)
-                            .color(self.theme.on_surface_dim),
+                        egui::RichText::new(fill!(
+                            tr!("系统可用的 OCR 语言：{}"),
+                            languages.join("、")
+                        ))
+                        .size(11.0)
+                        .color(self.theme.on_surface_dim),
                     );
                 }
             }
 
             ui.label(
-                egui::RichText::new(
-                    tr!("框选后按 Ctrl+O 识别。"),
-                )
-                .size(11.0)
-                .color(self.theme.on_surface_dim),
+                egui::RichText::new(tr!("框选后按 Ctrl+O 识别。"))
+                    .size(11.0)
+                    .color(self.theme.on_surface_dim),
             );
 
             if changed {
@@ -5434,7 +6455,9 @@ impl CuterApp {
                 },
             );
             ui.label(
-                egui::RichText::new(tr!("超出「最大搜索位移」的那一帧会被判为「没识别出滚动」，继续滚动即可。"))
+                egui::RichText::new(tr!(
+                    "超出「最大搜索位移」的那一帧会被判为「没识别出滚动」，继续滚动即可。"
+                ))
                 .size(11.0)
                 .color(self.theme.on_surface_dim),
             );
@@ -5499,7 +6522,11 @@ impl CuterApp {
                 ui,
                 &theme,
                 tr!("当前占用"),
-                &fill!(tr!("{} 张，共 {}"), count, cuter_core::history::human_bytes(total)),
+                &fill!(
+                    tr!("{} 张，共 {}"),
+                    count,
+                    cuter_core::history::human_bytes(total)
+                ),
                 |ui| {
                     if ui.button(tr!("打开历史面板")).clicked() {
                         self.open_history(ctx);
@@ -5534,6 +6561,13 @@ impl CuterApp {
             if changed {
                 self.config.history.clamp();
                 self.persist_config();
+                // 调低张数或重新打开历史时立即收敛磁盘上的旧图；关闭历史时仍保留
+                // 旧记录供随时查看/清空（面板与设置里都有明确的清空入口）。
+                if self.config.history.enabled()
+                    && let Err(err) = lock(&self.history).apply_limit(self.config.history.limit)
+                {
+                    log::warn!("应用历史保留上限失败：{err}");
+                }
             }
         });
     }
@@ -5578,7 +6612,16 @@ impl CuterApp {
             match &self.font {
                 Some(font) => {
                     ui.label(
-                        egui::RichText::new(fill!(tr!("当前：{}（{}）{}"), font.name, font.path.display(), if font.has_cjk { "" } else { tr!(" · 不含中文") }))
+                        egui::RichText::new(fill!(
+                            tr!("当前：{}（{}）{}"),
+                            font.name,
+                            font.path.display(),
+                            if font.has_cjk {
+                                ""
+                            } else {
+                                tr!(" · 不含中文")
+                            }
+                        ))
                         .size(11.0)
                         .color(self.theme.on_surface_dim),
                     );
@@ -5593,8 +6636,8 @@ impl CuterApp {
             }
             ui.label(
                 egui::RichText::new(tr!("换完之后点「重新探测」立刻生效。"))
-                .size(11.0)
-                .color(self.theme.on_surface_dim),
+                    .size(11.0)
+                    .color(self.theme.on_surface_dim),
             );
             if changed {
                 self.persist_config();
@@ -5604,6 +6647,7 @@ impl CuterApp {
 
     fn section_diagnostics(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
+        let actual_backend_name = self.effective_capture_backend_name();
         settings_card(ui, &theme, tr!("运行状态"), |ui| {
             match desktop_capture() {
                 Ok(backend) => {
@@ -5614,7 +6658,7 @@ impl CuterApp {
                         tr!("实际在用的那套；DXGI 不可用时自动回退 GDI"),
                         |ui| {
                             ui.label(
-                                egui::RichText::new(backend.backend_name())
+                                egui::RichText::new(actual_backend_name)
                                     .size(12.0)
                                     .color(theme.on_surface),
                             );
@@ -5650,8 +6694,7 @@ impl CuterApp {
                             );
                             let scales: Vec<f32> =
                                 monitors.iter().map(|m| m.scale_factor).collect();
-                            let mixed =
-                                scales.iter().any(|s| (s - scales[0]).abs() > 1e-3);
+                            let mixed = scales.iter().any(|s| (s - scales[0]).abs() > 1e-3);
                             for monitor in &monitors {
                                 settings_row(
                                     ui,
@@ -5679,7 +6722,9 @@ impl CuterApp {
                                     ui,
                                     &theme,
                                     tr!("缩放率不一致"),
-                                    tr!("全屏遮罩跨屏时 Windows 会强制调整窗口尺寸，请改用「当前显示器」截图。"),
+                                    tr!(
+                                        "全屏遮罩跨屏时 Windows 会强制调整窗口尺寸，请改用「当前显示器」截图。"
+                                    ),
                                     |_ui| {},
                                 );
                             }
@@ -5802,6 +6847,9 @@ impl CuterApp {
 
     fn persist_config(&mut self) {
         self.config.sanitize();
+        // `config.pin.active_group` 是权威值：sanitize 可能把越界的组号夹回去，
+        // 运行时的 self.pin_group 必须立刻跟上，不能等到下次切组才恢复。
+        self.pin_group = self.config.pin.active_group;
         if let Err(err) = self.config.save() {
             log::warn!("保存配置失败：{err}");
             self.set_status(fill!(tr!("保存配置失败：{}"), err));
@@ -5852,9 +6900,28 @@ impl CuterApp {
 
     /// 收下贴图窗口里「识别文字」排进来的图片。
     fn drain_pin_ocr(&mut self, ctx: &Context) {
-        let frames: Vec<Frame> = std::mem::take(&mut lock(&self.pin_ocr_requests));
-        if let Some(frame) = frames.into_iter().next() {
-            self.start_ocr(ctx, frame);
+        loop {
+            // 上一次识别还没结束：请求留在队列里，完成后（poll_ocr 清 busy）
+            // 下一次 drain 会继续启动，不能像以前那样 take 后只取第一条、其余丢弃。
+            if self.ocr_busy {
+                break;
+            }
+            let next = {
+                let mut queue = lock(&self.pin_ocr_requests);
+                if queue.is_empty() {
+                    None
+                } else {
+                    Some(queue.remove(0))
+                }
+            };
+            let Some((pin, frame)) = next else {
+                break;
+            };
+            if let Err(message) = self.start_ocr(ctx, frame) {
+                // 引擎关闭 / 在线地址为空等“永久性拒绝”：请求已经弹出，必须把原因
+                // 回传到原来那张贴图上，不能让它一直显示“正在识别文字…”。
+                lock(&pin).toast(ctx, fill!(tr!("{}失败：{}"), tr!("识别文字"), message));
+            }
         }
     }
 
@@ -5878,12 +6945,12 @@ impl CuterApp {
             match request {
                 Activation::Show => {
                     // 用户点名要窗口了，先取消"启动即隐藏"，再显示并抢焦点
-                    self.start_hidden_frames = None;
-                    self.set_control_visible(ctx, true);
-                    // 最小化状态下也要能叫回来：先取消最小化再要焦点
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.show_settings_window(ctx, None);
                     self.set_status(tr!("Cuter 一直在后台运行，这就是它的设置窗口"));
+                }
+                Activation::About => {
+                    // 第二个实例的 `--about`：打开设置并停在「关于」页（更新检查那一栏）。
+                    self.show_settings_window(ctx, Some(SettingsPage::About));
                 }
                 Activation::Capture => {
                     self.begin_request(CaptureRequest::Region);
@@ -5918,7 +6985,9 @@ impl CuterApp {
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         self.set_control_visible(ctx, false);
-        self.set_status(tr!("已退到托盘，仍在后台运行（Alt+C 截图、点托盘图标打开设置）"));
+        self.set_status(tr!(
+            "已退到托盘，仍在后台运行（Alt+C 截图、点托盘图标打开设置）"
+        ));
     }
 }
 
@@ -5935,6 +7004,24 @@ enum PendingCapture {
         deadline: Instant,
         hidden_at: Option<Instant>,
     },
+}
+
+/// 截图请求采用“最后一次请求生效”策略：新请求必须丢弃上一请求遗留的
+/// 延迟/隐藏计时，由 `advance_request` 按新请求重新开始。返回是否真的丢弃了旧状态。
+fn reset_pending_for_new_request(pending: &mut Option<PendingCapture>) -> bool {
+    pending.take().is_some()
+}
+
+/// 占用一个新的截图序号（`{seq}` 用）。饱和增长，永不溢出/回绕成 0。
+fn bump_screenshot_seq(counter: &mut u64) -> u64 {
+    *counter = counter.saturating_add(1);
+    *counter
+}
+
+/// OCR 结果是否仍属于当前有效请求。关闭面板/发起新请求都会推进代次，
+/// 使之前还在后台跑的识别结果过期、不能再改动面板状态。
+fn ocr_result_is_current(result_generation: u64, current_generation: u64) -> bool {
+    result_generation == current_generation
 }
 
 /// 隐藏自身窗口时"最多等多久"，以及"窗口不可见之后还要留多少余量"。
@@ -6019,13 +7106,6 @@ fn resolve_theme(kind: cuter_core::config::ThemeKind, ctx: &Context) -> Theme {
     theme
 }
 
-fn capture_backend_name() -> &'static str {
-    match desktop_capture() {
-        Ok(backend) => backend.backend_name(),
-        Err(_) => tr!("不可用"),
-    }
-}
-
 /// 遮罩出现时播放系统提示音（配置项 `capture.play_sound`）。
 ///
 /// 用的是系统自带的 `MessageBeep`：不携带音频资源、不需要额外的解码库，
@@ -6106,7 +7186,11 @@ fn paint_title_button_glyph(
     let stroke = egui::Stroke::new(1.0, color);
     match kind {
         TitleButton::Minimize => {
-            painter.hline((center.x - half)..=(center.x + half), center.y + 0.5, stroke);
+            painter.hline(
+                (center.x - half)..=(center.x + half),
+                center.y + 0.5,
+                stroke,
+            );
         }
         TitleButton::Maximize => {
             let glyph = egui::Rect::from_center_size(center, egui::Vec2::splat(half * 2.0));
@@ -6142,8 +7226,11 @@ fn paint_title_button_glyph(
 /// 必须同时 `set_theme`，否则「系统浅色 + 配置深色」会画成浅底浅字（滚动截屏面板就踩过，
 /// 标题几乎看不见）。视口回调里的第一件事都应该是调这个函数。
 fn pin_viewport_theme(ui: &egui::Ui, theme: &Theme, light: bool) {
-    ui.ctx()
-        .set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
+    ui.ctx().set_theme(if light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    });
     ui.ctx().set_visuals(theme.visuals());
 }
 
@@ -6264,6 +7351,71 @@ fn monitor_work_area(region: Rect) -> Rect {
         .unwrap_or_else(|| region.inflate(4000))
 }
 
+/// 把一块显示器的物理像素矩形换算成 egui 点（按该贴图视口当前的 pixels_per_point）。
+///
+/// `MonitorInfo::bounds` 是物理像素、虚拟桌面绝对坐标（主屏左侧可为负、右侧副屏
+/// 不从 0 开始）；而 `outer_rect` / `viewport_rect` / `ViewportBuilder` 都是 egui 点，
+/// 所以统一除以当前视口的 ppp。无效/空矩形返回 `None`，让 Pin 沿用保守推断。
+fn monitor_bounds_to_egui_points(
+    monitor: &MonitorInfo,
+    pixels_per_point: f32,
+) -> Option<egui::Rect> {
+    if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        return None;
+    }
+    let bounds = monitor.bounds;
+    if bounds.w == 0 || bounds.h == 0 {
+        return None;
+    }
+    Some(egui::Rect::from_min_size(
+        egui::pos2(
+            bounds.x as f32 / pixels_per_point,
+            bounds.y as f32 / pixels_per_point,
+        ),
+        egui::vec2(
+            bounds.w as f32 / pixels_per_point,
+            bounds.h as f32 / pixels_per_point,
+        ),
+    ))
+}
+
+/// 选出贴图窗口所在的显示器，并返回它的**绝对矩形（egui 点）**。
+///
+/// 优先级：
+/// 1. 包含窗口中心（`outer.center()`）的显示器——窗口跨屏拖动时以中心归属为准；
+/// 2. 与窗口重叠面积最大的显示器（中心恰好落在虚拟桌面空隙/边界时的兜底）；
+/// 3. 包含窗口左上角的显示器；
+/// 4. 都没有则返回 `None`，调用方把 `None` 交给 `Pin::set_monitor_rect`，沿用旧推断。
+///
+/// 这里只做宿主侧“当前窗口 → 所在显示器矩形”的选择，不改 `Pin` 内部坐标体系。
+fn select_pin_monitor_rect(
+    monitors: &[MonitorInfo],
+    outer: Option<egui::Rect>,
+    pixels_per_point: f32,
+) -> Option<egui::Rect> {
+    let outer = outer?;
+    let rects: Vec<egui::Rect> = monitors
+        .iter()
+        .filter_map(|monitor| monitor_bounds_to_egui_points(monitor, pixels_per_point))
+        .collect();
+    let center = outer.center();
+    if let Some(found) = rects.iter().find(|rect| rect.contains(center)) {
+        return Some(*found);
+    }
+    let mut best: Option<(egui::Rect, f32)> = None;
+    for rect in &rects {
+        let overlap = rect.intersect(outer);
+        let area = overlap.width().max(0.0) * overlap.height().max(0.0);
+        if area > 0.0 && best.is_none_or(|(_, best_area)| area > best_area) {
+            best = Some((*rect, area));
+        }
+    }
+    if let Some((found, _)) = best {
+        return Some(found);
+    }
+    rects.iter().find(|rect| rect.contains(outer.min)).copied()
+}
+
 /// 在后台线程上完成一次识别，并把结果装进面板。
 ///
 /// 配置整份传进来（而不是只传语言）：引擎选择、接口地址、最小置信度都在里面，
@@ -6287,17 +7439,29 @@ fn recognize_frame(
     match ocr.engine {
         OcrEngine::Builtin => {
             // `WindowsOcr::new` 内部会在当前线程初始化 WinRT（MTA）
-            let engine =
-                WindowsOcr::new(language.as_deref()).map_err(|err| fill!(tr!("OCR 引擎不可用：{}"), err))?;
+            let engine = WindowsOcr::new(language.as_deref())
+                .map_err(|err| fill!(tr!("OCR 引擎不可用：{}"), err))?;
             let used_language = engine.language().to_owned();
             let result = engine.recognize(&frame).map_err(|err| err.to_string())?;
-            Ok(OcrPanel::new(frame, result, used_language, paragraph, theme))
+            Ok(OcrPanel::new(
+                frame,
+                result,
+                used_language,
+                paragraph,
+                theme,
+            ))
         }
         OcrEngine::Http => {
             let engine = HttpOcr::new(ocr.http_endpoint.trim()).with_min_score(ocr.min_score);
             let used_language = engine.name().to_owned();
             let result = engine.recognize(&frame).map_err(|err| err.to_string())?;
-            Ok(OcrPanel::new(frame, result, used_language, paragraph, theme))
+            Ok(OcrPanel::new(
+                frame,
+                result,
+                used_language,
+                paragraph,
+                theme,
+            ))
         }
         OcrEngine::Disabled => Err(tr!("OCR 已关闭").to_owned()),
     }
@@ -6317,7 +7481,13 @@ fn recognize_frame(
         let engine = HttpOcr::new(ocr.http_endpoint.trim()).with_min_score(ocr.min_score);
         let used_language = engine.name().to_owned();
         let result = engine.recognize(&frame).map_err(|err| err.to_string())?;
-        return Ok(OcrPanel::new(frame, result, used_language, ocr.paragraph, theme));
+        return Ok(OcrPanel::new(
+            frame,
+            result,
+            used_language,
+            ocr.paragraph,
+            theme,
+        ));
     }
     Err("当前平台还没有内置 OCR 引擎（macOS / Linux 规划中）；可以改用在线接口".to_owned())
 }
@@ -6378,9 +7548,7 @@ impl eframe::App for CuterApp {
                 });
             }
         }
-        if self.notifier.is_none()
-            && self.wake.is_ready()
-        {
+        if self.notifier.is_none() && self.wake.is_ready() {
             self.notifier = Some(desktop::TrayNotifier::new(
                 self.wake.hwnd(),
                 self.config.general.show_tray_notifications,
@@ -6391,7 +7559,10 @@ impl eframe::App for CuterApp {
                 let body = if hotkey.is_empty() {
                     tr!("Cuter 已在后台运行；点托盘图标可以打开设置").to_owned()
                 } else {
-                    fill!(tr!("Cuter 已在后台运行：按 {} 截图，点托盘图标打开设置"), hotkey)
+                    fill!(
+                        tr!("Cuter 已在后台运行：按 {} 截图，点托盘图标打开设置"),
+                        hotkey
+                    )
                 };
                 let sent = self
                     .notifier
@@ -6470,9 +7641,50 @@ impl eframe::App for CuterApp {
             self.status_frames -= 1;
         }
         self.apply_pending_theme(ctx);
+        if self.root_settings_reveal == RootSettingsReveal::Painted {
+            if !crate::desktop::UiWake::cloak_window(self.wake.hwnd(), CloakState::Uncloaked) {
+                log::warn!("设置页首帧已画完，但取消根窗口 cloak 失败");
+            }
+            self.root_settings_reveal = RootSettingsReveal::Idle;
+        }
+        if self
+            .overlay_root
+            .as_ref()
+            .is_some_and(|state| state.phase == RootOverlayPhase::Preparing)
+        {
+            let raw = self.wake.hwnd();
+            let shown = crate::desktop::UiWake::show_window(raw, WindowVisibility::Visible);
+            if shown {
+                if !self.overlay_hit_test_owned {
+                    self.overlay_hit_test_owned =
+                        crate::desktop::UiWake::take_over_hit_test(OVERLAY_TITLE);
+                }
+                if let Some(state) = self.overlay_root.as_mut() {
+                    state.phase = RootOverlayPhase::Cloaked;
+                }
+                ctx.request_repaint();
+            }
+        }
+        if self
+            .overlay_root
+            .as_ref()
+            .is_some_and(|state| state.phase == RootOverlayPhase::Painted)
+        {
+            let raw = self.wake.hwnd();
+            if crate::desktop::UiWake::cloak_window(raw, CloakState::Uncloaked) {
+                if let Some(state) = self.overlay_root.as_mut() {
+                    state.phase = RootOverlayPhase::Revealed;
+                }
+                self.log_request_stage_info("遮罩首帧可见");
+                confirm_overlay_focus();
+                ctx.request_repaint();
+            }
+        }
         // 必须每帧开头就做：eframe 会在第一帧画完之后把根窗口强行显示出来，
         // 只在 builder 里写 `with_visible(false)` 是拦不住它的（见 LaunchOptions::start_hidden）
-        self.enforce_start_hidden(ctx);
+        if self.overlay_root.is_none() {
+            self.enforce_start_hidden(ctx);
+        }
         self.poll_desktop(ctx);
         // **必须排在 `advance_request` 之前**：另一个实例转达过来的请求在这里变成
         // `self.request`，如果放到后面，这一次 pass 就白白错过了它，要等下一帧才处理。
@@ -6495,17 +7707,15 @@ impl eframe::App for CuterApp {
         // `cuter --about`：直接把设置窗口停在「关于」页（更新检查那一栏在这里）
         if self.pending_start_about {
             self.pending_start_about = false;
-            self.settings_page = SettingsPage::About;
-            // 探针点名要窗口：作废"启动即隐藏"，免得和用户/探针抢
-            self.start_hidden_frames = None;
-            self.set_control_visible(ctx, true);
+            // 探针/用户点名要窗口：作废"启动即隐藏"并前置到「关于」页。
+            self.show_settings_window(ctx, Some(SettingsPage::About));
         }
         // 启动时检查一次更新：**只在填了清单地址时**才发请求。
         // 本项目没有官方发布渠道，所以地址默认是空的——那时一个字节都不往外发。
         if !self.update_started && self.config.general.check_update {
             self.update_started = true;
             if !self.config.general.update_endpoint.trim().is_empty() {
-        self.start_update_check(ctx, false);
+                self.start_update_check(ctx, false);
             }
         }
         self.advance_request(ctx);
@@ -6569,13 +7779,22 @@ impl eframe::App for CuterApp {
             // 而隐藏的视口不会跑自己的 pass（也就不会请求下一帧）——一旦停了帧，
             // 隐藏的那一组贴图就再也显示不回来（pin_groups 探针抓到的就是这个）。
             // 只要还开着任何视口就必须继续出帧；托盘里什么都不开时仍然是零帧。
-            || !lock(&self.pins).is_empty()
-            || self.ocr_viewport.is_some()
-            || self.history_viewport.is_some()
-            || self.scroll_viewport.is_some();
+            || deferred_windows_need_frames(
+                !lock(&self.pins).is_empty(),
+                self.ocr_viewport.is_some(),
+                self.history_viewport.is_some(),
+                self.scroll_viewport.is_some(),
+                self.tray_menu_viewport.is_some(),
+            );
         if keep_awake {
             // 命令刚处理完：用 post WM_PAINT 这条路把接下来几帧**顶上去**。
             self.wake.wake(ctx);
+        }
+        // 根视口重绘**不会**连带重绘延迟子视口。托盘菜单指针刚从外部移入时，
+        // 第一帧的 pointer.is_moving() 还是 false（velocity 需 3 帧历史）；
+        // 根每帧显式点名子视口，保证 hover 的第二次 hit-test 最迟在下一个活动帧落地。
+        if self.tray_menu_viewport.is_some() {
+            ctx.request_repaint_of(tray_menu_viewport_id());
         }
         // **始终**排一个下一帧，只是分两档节奏。
         //
@@ -6607,6 +7826,32 @@ impl eframe::App for CuterApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // 阶段 2（实验）：根窗口已经是遮罩表面，直接在这里跑遮罩 UI。
+        // 不创建/声明任何 deferred 子视口；cloak 状态下先把冻结帧完整画完。
+        if self.overlay_root.is_some() {
+            let result = {
+                let mut guard = lock(&self.overlay);
+                if let Some(overlay) = guard.as_mut() {
+                    let pointer = cuter_core::capture::cursor::pointer_position();
+                    let left_down = cuter_core::capture::cursor::left_button_down();
+                    let right_down = cuter_core::capture::cursor::right_button_down();
+                    overlay.set_polled_pointer(pointer, left_down, right_down);
+                    overlay.ui(&ctx)
+                } else {
+                    None
+                }
+            };
+            if let Some(state) = self.overlay_root.as_mut()
+                && state.phase == RootOverlayPhase::Cloaked
+            {
+                state.phase = RootOverlayPhase::Painted;
+            }
+            if let Some(result) = result {
+                lock(&self.overlay_results).push(result);
+            }
+            ctx.request_repaint();
+            return;
+        }
         // 两件事必须在这里做，不能指望根窗口的 `logic()`：
         //
         // 1. **视觉主题**：托盘模式下根窗口是隐藏的，eframe 可能整帧不跑它的 pass，
@@ -6630,7 +7875,11 @@ impl eframe::App for CuterApp {
             cuter_core::config::ThemeKind::Dark => false,
             cuter_core::config::ThemeKind::Auto => ctx.system_theme() == Some(egui::Theme::Light),
         };
-        ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
+        ctx.set_theme(if light {
+            egui::Theme::Light
+        } else {
+            egui::Theme::Dark
+        });
         ctx.set_visuals(self.theme.visuals());
         // 光设 `ctx` 不够：交给 `paint_control` 的这个 `ui` 是 eframe 在**本帧开始时**
         // 按系统那套建好的，`ui.visuals()` 里仍是浅色的输入框底色与正文色。
@@ -6643,9 +7892,18 @@ impl eframe::App for CuterApp {
             .show(ui, |ui| {
                 self.paint_control(ui, &ctx);
             });
+        if self.root_settings_reveal == RootSettingsReveal::WaitingPaint {
+            self.root_settings_reveal = RootSettingsReveal::Painted;
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // clear_color 是 eframe 全局的（没有 per-viewport 版本）。遮罩存在期间只让透明
+        // 子视口可见；此时若还用主题 surface 清屏，透明窗口在首帧/末帧仍会闪一块主题色。
+        // 其他可见窗口（设置/贴图/托盘）都自绘完整背景，不会因这个透明清屏露出桌面。
+        if self.overlay_viewport.is_some() {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
         let [r, g, b, a] = self.theme.surface.to_array();
         [
             r as f32 / 255.0,
@@ -6682,6 +7940,147 @@ fn monitor_index_at(point: cuter_core::geom::Point) -> u32 {
 mod tests {
     use super::*;
     use cuter_core::geom::{Rect, Size};
+
+    #[test]
+    fn navigation_hover_is_visibly_stronger_than_the_sidebar_in_both_themes() {
+        fn channel_distance(a: egui::Color32, b: egui::Color32) -> u32 {
+            let a = a.to_array();
+            let b = b.to_array();
+            u32::from(a[0].abs_diff(b[0]))
+                + u32::from(a[1].abs_diff(b[1]))
+                + u32::from(a[2].abs_diff(b[2]))
+        }
+        for theme in [Theme::dark(), Theme::light()] {
+            assert!(
+                channel_distance(theme.nav_hover, theme.surface_sunken) >= 45,
+                "侧栏悬停必须和 surface_sunken 拉开明显差异：{:?} vs {:?}",
+                theme.nav_hover,
+                theme.surface_sunken
+            );
+            assert_ne!(
+                theme.nav_hover, theme.surface_hover,
+                "侧栏不能用和工具栏相同的浅 hover 底"
+            );
+        }
+    }
+
+    #[test]
+    fn every_deferred_window_keeps_the_root_repainting() {
+        assert!(deferred_windows_need_frames(
+            false, false, false, false, true
+        ));
+        assert!(deferred_windows_need_frames(
+            false, false, true, false, false
+        ));
+        assert!(!deferred_windows_need_frames(
+            false, false, false, false, false
+        ));
+    }
+
+    #[test]
+    fn first_pointer_move_gets_a_hover_followup_even_though_velocity_is_zero() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(335.0, 444.0));
+        let raw0 = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.1),
+            ..Default::default()
+        };
+        ctx.run_ui(raw0, |_ui| {}).drop_without_applying_deltas();
+        let raw1 = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.2),
+            events: vec![egui::Event::PointerMoved(egui::pos2(120.0, 282.0))],
+            ..Default::default()
+        };
+        ctx.run_ui(raw1, |_ui| {}).drop_without_applying_deltas();
+        let (moving, followup, has_pointer) = ctx.input(|i| {
+            (
+                i.pointer.is_moving(),
+                tray_pointer_needs_followup_frame(&i.pointer),
+                i.pointer.has_pointer(),
+            )
+        });
+        assert!(has_pointer, "首帧移动应更新指针位置");
+        assert!(
+            !moving,
+            "egui velocity 至少累计 3 帧才非零；不能用它当首帧 hover 的排帧条件"
+        );
+        assert!(
+            followup,
+            "首帧移动后必须再排一帧，让 response.hovered 用新指针位置稳定绘制高亮"
+        );
+    }
+
+    #[test]
+    fn physical_pointer_converts_to_tray_viewport_local_points() {
+        let global = cuter_core::geom::Point::new(125, 356);
+        let local = pointer_in_viewport(global, 1.25, egui::pos2(10.0, 20.0))
+            .expect("有效 DPI 应给出局部坐标");
+        assert!((local.x - 90.0).abs() < 0.01);
+        assert!((local.y - 264.8).abs() < 0.01);
+        assert!(pointer_in_viewport(global, 0.0, egui::Pos2::ZERO).is_none());
+        assert!(pointer_in_viewport(global, f32::NAN, egui::Pos2::ZERO).is_none());
+    }
+
+    #[test]
+    fn restoring_a_visible_root_waits_until_the_overlay_is_finished() {
+        assert!(
+            !should_restore_root(true, true),
+            "遮罩/重截进行中不能抢焦点"
+        );
+        assert!(should_restore_root(true, false));
+        assert!(!should_restore_root(false, false));
+    }
+
+    #[test]
+    fn row_clip_is_intersected_with_the_parent_scroll_viewport() {
+        let viewport = egui::Rect::from_min_max(egui::pos2(0.0, 140.0), egui::pos2(500.0, 600.0));
+        let above_viewport =
+            egui::Rect::from_min_max(egui::pos2(0.0, 20.0), egui::pos2(500.0, 80.0));
+        let inside = egui::Rect::from_min_max(egui::pos2(0.0, 300.0), egui::pos2(500.0, 380.0));
+        assert!(row_clip_rect(viewport, above_viewport).height() <= 0.0);
+        assert_eq!(row_clip_rect(viewport, inside), inside);
+    }
+
+    #[test]
+    fn scrolled_settings_rows_are_clipped_to_the_scroll_viewport() {
+        let ctx = egui::Context::default();
+        let theme = Theme::light();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(520.0, 320.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            // 固定的页面标题区域占掉顶部 100pt；滚动区从 y=100 开始。
+            ui.allocate_space(egui::vec2(500.0, 100.0));
+            egui::ScrollArea::vertical()
+                .max_height(80.0)
+                .vertical_scroll_offset(60.0)
+                .show(ui, |ui| {
+                    for _ in 0..6 {
+                        settings_row(ui, &theme, "快捷键测试行", "说明文字", |ui| {
+                            let _ = ui.button("控件");
+                        });
+                    }
+                });
+        });
+        let viewport_top = 100.0;
+        let min_clip_top = out
+            .shapes
+            .iter()
+            .filter(|clipped| matches!(clipped.shape, egui::Shape::Text(_)))
+            .map(|clipped| clipped.clip_rect.top())
+            .fold(f32::INFINITY, f32::min);
+        out.drop_without_applying_deltas();
+        assert!(
+            min_clip_top.is_finite() && min_clip_top >= viewport_top - 0.5,
+            "滚动内容应被裁在 y>={viewport_top}，但最上方的绘制裁切框到了 {min_clip_top}"
+        );
+    }
 
     /// 保存格式的决策规则。真正的坑不在"算不出格式"，而在"算出来了没传进编码器"，
     /// 所以这条测试只锁住前半段，后半段由 `Frame::save_as` 的测试锁住。
@@ -6760,6 +8159,19 @@ mod tests {
     }
 
     #[test]
+    fn overlay_builder_uses_creation_ppp_so_the_first_frame_is_not_oversized() {
+        // 125%：set_pixels_per_point(1.0) 下一帧才生效，创建这一帧仍按 ppp=1.25 解释。
+        let b = overlay_builder(Rect::new(100, 50, 1920, 1080), 1.25);
+        assert_eq!(b.inner_size, Some(Vec2::new(1536.0, 864.0)));
+        assert_eq!(b.position, Some(Pos2::new(80.0, 40.0)));
+        assert_eq!(b.transparent, Some(true));
+        // 100%：逻辑点与物理像素一一对应，直接传 bounds。
+        let b = overlay_builder(Rect::new(100, 50, 1920, 1080), 1.0);
+        assert_eq!(b.inner_size, Some(Vec2::new(1920.0, 1080.0)));
+        assert_eq!(b.position, Some(Pos2::new(100.0, 50.0)));
+    }
+
+    #[test]
     fn pin_origin_clamping_keeps_the_whole_pin_on_screen() {
         // 直接验证夹取算法的数学（不依赖真实显示器）：1920x1080 桌面上的 400x300 贴图
         let bounds = Rect::new(0, 0, 1920, 1080);
@@ -6824,5 +8236,370 @@ mod tests {
         let region = Rect::new(0, 0, 100, 100);
         let (_, overlaps) = scroll_control_position(region, Size::new(500, 420), work);
         assert!(overlaps);
+    }
+
+    // ---- 截图请求状态机 / 交付序号 / OCR 代次 ----
+
+    #[test]
+    fn new_capture_request_discards_previous_delay_and_hide_timers() {
+        let now = Instant::now();
+        let mut pending = Some(PendingCapture::Waiting(now + Duration::from_secs(5)));
+        assert!(reset_pending_for_new_request(&mut pending));
+        assert_eq!(pending, None);
+
+        let mut hiding = Some(PendingCapture::Hiding {
+            deadline: now + HIDE_TIMEOUT,
+            hidden_at: None,
+        });
+        assert!(reset_pending_for_new_request(&mut hiding));
+        assert_eq!(hiding, None);
+
+        // 本来就没有 pending 时不应报告丢弃，也不应产生任何新状态。
+        let mut none = None;
+        assert!(!reset_pending_for_new_request(&mut none));
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn screenshot_sequence_is_independent_from_pin_counter() {
+        // 与 `pin_counter` 完全无关的独立计数：不贴图也每次交付 +1。
+        let mut seq = 0u64;
+        assert_eq!(bump_screenshot_seq(&mut seq), 1);
+        assert_eq!(bump_screenshot_seq(&mut seq), 2);
+        assert_eq!(bump_screenshot_seq(&mut seq), 3);
+        assert_eq!(seq, 3);
+
+        // 饱和增长，绝不会回绕成 0 让序号重复。
+        let mut saturated = u64::MAX;
+        assert_eq!(bump_screenshot_seq(&mut saturated), u64::MAX);
+    }
+
+    #[test]
+    fn ocr_result_is_dropped_after_panel_is_closed() {
+        let mut current = 0u64;
+        // start_ocr：发起一次识别 → 代次 +1。
+        current = current.wrapping_add(1);
+        let inflight = current;
+        assert!(ocr_result_is_current(inflight, current));
+
+        // close_ocr_panel：关掉面板 → 代次 +1，在飞结果变成过期。
+        current = current.wrapping_add(1);
+        assert!(!ocr_result_is_current(inflight, current));
+
+        // 下一次识别有自己的代次，正常工作。
+        current = current.wrapping_add(1);
+        assert!(ocr_result_is_current(current, current));
+        assert!(!ocr_result_is_current(inflight, current));
+    }
+
+    // ---- CUTER-011：贴图真实窗口几何的持久化 ----
+
+    #[test]
+    fn pin_geometry_remembers_actual_window_rect_on_builder() {
+        let mut builder = ViewportBuilder::default()
+            .with_position([10.0, 20.0])
+            .with_inner_size([300.0, 200.0]);
+
+        // 四舍五入/DPI 往返造成的小数误差不算变化，不产生回调。
+        let within_eps = remember_pin_window_geometry(
+            &mut builder,
+            Some(Pos2::new(10.1, 20.1)),
+            Some(Vec2::new(300.1, 200.1)),
+        );
+        assert_eq!(within_eps, PinGeometryUpdate::default());
+        assert_eq!(builder.position, Some(Pos2::new(10.0, 20.0)));
+        assert_eq!(builder.inner_size, Some(Vec2::new(300.0, 200.0)));
+
+        // 系统 StartDrag 把窗口拖到新位置：只更新位置项，尺寸项保持未变。
+        let dragged = remember_pin_window_geometry(
+            &mut builder,
+            Some(Pos2::new(410.0, 260.0)),
+            Some(Vec2::new(300.0, 200.0)),
+        );
+        assert_eq!(
+            dragged,
+            PinGeometryUpdate {
+                position: true,
+                size: false
+            }
+        );
+        assert_eq!(builder.position, Some(Pos2::new(410.0, 260.0)));
+        assert_eq!(builder.inner_size, Some(Vec2::new(300.0, 200.0)));
+
+        // 拖边/滚轮缩放让窗口变大：位置没动，只有尺寸项更新。
+        let resized = remember_pin_window_geometry(
+            &mut builder,
+            Some(Pos2::new(410.0, 260.0)),
+            Some(Vec2::new(620.0, 480.0)),
+        );
+        assert_eq!(
+            resized,
+            PinGeometryUpdate {
+                position: false,
+                size: true
+            }
+        );
+        assert_eq!(builder.position, Some(Pos2::new(410.0, 260.0)));
+        assert_eq!(builder.inner_size, Some(Vec2::new(620.0, 480.0)));
+
+        // 隐藏期间/窗口刚创建还没拿到 OS 几何：None 不覆盖已保存的值。
+        let missing = remember_pin_window_geometry(&mut builder, None, None);
+        assert_eq!(missing, PinGeometryUpdate::default());
+        assert_eq!(builder.position, Some(Pos2::new(410.0, 260.0)));
+        assert_eq!(builder.inner_size, Some(Vec2::new(620.0, 480.0)));
+
+        // 最小化/初始化阶段的 0×0 或非有限值不能写坏几何。
+        let invalid = remember_pin_window_geometry(
+            &mut builder,
+            Some(Pos2::new(f32::NAN, 0.0)),
+            Some(Vec2::new(0.0, 0.0)),
+        );
+        assert_eq!(invalid, PinGeometryUpdate::default());
+        assert_eq!(builder.position, Some(Pos2::new(410.0, 260.0)));
+        assert_eq!(builder.inner_size, Some(Vec2::new(620.0, 480.0)));
+    }
+
+    #[test]
+    fn pin_geometry_update_only_touches_changed_fix_field() {
+        let mut fix = GeometryFix::new(Vec2::new(10.0, 20.0), Vec2::new(300.0, 200.0));
+        // 模拟一个“程序化缩放已设定新目标尺寸，窗口还没跟上”的过渡态。
+        fix.target_size = Vec2::new(600.0, 400.0);
+        fix.settled = false;
+
+        // 只有位置变化时，绝不能拿 builder 里的旧尺寸冲掉新的 target_size。
+        let changed = apply_pin_geometry_update(
+            &mut fix,
+            PinGeometryUpdate {
+                position: true,
+                size: false,
+            },
+            Some(Pos2::new(410.0, 260.0)),
+            Some(Vec2::new(300.0, 200.0)),
+        );
+        assert!(changed);
+        assert_eq!(fix.target_pos, Vec2::new(410.0, 260.0));
+        assert_eq!(fix.target_size, Vec2::new(600.0, 400.0));
+        assert!(!fix.settled);
+
+        // 随后窗口尺寸真正到位：只更新 target_size，target_pos 保持不变。
+        let changed = apply_pin_geometry_update(
+            &mut fix,
+            PinGeometryUpdate {
+                position: false,
+                size: true,
+            },
+            Some(Pos2::new(410.0, 260.0)),
+            Some(Vec2::new(600.0, 400.0)),
+        );
+        assert!(changed);
+        assert_eq!(fix.target_pos, Vec2::new(410.0, 260.0));
+        assert_eq!(fix.target_size, Vec2::new(600.0, 400.0));
+
+        // 未变项不产生任何写入。
+        let unchanged = apply_pin_geometry_update(
+            &mut fix,
+            PinGeometryUpdate::default(),
+            Some(Pos2::new(0.0, 0.0)),
+            Some(Vec2::new(1.0, 1.0)),
+        );
+        assert!(!unchanged);
+        assert_eq!(fix.target_pos, Vec2::new(410.0, 260.0));
+        assert_eq!(fix.target_size, Vec2::new(600.0, 400.0));
+    }
+
+    // ---- CUTER-015：截图前隐藏的辅助窗口范围 ----
+
+    #[test]
+    fn auxiliary_windows_cover_ocr_history_scroll_and_tray_menu() {
+        let none = AuxiliaryWindows::default();
+        assert!(!none.any());
+        assert!(!none.restorable_panels());
+
+        // 托盘菜单是一次性弹出层：需要隐藏/等待，但截图后不需要恢复声明。
+        let tray = AuxiliaryWindows {
+            tray_menu: true,
+            ..AuxiliaryWindows::default()
+        };
+        assert!(tray.any());
+        assert!(!tray.restorable_panels());
+
+        // OCR / 历史 / 滚动控制窗都是长期面板：每一项都既需要隐藏，也需要截后恢复。
+        for flags in [
+            AuxiliaryWindows {
+                ocr: true,
+                ..AuxiliaryWindows::default()
+            },
+            AuxiliaryWindows {
+                history: true,
+                ..AuxiliaryWindows::default()
+            },
+            AuxiliaryWindows {
+                scroll: true,
+                ..AuxiliaryWindows::default()
+            },
+        ] {
+            assert!(flags.any());
+            assert!(flags.restorable_panels());
+        }
+
+        let all = AuxiliaryWindows {
+            ocr: true,
+            history: true,
+            scroll: true,
+            tray_menu: true,
+        };
+        assert!(all.any());
+        assert!(all.restorable_panels());
+    }
+
+    // ---- PIN-066：贴图右键菜单的精确显示器矩形 ----
+
+    fn monitor_with(
+        id: u64,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        is_primary: bool,
+        scale: f32,
+    ) -> MonitorInfo {
+        MonitorInfo {
+            id,
+            name: format!("\\\\.\\DISPLAY{id}"),
+            bounds: Rect::new(x, y, w, h),
+            work_area: Rect::new(x, y, w, h.saturating_sub(40)),
+            scale_factor: scale,
+            is_primary,
+        }
+    }
+
+    #[test]
+    fn monitor_bounds_convert_to_egui_points_with_viewport_ppp() {
+        // 主屏左侧的负坐标副屏（常见于把主屏放右边）：物理 -1920 宽 1920，ppp=1.5。
+        let left = monitor_with(1, -1920, 0, 1920, 1080, false, 1.5);
+        let rect = monitor_bounds_to_egui_points(&left, 1.5).expect("有效显示器应能换算");
+        assert_eq!(
+            rect,
+            egui::Rect::from_min_size(egui::pos2(-1280.0, 0.0), egui::vec2(1280.0, 720.0))
+        );
+        assert_eq!(rect.min.x, -1280.0);
+
+        // 右侧副屏：物理 x=1920、宽 2560、高 1440，ppp=1.0 时原点与尺寸原样保留。
+        let right = monitor_with(2, 1920, 0, 2560, 1440, false, 1.0);
+        assert_eq!(
+            monitor_bounds_to_egui_points(&right, 1.0),
+            Some(egui::Rect::from_min_size(
+                egui::pos2(1920.0, 0.0),
+                egui::vec2(2560.0, 1440.0)
+            ))
+        );
+
+        // 带 y 偏移/上下排列的副屏也不能丢掉原点。
+        let below = monitor_with(3, 100, -1080, 1920, 1080, false, 2.0);
+        assert_eq!(
+            monitor_bounds_to_egui_points(&below, 2.0),
+            Some(egui::Rect::from_min_size(
+                egui::pos2(50.0, -540.0),
+                egui::vec2(960.0, 540.0)
+            ))
+        );
+
+        // 无效 ppp / 0×0 显示器不产生几何，调用方应传 None 回退到 Pin 的旧推断。
+        assert!(monitor_bounds_to_egui_points(&left, 0.0).is_none());
+        assert!(monitor_bounds_to_egui_points(&left, -1.0).is_none());
+        assert!(monitor_bounds_to_egui_points(&left, f32::NAN).is_none());
+        let empty = monitor_with(4, 0, 0, 0, 1080, true, 1.0);
+        assert!(monitor_bounds_to_egui_points(&empty, 1.0).is_none());
+        let empty_h = monitor_with(5, 0, 0, 1920, 0, true, 1.0);
+        assert!(monitor_bounds_to_egui_points(&empty_h, 1.0).is_none());
+    }
+
+    #[test]
+    fn select_pin_monitor_rect_picks_negative_and_right_side_monitors() {
+        let primary = monitor_with(1, 0, 0, 1920, 1080, true, 1.0);
+        let left = monitor_with(2, -1280, 0, 1280, 720, false, 1.0);
+        let right = monitor_with(3, 1920, 0, 2560, 1440, false, 1.0);
+        let monitors = vec![primary.clone(), left.clone(), right.clone()];
+        let left_rect =
+            egui::Rect::from_min_size(egui::pos2(-1280.0, 0.0), egui::vec2(1280.0, 720.0));
+        let right_rect =
+            egui::Rect::from_min_size(egui::pos2(1920.0, 0.0), egui::vec2(2560.0, 1440.0));
+        let primary_rect =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+
+        // 负坐标副屏上的贴图：必须拿到 -1280 起点，而不是被错误夹到 (0,0)。
+        let outer_left =
+            egui::Rect::from_min_size(egui::pos2(-900.0, 100.0), egui::vec2(264.0, 144.0));
+        assert_eq!(
+            select_pin_monitor_rect(&monitors, Some(outer_left), 1.0),
+            Some(left_rect)
+        );
+
+        // 右侧副屏上的贴图：拿到 1920 起点（而不是主屏 0..1920）。
+        let outer_right =
+            egui::Rect::from_min_size(egui::pos2(2500.0, 200.0), egui::vec2(264.0, 144.0));
+        assert_eq!(
+            select_pin_monitor_rect(&monitors, Some(outer_right), 1.0),
+            Some(right_rect)
+        );
+
+        // 主屏上的贴图：仍返回主屏矩形。
+        let outer_primary =
+            egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(264.0, 144.0));
+        assert_eq!(
+            select_pin_monitor_rect(&monitors, Some(outer_primary), 1.0),
+            Some(primary_rect)
+        );
+
+        // 窗口跨过主屏/副屏边界：按窗口中心归属，中心已落在右屏 → 选右屏。
+        let outer_straddle =
+            egui::Rect::from_min_size(egui::pos2(1800.0, 100.0), egui::vec2(300.0, 100.0));
+        assert_eq!(
+            select_pin_monitor_rect(&monitors, Some(outer_straddle), 1.0),
+            Some(right_rect)
+        );
+
+        // ppp=1.5：物理 2880×1800 的主屏应换算为 egui 点 1920×1200。
+        let scaled_primary = monitor_with(10, 0, 0, 2880, 1800, true, 1.5);
+        let scaled_outer =
+            egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(500.0, 400.0));
+        assert_eq!(
+            select_pin_monitor_rect(&[scaled_primary], Some(scaled_outer), 1.5),
+            Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1920.0, 1200.0)
+            ))
+        );
+    }
+
+    #[test]
+    fn select_pin_monitor_rect_falls_back_to_largest_overlap_then_none() {
+        // 两块屏之间留有虚拟桌面空隙：窗口中心正好落在空隙里。
+        let left = monitor_with(1, 0, 0, 1000, 1000, true, 1.0);
+        let right = monitor_with(2, 1500, 0, 1000, 1000, false, 1.0);
+        let monitors = vec![left.clone(), right.clone()];
+        let right_rect =
+            egui::Rect::from_min_size(egui::pos2(1500.0, 0.0), egui::vec2(1000.0, 1000.0));
+
+        // 窗口 x=900..1700，中心 1300 在空隙；与左屏重叠 100×100，与右屏重叠 200×100 → 选右屏。
+        let outer = egui::Rect::from_min_size(egui::pos2(900.0, 100.0), egui::vec2(800.0, 100.0));
+        assert_eq!(
+            select_pin_monitor_rect(&monitors, Some(outer), 1.0),
+            Some(right_rect)
+        );
+
+        // 与任何显示器都不相交：返回 None，让 Pin 走旧 infer fallback。
+        let far_away =
+            egui::Rect::from_min_size(egui::pos2(900.0, 3000.0), egui::vec2(200.0, 100.0));
+        assert_eq!(
+            select_pin_monitor_rect(&monitors, Some(far_away), 1.0),
+            None
+        );
+
+        // 首帧没有 outer_rect / 缓存为空：不猜，返回 None（Pin 保守推断）。
+        assert_eq!(select_pin_monitor_rect(&monitors, None, 1.0), None);
+        assert_eq!(select_pin_monitor_rect(&[], Some(outer), 1.0), None);
+        // 无效 ppp 时所有显示器换算都失败，也回退 None。
+        assert_eq!(select_pin_monitor_rect(&monitors, Some(outer), 0.0), None);
     }
 }

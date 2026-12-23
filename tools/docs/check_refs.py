@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DOCS = [
     ROOT / "README.md",
     ROOT / "CHANGELOG.md",
-    *sorted((ROOT / "docs").glob("*.md")),
+    *sorted((ROOT / "docs").rglob("*.md")),
     *sorted((ROOT / "tools").rglob("*.md")),
     *sorted((ROOT / ".github").rglob("*.md")),
 ]
@@ -87,9 +87,20 @@ def main() -> int:
     index = repo_paths()
 
     handoff = (ROOT / "docs" / "HANDOFF.md").read_text(encoding="utf-8")
-    sections = {m.group(1) for m in re.finditer(r"^##\s+(\d+)\.", handoff, re.M)}
+    section_lines: dict[str, list[int]] = {}
+    for match in re.finditer(r"^##\s+(\d+)\.", handoff, re.M):
+        line_number = handoff.count("\n", 0, match.start()) + 1
+        section_lines.setdefault(match.group(1), []).append(line_number)
+    sections = set(section_lines)
     if not sections:
         problems.append("docs/HANDOFF.md 里一个小节都没找到（格式变了？）")
+    for number, lines in sorted(section_lines.items(), key=lambda item: int(item[0])):
+        if len(lines) > 1:
+            where = "、".join(str(line) for line in lines)
+            problems.append(
+                f"docs/HANDOFF.md: 顶级小节号 {number} 重复出现（行 {where}）；"
+                f"HANDOFF 第 {number} 节引用会有歧义"
+            )
 
     for doc in DOCS:
         if not doc.exists():
@@ -98,8 +109,14 @@ def main() -> int:
         text = doc.read_text(encoding="utf-8")
         for raw in BACKTICK.findall(text):
             candidate = raw.strip().strip("'\"")
-            # `tools/...` 里常带通配符与省略号，跳过
-            if "*" in candidate or "…" in candidate or candidate.endswith("..."):
+            # `tools/...` 里常带通配符、花括号组或省略号，跳过
+            if (
+                "*" in candidate
+                or "{" in candidate
+                or "}" in candidate
+                or "…" in candidate
+                or candidate.endswith("...")
+            ):
                 continue
             for part in re.split(r"[、,，]|\s+", candidate):
                 part = part.strip().strip("()（）")

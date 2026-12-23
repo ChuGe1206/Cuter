@@ -22,11 +22,17 @@
 /// 也让 `Debug` 输出和原文一致、便于断言。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
+    /// JSON `null`。
     Null,
+    /// JSON 布尔值。
     Bool(bool),
+    /// JSON 数字（统一用 `f64` 保存）。
     Num(f64),
+    /// JSON 字符串。
     Str(String),
+    /// JSON 数组。
     Arr(Vec<Self>),
+    /// JSON 对象（保持插入顺序的键值对列表）。
     Obj(Vec<(String, Self)>),
 }
 
@@ -35,11 +41,15 @@ impl Json {
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Self> {
         match self {
-            Self::Obj(entries) => entries.iter().find(|(name, _)| name == key).map(|(_, value)| value),
+            Self::Obj(entries) => entries
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
             _ => None,
         }
     }
 
+    /// 若当前值是数组则返回元素切片。
     #[must_use]
     pub fn as_array(&self) -> Option<&[Self]> {
         match self {
@@ -48,6 +58,7 @@ impl Json {
         }
     }
 
+    /// 若当前值是字符串则返回其内容。
     #[must_use]
     pub fn as_str(&self) -> Option<&str> {
         match self {
@@ -56,6 +67,7 @@ impl Json {
         }
     }
 
+    /// 若当前值是数字则返回 `f64`。
     #[must_use]
     pub fn as_f64(&self) -> Option<f64> {
         match self {
@@ -69,19 +81,24 @@ impl Json {
 ///
 /// 出错时返回带字节位置的中文说明 —— 这个字符串最终会显示在识别面板里，
 /// 所以要能让人看出"是服务端返回的东西不对"还是"服务端根本不是 OCR 接口"。
+///
+/// 嵌套深度最多 [`MAX_DEPTH`] 层；超过直接返回错误，绝不让递归耗尽线程栈。
 pub fn parse(text: &str) -> Result<Json, String> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         pos: 0,
     };
     parser.skip_whitespace();
-    let value = parser.value()?;
+    let value = parser.value(0)?;
     parser.skip_whitespace();
     if parser.pos != parser.bytes.len() {
         return Err(format!("第 {} 字节之后还有多余内容", parser.pos));
     }
     Ok(value)
 }
+
+/// 容器最多嵌套这么多层；正常 OCR 响应只有个位数。
+const MAX_DEPTH: usize = 128;
 
 struct Parser<'a> {
     bytes: &'a [u8],
@@ -104,14 +121,21 @@ impl Parser<'_> {
             self.pos += 1;
             Ok(())
         } else {
-            Err(format!("第 {} 字节处应当是 '{}'", self.pos, char::from(byte)))
+            Err(format!(
+                "第 {} 字节处应当是 '{}'",
+                self.pos,
+                char::from(byte)
+            ))
         }
     }
 
-    fn value(&mut self) -> Result<Json, String> {
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_DEPTH {
+            return Err(format!("第 {} 字节处嵌套超过 {MAX_DEPTH} 层上限", self.pos));
+        }
         match self.peek() {
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
+            Some(b'{') => self.object(depth),
+            Some(b'[') => self.array(depth),
             Some(b'"') => self.string().map(Json::Str),
             Some(b't') => self.literal("true", Json::Bool(true)),
             Some(b'f') => self.literal("false", Json::Bool(false)),
@@ -130,7 +154,7 @@ impl Parser<'_> {
         }
     }
 
-    fn object(&mut self) -> Result<Json, String> {
+    fn object(&mut self, depth: usize) -> Result<Json, String> {
         self.expect(b'{')?;
         let mut entries = Vec::new();
         self.skip_whitespace();
@@ -144,7 +168,7 @@ impl Parser<'_> {
             self.skip_whitespace();
             self.expect(b':')?;
             self.skip_whitespace();
-            let value = self.value()?;
+            let value = self.value(depth + 1)?;
             entries.push((key, value));
             self.skip_whitespace();
             match self.peek() {
@@ -158,7 +182,7 @@ impl Parser<'_> {
         }
     }
 
-    fn array(&mut self) -> Result<Json, String> {
+    fn array(&mut self, depth: usize) -> Result<Json, String> {
         self.expect(b'[')?;
         let mut items = Vec::new();
         self.skip_whitespace();
@@ -168,7 +192,7 @@ impl Parser<'_> {
         }
         loop {
             self.skip_whitespace();
-            items.push(self.value()?);
+            items.push(self.value(depth + 1)?);
             self.skip_whitespace();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -310,7 +334,10 @@ mod tests {
         assert_eq!(a[0].as_f64(), Some(1.0));
         assert_eq!(a[1].as_f64(), Some(2.5));
         assert_eq!(a[2].as_str(), Some("三"));
-        assert_eq!(value.get("b").and_then(|b| b.get("c")), Some(&Json::Bool(true)));
+        assert_eq!(
+            value.get("b").and_then(|b| b.get("c")),
+            Some(&Json::Bool(true))
+        );
         assert_eq!(value.get("b").and_then(|b| b.get("d")), Some(&Json::Null));
         assert_eq!(value.get("missing"), None);
     }
@@ -356,5 +383,24 @@ mod tests {
             value.get("text").and_then(Json::as_str),
             Some("中文标点：「」，。！")
         );
+    }
+
+    #[test]
+    fn deep_nesting_returns_an_error_instead_of_overflowing_the_stack() {
+        let allowed = format!("{}0{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(parse(&allowed).is_ok(), "边界深度应当可解析");
+
+        let too_deep = format!(
+            "{}0{}",
+            "[".repeat(MAX_DEPTH + 1),
+            "]".repeat(MAX_DEPTH + 1)
+        );
+        let err = parse(&too_deep).expect_err("超过深度上限必须报错");
+        assert!(err.contains("嵌套") && err.contains("上限"), "{err}");
+
+        // 回归：这类输入以前会在递归下降时耗尽线程栈并 abort 整个进程。
+        let hostile = "[".repeat(100_000);
+        let err = parse(&hostile).expect_err("恶意深嵌套必须立即拒绝");
+        assert!(err.contains("嵌套"), "{err}");
     }
 }

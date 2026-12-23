@@ -23,8 +23,8 @@
 //!   超出部分被窗口裁掉（同类工具里常见的做法）；
 //! * `pin.shadow`：窗口比内容大一圈，多出来的空间用来画投影。
 
-use crate::tr;
 use crate::fill;
+use crate::tr;
 
 use egui::{
     Align2, Area, Color32, CornerRadius, Id, Key, Order, PointerButton, Pos2, Rect, Stroke,
@@ -65,19 +65,27 @@ const DRAG_OUT_THRESHOLD: f32 = 5.0;
 /// 贴图窗口上的动作。
 #[derive(Clone, Debug, PartialEq)]
 pub enum PinAction {
+    /// 关闭这张贴图。
     Close,
+    /// 复制贴图图片到剪贴板。
     Copy,
+    /// 保存贴图图片。
     Save,
+    /// 对贴图图片执行 OCR。
     Ocr,
     /// 请求宿主把**窗口**尺寸调整为 `size`（egui 点，已含阴影留白）。
     ///
     /// `at` 供「从左边/上边拖拽缩放」使用：窗口一边变大一边要往左/往上挪，
     /// 抓在手里的那条边才跟得住指针。其余缩放路径传 `None`，位置不动。
     Resize {
+        /// 目标窗口尺寸（egui 点，已含阴影留白）。
         size: Size,
+        /// 缩放时窗口左上角的新位置（保持另一条边不动）。
         at: Option<egui::Pos2>,
     },
+    /// 设置贴图不透明度（0–100 或 0–1 的界面值由调用方规范）。
     SetOpacity(f32),
+    /// 开关贴图鼠标穿透。
     ToggleClickThrough(bool),
     /// 「始终置顶」被用户改动：宿主据此改窗口层级。
     SetAlwaysOnTop(bool),
@@ -116,12 +124,18 @@ impl PinEdge {
 
     /// 这条边是否响应水平方向的拖动。
     fn horizontal(self) -> bool {
-        matches!(self, Self::E | Self::W | Self::Ne | Self::Nw | Self::Se | Self::Sw)
+        matches!(
+            self,
+            Self::E | Self::W | Self::Ne | Self::Nw | Self::Se | Self::Sw
+        )
     }
 
     /// 这条边是否响应垂直方向的拖动。
     fn vertical(self) -> bool {
-        matches!(self, Self::N | Self::S | Self::Ne | Self::Nw | Self::Se | Self::Sw)
+        matches!(
+            self,
+            Self::N | Self::S | Self::Ne | Self::Nw | Self::Se | Self::Sw
+        )
     }
 
     /// 这条边在水平方向上应该往哪边算（+1 = 把手往右拖是放大）。
@@ -244,6 +258,39 @@ fn scale_after_drag(
     (start_scale * (1.0 + rel)).clamp(MIN_SCALE, MAX_SCALE)
 }
 
+/// 从 egui 已交给缩放逻辑的 Ctrl+滚轮事件里还原滚动量。
+///
+/// egui 默认把 Ctrl+滚轮归入 `zoom_delta`，此时 `InputState::smooth_scroll_delta`
+/// 明确为 0，所以不透明度不能继续读平滑滚动。原始 `MouseWheel` 事件仍保留单位和
+/// 当时的修饰键：行/页换成一个足够越过旧阈值的等效滚动量，点已经是 egui 点。
+/// 向上滚为正（提高不透明度），与普通滚轮缩放的方向约定一致。
+fn ctrl_wheel_scroll(events: &[egui::Event]) -> f32 {
+    events
+        .iter()
+        .filter_map(|event| {
+            let egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            if !(modifiers.ctrl || modifiers.command) {
+                return None;
+            }
+            let scale = match unit {
+                egui::MouseWheelUnit::Point => 1.0,
+                egui::MouseWheelUnit::Line => 120.0,
+                egui::MouseWheelUnit::Page => 800.0,
+            };
+            let amount = delta.y * scale;
+            amount.is_finite().then_some(amount)
+        })
+        .sum()
+}
+
 /// 右键菜单：宽 200、行高 32、圆角 12（设计系统「窗口与弹层」档），内边距 6。
 /// 菜单「设计尺寸」（egui 点）。
 ///
@@ -287,9 +334,15 @@ pub struct Pin {
     window_size: Vec2,
     /// `zoom_within_window` 模式下窗口的固定尺寸（创建时确定，之后不再变）。
     base_window_size: Vec2,
+    /// 宿主提供的当前显示器/工作区绝对矩形（egui 点）。
+    ///
+    /// egui 的 `ViewportInfo` 只给 `monitor_size`，没有显示器原点；要正确处理
+    /// 主屏左/上方的负坐标副屏及右侧副屏，宿主可通过 [`Self::set_monitor_rect`]
+    /// 把当前显示器矩形传进来。未提供时退回保守的 [`infer_monitor_rect`]。
+    monitor_rect: Option<Rect>,
     menu_open: bool,
-    /// 为菜单额外撑出的窗口尺寸（与 `window_size` 同单位）；菜单关掉就归零。
-    /// `content_rect` 会把它折回去，所以撑窗口**不会**拉伸贴图。
+    /// 为菜单撑出后的完整目标窗口尺寸（egui 点），不是增量；菜单关掉就归零。
+    /// 常规模式下 [`Self::desired_window_size`] 用它与“内容 + 阴影”取大。
     menu_extra: Vec2,
     /// 撑大/挪动**之前**的窗口尺寸（物理像素），菜单开着期间用它当「窗口」来摆贴图。
     ///
@@ -326,6 +379,8 @@ pub struct Pin {
     drag_out_armed: Option<egui::Pos2>,
     /// 这次拖出用的是中键还是 Ctrl+左键（松手判断要用对按钮）。
     drag_out_middle: bool,
+    /// 已经按下中键、尚未拖动也尚未松开：跨帧保存，松开时才能判定为“中键单击”。
+    middle_click_pending: bool,
     /// 正从某条边/某个角拖拽缩放时记下的起点。
     ///
     /// 贴图窗口原先只有"整窗拖动"一种手感：鼠标贴到图边变成普通箭头，
@@ -362,6 +417,7 @@ impl Pin {
             shadow: config.shadow,
             window_size,
             base_window_size: window_size,
+            monitor_rect: None,
             menu_open: false,
             menu_extra: Vec2::ZERO,
             menu_window: Vec2::ZERO,
@@ -373,6 +429,7 @@ impl Pin {
             menu_pos_restore: None,
             drag_out_armed: None,
             drag_out_middle: false,
+            middle_click_pending: false,
             resize: None,
             theme,
             status: None,
@@ -424,11 +481,13 @@ impl Pin {
         // 这里曾经取 `max(base_window_size)`，于是窗口永远不小于"刚贴出来时的尺寸"——
         // 缩小（滚轮缩小、拖边缩小）只会让图变小、窗口留出一圈空边，拖边看起来就是
         // "拖了没反应"。菜单要的那块由 `menu_extra` 单独兜住，不需要再用基准尺寸兜底。
-        let with_menu = Vec2::new(
+        let content_with_margin = Vec2::new(
             content.w as f32 + margin * 2.0,
             content.h as f32 + margin * 2.0,
-        )
-        .max(self.menu_extra);
+        );
+        // `menu_extra` 在菜单期间保存的是完整目标 `need`（不是增量）。取大后窗口
+        // 才既装得下内容与阴影，也装得下整块菜单。
+        let with_menu = content_with_margin.max(self.menu_extra);
         Size::new(
             with_menu.x.round().max(1.0) as u32,
             with_menu.y.round().max(1.0) as u32,
@@ -507,11 +566,13 @@ impl Pin {
         )
     }
 
+    /// 当前不透明度（0.0–1.0）。
     #[must_use]
     pub fn opacity(&self) -> f32 {
         self.opacity
     }
 
+    /// 当前是否启用鼠标穿透。
     #[must_use]
     pub fn click_through(&self) -> bool {
         self.click_through
@@ -525,6 +586,16 @@ impl Pin {
         self.click_through = enabled;
     }
 
+    /// 更新当前显示器/工作区的绝对矩形（egui 点），供右键菜单贴边时使用。
+    ///
+    /// 多显示器下 egui 只提供 `monitor_size`，无法从它恢复显示器原点：主屏左侧的
+    /// 副屏坐标可以为负，右侧副屏也不从0开始。宿主能拿到当前显示器/工作区时应
+    /// 每帧调用这里；传 `None` 会退回窗口位置的保守推断。切换显示器后记得更新。
+    pub fn set_monitor_rect(&mut self, rect: Option<Rect>) {
+        self.monitor_rect = rect;
+    }
+
+    /// 当前是否请求始终置顶。
     #[must_use]
     pub fn always_on_top(&self) -> bool {
         self.always_on_top
@@ -660,7 +731,13 @@ impl Pin {
                 i.pointer.latest_pos(),
             )
         });
-
+        // egui 默认把 Ctrl+滚轮消费成 zoom（`smooth_scroll_delta` 会保持 0），
+        // 所以要调不透明度必须直接看本帧的原始滚轮事件。
+        let opacity_wheel = if ctrl {
+            ctx.input(|i| ctrl_wheel_scroll(&i.events))
+        } else {
+            0.0
+        };
 
         // ---- 边缘缩放：贴着图边/图角按下时改尺寸，图中间按下才是移动窗口 ----
         //
@@ -671,9 +748,7 @@ impl Pin {
         } else {
             hover.and_then(|p| edge_at_window(content, screen, p))
         };
-        if primary_pressed
-            && let Some(edge) = resize_edge
-        {
+        if primary_pressed && let Some(edge) = resize_edge {
             log::debug!(
                 "贴图拉边开始：{:?} 起点={:?} 内容={:?} 窗口={:?}",
                 edge,
@@ -696,7 +771,12 @@ impl Pin {
         if let Some(drag) = self.resize {
             if primary_down {
                 if let Some(now) = pointer {
-                    let next = scale_after_drag(drag.start_scale, drag.edge, now - drag.start, drag.start_content);
+                    let next = scale_after_drag(
+                        drag.start_scale,
+                        drag.edge,
+                        now - drag.start,
+                        drag.start_content,
+                    );
                     log::debug!(
                         "贴图拉边：{:?} 位移={:?} 下一缩放={:.4} 当前={:.4}",
                         drag.edge,
@@ -739,11 +819,12 @@ impl Pin {
         }
 
         // ---- 键盘 ----
-        let (escape, ctrl_c, ctrl_s) = ctx.input(|i| {
+        let (escape, ctrl_c, ctrl_s, ctrl_o) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Escape),
                 i.modifiers.ctrl && i.key_pressed(Key::C),
                 i.modifiers.ctrl && i.key_pressed(Key::S),
+                i.modifiers.ctrl && i.key_pressed(Key::O),
             )
         });
         if escape {
@@ -755,21 +836,35 @@ impl Pin {
         if ctrl_s {
             return Some(PinAction::Save);
         }
+        if ctrl_o {
+            return Some(PinAction::Ocr);
+        }
 
-        // ---- 中键单击：恢复 100%（中键**拖动**是拖出，见下）----
-        let mut middle_click_candidate = false;
+        // 中键单击候选必须跨帧存在：按下和松开通常落在不同 pass。主键按下/松开、
+        // 右键、或中键状态已经丢失（失焦后没有 release 事件）都取消候选；拖动成时
+        // 会在下面单独清除。
+        if primary_pressed
+            || primary_released
+            || secondary
+            || (self.middle_click_pending && !middle_down && !middle_released)
+        {
+            self.middle_click_pending = false;
+        }
 
         // ---- 滚轮：单独滚 = 缩放，Ctrl + 滚 = 不透明度（常见手感）----
         // `zoom_within_window` 时不发任何动作：内容已经在本帧按新缩放重绘，
         // 窗口尺寸保持原样，正是「只放大内容」的含义。
-        if ctrl && scroll.abs() > 0.1 {
-            if self.adjust_opacity(scroll) {
+        if ctrl {
+            if opacity_wheel.abs() > 0.1 && self.adjust_opacity(opacity_wheel) {
                 let text = fill!(tr!("不透明度 {}%"), format!("{:.0}", self.opacity * 100.0));
                 self.toast(ctx, text);
                 action = Some(PinAction::SetOpacity(self.opacity));
             }
         } else if self.zoom_by(scroll) && !self.zoom_within_window {
-            action = Some(PinAction::Resize { size: self.desired_window_size(), at: None });
+            action = Some(PinAction::Resize {
+                size: self.desired_window_size(),
+                at: None,
+            });
         }
 
         // ---- 右键菜单 ----
@@ -778,7 +873,10 @@ impl Pin {
             if self.menu_open {
                 // 菜单比贴图窗口大：先撑窗口，否则下半截会被窗口边界裁掉
                 self.grow_for_menu(ctx, hover.unwrap_or(screen.center()));
-                action = Some(PinAction::Resize { size: self.desired_window_size(), at: None });
+                action = Some(PinAction::Resize {
+                    size: self.desired_window_size(),
+                    at: None,
+                });
             }
         }
         if self.menu_open {
@@ -803,7 +901,8 @@ impl Pin {
             // 先只记下起点：一按下就起拖会把手抖当拖拽，必须先移动超过阈值。
             self.drag_out_armed = pointer.or(hover);
             self.drag_out_middle = middle;
-            middle_click_candidate = middle;
+            // 仅中键、且没有别的键同时按下才算中键单击候选；Ctrl+左键拖出不是单击。
+            self.middle_click_pending = middle && !primary_down && !primary_pressed;
         } else if hover.is_some() && primary_pressed && self.resize.is_none() {
             // 用系统的窗口拖拽，避免自己实现与 DPI 相关的位移换算
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
@@ -819,26 +918,37 @@ impl Pin {
             if !still_held {
                 // 松手了但没超过阈值：当成普通点击
                 self.drag_out_armed = None;
+                self.drag_out_middle = false;
             } else if let Some(now) = pointer
                 && (now - origin).length() > DRAG_OUT_THRESHOLD
             {
-                log::debug!("贴图起拖：距离 {:.1}（{}-drag）", (now - origin).length(), if self.drag_out_middle { "middle" } else { "ctrl+left" });
+                log::debug!(
+                    "贴图起拖：距离 {:.1}（{}-drag）",
+                    (now - origin).length(),
+                    if self.drag_out_middle {
+                        "middle"
+                    } else {
+                        "ctrl+left"
+                    }
+                );
                 // 拖成了：这一下就不是"中键单击"，不该再恢复缩放
                 self.drag_out_armed = None;
                 self.drag_out_middle = false;
-                middle_click_candidate = false;
+                self.middle_click_pending = false;
                 action = Some(PinAction::DragOut);
             }
         }
         // 中键单击（没拖成）→ 恢复 100%
-        if middle_released
-            && middle_click_candidate
-            && self.reset_zoom()
-            && !self.zoom_within_window
-        {
-            action = Some(PinAction::Resize { size: self.desired_window_size(), at: None });
+        if middle_released {
+            let was_middle_click = self.middle_click_pending;
+            self.middle_click_pending = false;
+            if was_middle_click && self.reset_zoom() && !self.zoom_within_window {
+                action = Some(PinAction::Resize {
+                    size: self.desired_window_size(),
+                    at: None,
+                });
+            }
         }
-        let _ = primary_released;
 
         // 按住 Ctrl 悬停时给一句提示：这个手势不看文档是猜不到的
         if ctrl && hover.is_some() && self.drag_out_armed.is_none() {
@@ -933,7 +1043,6 @@ impl Pin {
         }
     }
 
-
     /// 当前持有的纹理占多少字节（RGBA8，宽×高×4）。没建纹理就是 0。
     ///
     /// 贴图纹理是**惰性**创建的，所以这个数只在它真的显示过之后才非零。
@@ -964,7 +1073,8 @@ impl Pin {
                 std::borrow::Cow::Owned(cuter_core::frame::rounded_corners(&self.frame, radius))
             };
             let image = frame_to_color_image(&frame);
-            self.texture = Some(ctx.load_texture("cuter-pin", image, egui::TextureOptions::NEAREST));
+            self.texture =
+                Some(ctx.load_texture("cuter-pin", image, egui::TextureOptions::NEAREST));
         }
         self.texture.as_ref().expect("刚刚写入过")
     }
@@ -978,10 +1088,11 @@ impl Pin {
     /// 264×144 只撑到 330×180），菜单照样露不全。所以要**同时挪窗口**——
     /// 把窗口挪到「菜单整个落在显示器里」，挪出来的窟窿由 `menu_extra` 补上，
     /// 贴图在屏幕上的位置则靠 [`Self::menu_shift`] 补偿回来。
-    /// 菜单挪窗时窗口内框左上角要放到的位置（egui 点，绝对屏幕坐标）。
+    /// 菜单需要挪窗时，挪动**之前**窗口内框左上角的位置（egui 点，绝对屏幕坐标）。
     ///
-    /// 宿主用它把 `GeometryFix::target_pos` 对齐到同一个位置，免得两边各发一次
-    /// `OuterPosition` 互相覆盖（实验里就出现过宿主把窗口拖回原位、菜单又被裁掉）。
+    /// 这是关闭菜单后要恢复、也是宿主 `GeometryFix.target_pos` 应保持的最终位置。
+    /// 菜单开着时窗口由 `Pin` 自己临时挪到菜单能完整显示的位置（宿主侧 `pos_owned`
+    /// 为真，不会再发位置命令覆盖它）；关闭时 `Pin` 把窗口和几何目标都还原到这里。
     pub fn menu_target_origin(&self) -> Option<Pos2> {
         self.menu_pos_restore
     }
@@ -1013,12 +1124,23 @@ impl Pin {
         let at = self.menu_at.unwrap_or_else(|| at - ctx.viewport_rect().min);
         let (shift, need, anchor) = match (outer_now, monitor_size) {
             (Some(outer), Some(monitor)) if monitor.x > 0.0 && monitor.y > 0.0 => {
-                let placed = menu_placement(at, outer, current, monitor);
+                let monitor_rect = self
+                    .monitor_rect
+                    .unwrap_or_else(|| infer_monitor_rect(outer, current, monitor));
+                let placed = menu_placement(at, outer, current, monitor_rect);
+                // 必须先记下“挪动前”的真实位置，关闭菜单时才能回去；不能记新目标 origin。
+                if placed.shift_physical != Vec2::ZERO && self.menu_pos_restore.is_none() {
+                    self.menu_pos_restore = Some(outer);
+                }
                 // `anchor` 是窗口内坐标，与 `menu_rect` 同一把尺子。
                 // 位置按**绝对坐标**下发：窗口会被贴图和宿主各挪一次，用偏移会叠加成两倍。
                 // `OuterPosition` 收的就是 egui 点，这里不需要 ppp 换算。
                 self.send_menu_shift(ctx, placed.origin_physical, placed.shift_physical);
-                (placed.shift_physical, placed.need_physical, placed.anchor_physical)
+                (
+                    placed.shift_physical,
+                    placed.need_physical,
+                    placed.anchor_physical,
+                )
             }
             _ => {
                 let need = self.need_for_menu(at.to_pos2());
@@ -1035,35 +1157,30 @@ impl Pin {
         // 记下撑大前的窗口尺寸：`content_rect` 要按它摆贴图，才不会把菜单撑出来那块
         // 算进贴图里（贴图既不能挪位、也不能被拉长）。
         self.menu_window = current;
-        self.menu_extra = Vec2::new((need.x - current.x).max(0.0), (need.y - current.y).max(0.0));
+        // 保存**完整目标**，不是 `need - current` 增量：常规模式没有
+        // `base_window_size` 下限，`desired_window_size` 直接拿它与内容尺寸取大。
+        // 保存增量会让结果永远小于真正需要的 `need`（菜单仍被窗口裁掉）。
+        self.menu_extra = need;
         // 菜单是**贴着点击点 `at`** 画的，可窗口一挪，屏幕上同一处点在视口里的坐标就变了。
         // 把挪完之后的坐标记下来交给 `menu_rect`，免得菜单跑到窗口外被裁掉。
         self.menu_anchor = Some(anchor);
         // `menu_shift` 与 `window_size` 同为 egui 点：`content_rect` 要在同一坐标里补偿绘制。
         self.menu_shift = shift;
         self.menu_restore = Some(self.base_window_size);
-        // 菜单要的是**整块**尺寸（贴图 + 菜单都装下），不是增量：`desired_window_size`
-        // 拿 `base_window_size` 当最小值去和 `content + margin` 比，只塞增量的话它会取
-        // 后者，窗口压根不长（实测宽度停在 264 点，菜单右边被裁掉）。
+        // 固定窗口模式（`zoom_within_window`）直接返回 `base_window_size`；常规模式
+        // 由 `desired_window_size` 把上面的完整 `menu_extra` 与内容尺寸取大。
         self.base_window_size = need;
     }
 
     /// 菜单画在 `at` 处时要多大窗口才装得下（`at` 是视口坐标）。
     fn need_for_menu(&self, at: Pos2) -> Vec2 {
-        Vec2::new(
-            at.x + MENU_WIDTH + MENU_PAD,
-            at.y + MENU_HEIGHT + MENU_PAD,
-        )
+        Vec2::new(at.x + MENU_WIDTH + MENU_PAD, at.y + MENU_HEIGHT + MENU_PAD)
     }
 
     /// 把窗口挪到 `origin`（窗口内框左上角的**绝对**屏幕坐标，egui 点）。
     ///
-    /// 传绝对坐标而不是偏移：窗口会被贴图（这里）和宿主（`GeometryFix`）各下发布局一次，
-    /// 用「当前 `outer_rect` + 偏移」会让两次位移叠加，菜单反而跑出屏幕。
+    /// 只负责下发临时挪窗命令；挪动前要恢复的原位置由 `grow_for_menu` 单独保存。
     fn send_menu_shift(&mut self, ctx: &egui::Context, origin: Pos2, shift: Vec2) {
-        if self.menu_pos_restore.is_none() {
-            self.menu_pos_restore = Some(origin);
-        }
         if shift == self.menu_shift_sent {
             return; // 已经下发过，别每帧都发（会打断用户手动拖动窗口）
         }
@@ -1090,7 +1207,10 @@ impl Pin {
         self.menu_window = Vec2::ZERO;
         self.base_window_size = restore;
         self.menu_extra = Vec2::ZERO;
-        *action = Some(PinAction::Resize { size: self.desired_window_size(), at: None });
+        *action = Some(PinAction::Resize {
+            size: self.desired_window_size(),
+            at: None,
+        });
     }
 
     fn menu_rect(&self, screen: Rect, at: Pos2) -> Rect {
@@ -1133,17 +1253,20 @@ impl Pin {
                         ui.set_width(rect.width() - f32::from(MENU_PADDING) * 2.0);
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                        let (_, response) = menu_row(ui, &theme, tr!("复制"), Some("Ctrl+C"), false);
+                        let (_, response) =
+                            menu_row(ui, &theme, tr!("复制"), Some("Ctrl+C"), false);
                         if response.clicked() {
                             action = Some(PinAction::Copy);
                             close = true;
                         }
-                        let (_, response) = menu_row(ui, &theme, tr!("保存为…"), Some("Ctrl+S"), false);
+                        let (_, response) =
+                            menu_row(ui, &theme, tr!("保存为…"), Some("Ctrl+S"), false);
                         if response.clicked() {
                             action = Some(PinAction::Save);
                             close = true;
                         }
-                        let (_, response) = menu_row(ui, &theme, tr!("识别文字"), Some("Ctrl+O"), false);
+                        let (_, response) =
+                            menu_row(ui, &theme, tr!("识别文字"), Some("Ctrl+O"), false);
                         if response.clicked() {
                             action = Some(PinAction::Ocr);
                             close = true;
@@ -1168,7 +1291,8 @@ impl Pin {
                         if ui
                             .put(
                                 slider,
-                                egui::Slider::new(&mut self.opacity, MIN_OPACITY..=1.0).show_value(false),
+                                egui::Slider::new(&mut self.opacity, MIN_OPACITY..=1.0)
+                                    .show_value(false),
                             )
                             .changed()
                         {
@@ -1211,7 +1335,8 @@ impl Pin {
 
                         menu_separator(ui, &theme);
 
-                        let (_, response) = menu_row(ui, &theme, tr!("关闭贴图"), Some("Esc"), false);
+                        let (_, response) =
+                            menu_row(ui, &theme, tr!("关闭贴图"), Some("Esc"), false);
                         if response.clicked() {
                             action = Some(PinAction::Close);
                             close = true;
@@ -1228,7 +1353,8 @@ impl Pin {
 
 /// 为「右键菜单整个可见」算出来的窗口摆放方案。
 ///
-/// 全部是**物理像素**（`Vec2`/`Pos2` 而不是 egui 点），调用方自己乘 `pixels_per_point`。
+/// 字段名里的 `physical` 是历史遗留；实际数值全是 **egui 点**，与 `outer_rect` /
+/// `ViewportCommand::OuterPosition` 同一把尺子。
 #[derive(Debug, Clone, Copy)]
 struct MenuPlacement {
     /// 窗口内框左上角在屏幕上应该放到的位置（物理像素，绝对值）。
@@ -1261,7 +1387,8 @@ struct MenuPlacement {
 /// * `local`：菜单左上角相对**窗口原点**的偏移（点，= 点击点 − 窗口原点）；
 /// * `outer`：窗口内框左上角**当前**在屏幕上的坐标（点）；
 /// * `original`：当前窗口内框尺寸（点）；
-/// * `monitor`：**显示器**尺寸（点）。
+/// * `monitor`：当前显示器/工作区的**绝对矩形**（点）。不能只传尺寸后假设
+///   显示器从 `(0,0)` 开始：主屏左侧副屏坐标是负数，右侧副屏也不从 0 开始。
 ///
 /// 关键事实：菜单是 `Area::fixed_pos` 画在**窗口视口**里的，它的屏幕位置是
 /// `origin + anchor`（`anchor` 是菜单在窗口里的落点）。窗口往左上让 `shift`（`origin = outer + shift`）
@@ -1294,22 +1421,50 @@ struct MenuPlacement {
 ///
 /// 其中 `need = max(original, screen - origin + menu + pad)`，代入第一、二条都恰好成立；
 /// 剩下就只有 `origin + need <= work` 与 `origin <= outer`，逐轴求解见 [`axis_fit`]。
-fn menu_placement(local: Vec2, outer: Pos2, original: Vec2, monitor: Vec2) -> MenuPlacement {
+fn menu_placement(local: Vec2, outer: Pos2, original: Vec2, monitor: Rect) -> MenuPlacement {
     let menu = Vec2::new(MENU_WIDTH, MENU_HEIGHT);
     // 菜单右/下沿留 [`MENU_PAD`] 余量：窗口外框比内框略大、菜单还有描边和投影。
     let pad = MENU_PAD;
-    let work = Vec2::new(monitor.x.max(1.0), monitor.y.max(1.0));
+    let monitor_min = Pos2::new(monitor.min.x, monitor.min.y);
+    let monitor_max = Pos2::new(
+        monitor.max.x.max(monitor.min.x + 1.0),
+        monitor.max.y.max(monitor.min.y + 1.0),
+    );
+    // 显示器比菜单还小时，两个上界会小于左/上边界：此时允许菜单贴住显示器
+    // 左/上沿，多出来的部分由系统裁掉，但绝不把 min/max 反序传给 clamp。
+    let max_screen = Pos2::new(
+        (monitor_max.x - menu.x - pad).max(monitor_min.x),
+        (monitor_max.y - menu.y - pad).max(monitor_min.y),
+    );
 
-    // 1) 菜单的**屏幕**落点：钉在点击处 `outer + local`，贴到屏幕边就沿边贴住。
-    //    屏幕比菜单还小时 `work - menu - pad` 为负，夹完菜单跑到屏幕上沿外侧，这时
-    //    「能露多少露多少」——多出来的一截由窗口/屏幕裁掉。
-    let screen = (outer.to_vec2() + local).min(work - menu - Vec2::splat(pad));
+    // 1) 菜单的**绝对屏幕**落点：钉在点击处 `outer + local`，贴到当前显示器任一边
+    //    就沿该边夹住。负坐标副屏与右侧副屏都在同一套绝对坐标里求解。
+    let preferred = Pos2::new(outer.x + local.x, outer.y + local.y);
+    let screen = Pos2::new(
+        preferred.x.clamp(monitor_min.x, max_screen.x),
+        preferred.y.clamp(monitor_min.y, max_screen.y),
+    );
 
     // 2) 逐轴求窗口原点：菜单想钉在屏幕 `screen` 处，贴图仍在屏幕 `outer` 处。窗口原点
     //    `origin` 同时决定两者的窗口内落点（菜单 `screen - origin`、贴图 `outer - origin`），
-    //    约束与取法见 [`axis_fit`] —— 放得下时一步都不挪，放不下才往左上让。
-    let (origin_x, need_x) = axis_fit(screen.x, local.x, menu.x + pad, original.x, outer.x);
-    let (origin_y, need_y) = axis_fit(screen.y, local.y, menu.y + pad, original.y, outer.y);
+    //    约束与取法见 [`axis_fit`] —— 放得下时一步都不挪，放不下才在当前显示器内往左上让，
+    //    绝不跨到另一块屏的坐标系里。
+    let (origin_x, need_x) = axis_fit(
+        screen.x,
+        local.x,
+        menu.x + pad,
+        original.x,
+        outer.x,
+        monitor_min.x,
+    );
+    let (origin_y, need_y) = axis_fit(
+        screen.y,
+        local.y,
+        menu.y + pad,
+        original.y,
+        outer.y,
+        monitor_min.y,
+    );
 
     // 3) 菜单在窗口内的落点 = 屏幕落点 - 窗口原点。窗口让出去多少，这里就补回来多少，
     //    所以菜单在屏幕上纹丝不动。
@@ -1325,35 +1480,66 @@ fn menu_placement(local: Vec2, outer: Pos2, original: Vec2, monitor: Vec2) -> Me
         origin_physical: origin.to_pos2(),
         shift_physical: shift,
         need_physical: need,
-        anchor_physical: anchor.to_pos2(),
+        anchor_physical: anchor,
     }
 }
 
-
 /// 单轴求解：返回 `(窗口原点, 窗口尺寸)`。
 ///
-/// `screen` 是菜单**想落**的屏幕坐标（还没夹屏幕），`menu` 已含 [`MENU_PAD`] 留白，
-/// `local` 是点击点在窗口内的偏移，`original`/`outer` 是贴图尺寸与窗口内框原点。
+/// `screen` 是菜单夹过显示器边界后的**绝对屏幕**坐标，`menu` 已含 [`MENU_PAD`] 留白，
+/// `local` 是点击点在窗口内的偏移，`original`/`outer` 是贴图尺寸与窗口内框绝对原点，
+/// `monitor_min` 是当前显示器左/上沿的绝对坐标（可为负）。
 /// 窗口原点 `origin` 一旦离开 `outer`，贴图在窗口里的落点就要往右下补 `outer - origin`
 /// （`content_rect` 负责），菜单的窗口内落点则是 `screen - origin`。于是：
 ///
 /// ```text
-/// origin = clamp(screen - local, 0, outer)     菜单钉在屏幕上，窗口只往左上让
+/// origin = clamp(screen - local, monitor_min, outer)   菜单钉在屏幕上，窗口只在当前屏内往左上让
 /// need   = max(original - (origin - outer), (screen - origin) + menu)
 /// ```
 ///
 /// `original - (origin - outer)` 是贴图让位后需要的宽度（`outer + original - origin`），
 /// 另一项是菜单右/下沿。窗口的无边框 + 全透明区域允许伸到屏幕外，所以窗口自身不必
-/// 整块进屏 —— 真正要进屏的是菜单。屏幕连菜单都装不下时 `origin` 落到 0、
+/// 整块进屏 —— 真正要进屏的是菜单。屏幕连菜单都装不下时 `origin` 落到 `monitor_min`、
 /// `menu_rect` 再把露不出的那截夹回窗口内，能露多少露多少，绝不 panic。
-fn axis_fit(screen: f32, local: f32, menu: f32, original: f32, outer: f32) -> (f32, f32) {
-    let origin = (screen - local).clamp(0.0, outer);
+fn axis_fit(
+    screen: f32,
+    local: f32,
+    menu: f32,
+    original: f32,
+    outer: f32,
+    monitor_min: f32,
+) -> (f32, f32) {
+    // 正常情况下当前窗口原点在当前显示器内（monitor_min <= outer）。真的遇到过
+    // 不一致的输入时也不制造 min > max 的 clamp：至多保持原位。
+    let low = monitor_min.min(outer);
+    let origin = (screen - local).clamp(low, outer);
     let need = (original - (origin - outer))
         .max(screen - origin + menu)
         .max(1.0);
     (origin, need)
 }
 
+/// egui `ViewportInfo` 只有当前显示器尺寸、没有原点时，为菜单推断一个保守的绝对矩形。
+///
+/// 主屏（原点为 0）可直接判定。其它屏只能根据窗口绝对位置反推：把当前窗口的
+/// 右/下沿当作推定显示器的右/下沿，保证窗口完整落在推定矩形内，菜单据此夹边就不会
+/// 被投影到主屏坐标，也不会对负数调用 `clamp(0, outer)`。它不是真正的显示器位置；
+/// 宿主调用 [`Pin::set_monitor_rect`] 后才会在副屏任意位置得到精确的贴边行为。
+fn infer_monitor_rect(outer: Pos2, window: Vec2, monitor_size: Vec2) -> Rect {
+    let size = Vec2::new(monitor_size.x.max(1.0), monitor_size.y.max(1.0));
+    let on_primary = outer.x >= 0.0 && outer.y >= 0.0 && outer.x < size.x && outer.y < size.y;
+    let origin = if on_primary {
+        Pos2::ZERO
+    } else {
+        // 对右侧副屏：outer.x 可能远大于 monitor_size.x；取“窗口右沿 - 屏宽”作为
+        // 保守原点，它 <= outer.x，窗口必在矩形内。负坐标副屏同理且不会出现 min>max。
+        Pos2::new(
+            (outer.x + window.x - size.x).min(outer.x),
+            (outer.y + window.y - size.y).min(outer.y),
+        )
+    };
+    Rect::from_min_size(origin, size)
+}
 
 /// 菜单一行：左侧标签、右侧快捷键提示；hover 用 `accent/subtle` 高亮（圆角 8）。
 fn menu_row(
@@ -1364,10 +1550,8 @@ fn menu_row(
     danger: bool,
 ) -> (Rect, egui::Response) {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(width, MENU_ROW_HEIGHT),
-        egui::Sense::click(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, MENU_ROW_HEIGHT), egui::Sense::click());
     if response.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(8), theme.accent_subtle);
@@ -1377,7 +1561,11 @@ fn menu_row(
         egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::proportional(13.0),
-        if danger { theme.danger } else { theme.on_surface },
+        if danger {
+            theme.danger
+        } else {
+            theme.on_surface
+        },
     );
     if let Some(hint) = hint {
         ui.painter().text(
@@ -1405,7 +1593,10 @@ fn menu_toggle(
 ) -> bool {
     let size = Vec2::new(28.0, 16.0);
     let track = Rect::from_min_size(
-        Pos2::new(row.right() - MENU_PAD_X - size.x, row.center().y - size.y / 2.0),
+        Pos2::new(
+            row.right() - MENU_PAD_X - size.x,
+            row.center().y - size.y / 2.0,
+        ),
         size,
     );
     // 胶囊自己也要可点（鼠标停在钮上时指针该变成手型），但**判定**用整行：
@@ -1415,15 +1606,22 @@ fn menu_toggle(
         ui.id().with(("pin-menu-toggle", (row.top() * 10.0) as i32)),
         egui::Sense::click(),
     );
-    let fill = if *on { theme.accent } else { theme.surface_sunken };
+    let fill = if *on {
+        theme.accent
+    } else {
+        theme.surface_sunken
+    };
     ui.painter().rect_filled(track, CornerRadius::same(8), fill);
     let knob_x = if *on {
         track.right() - 8.0
     } else {
         track.left() + 8.0
     };
-    ui.painter()
-        .circle_filled(Pos2::new(knob_x, track.center().y), 6.0, egui::Color32::WHITE);
+    ui.painter().circle_filled(
+        Pos2::new(knob_x, track.center().y),
+        6.0,
+        egui::Color32::WHITE,
+    );
     if switch.clicked() || row_response.clicked() {
         *on = !*on;
         return true;
@@ -1567,7 +1765,7 @@ mod tests {
             Vec2::new(132.0, 72.0),
             Pos2::new(100.0, 100.0),
             Vec2::new(264.0, 144.0),
-            Vec2::new(1920.0, 1080.0),
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)),
         );
         assert_eq!(placement.shift_physical, Vec2::ZERO);
         assert_eq!(placement.anchor_physical, Pos2::new(132.0, 72.0));
@@ -1586,7 +1784,7 @@ mod tests {
     fn menu_placement_grows_the_window_in_place_at_the_bottom_right_corner() {
         let outer = Pos2::new(1324.8, 718.4);
         let original = Vec2::new(211.2, 115.2);
-        let monitor = Vec2::new(1536.0, 864.0);
+        let monitor = Rect::from_min_size(Pos2::ZERO, Vec2::new(1536.0, 864.0));
         let local = Vec2::new(105.6, 56.8);
         let placement = menu_placement(local, outer, original, monitor);
 
@@ -1609,12 +1807,16 @@ mod tests {
             placement.anchor_physical.x + MENU_WIDTH + MENU_PAD <= placement.need_physical.x + 0.01
         );
         assert!(
-            placement.anchor_physical.y + MENU_HEIGHT + MENU_PAD <= placement.need_physical.y + 0.01
+            placement.anchor_physical.y + MENU_HEIGHT + MENU_PAD
+                <= placement.need_physical.y + 0.01
         );
         // 菜单右/下沿进屏。
-        assert!(outer.x + placement.shift_physical.x + local.x + MENU_WIDTH + MENU_PAD <= monitor.x);
         assert!(
-            outer.y + placement.shift_physical.y + local.y + MENU_HEIGHT + MENU_PAD <= monitor.y
+            outer.x + placement.shift_physical.x + local.x + MENU_WIDTH + MENU_PAD <= monitor.max.x
+        );
+        assert!(
+            outer.y + placement.shift_physical.y + local.y + MENU_HEIGHT + MENU_PAD
+                <= monitor.max.y
         );
         // 贴图留在窗口内、位置不变（`content_rect` 靠 `menu_shift` 折回去）。
         assert!(placement.need_physical.x >= original.x);
@@ -1632,7 +1834,7 @@ mod tests {
         let outer = Pos2::new(1656.0, 898.0);
         let original = Vec2::new(264.0, 144.0);
         // 比菜单还矮的屏幕：菜单自己就要 288 + 10 点，纵向一定塞不下。
-        let monitor = Vec2::new(1920.0, 400.0);
+        let monitor = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 400.0));
         let local = Vec2::new(132.0, 72.0);
         let placement = menu_placement(local, outer, original, monitor);
 
@@ -1658,7 +1860,8 @@ mod tests {
             placement.anchor_physical.x + MENU_WIDTH + MENU_PAD <= placement.need_physical.x + 0.01
         );
         assert!(
-            placement.anchor_physical.y + MENU_HEIGHT + MENU_PAD <= placement.need_physical.y + 0.01
+            placement.anchor_physical.y + MENU_HEIGHT + MENU_PAD
+                <= placement.need_physical.y + 0.01
         );
         // 贴图也让得进窗口（屏幕装不下时贴图会滑出窗口，但仍不得 panic）。
         assert!(placement.need_physical.x.is_finite() && placement.need_physical.y.is_finite());
@@ -1675,11 +1878,16 @@ mod tests {
         let before = pinned.content_rect();
 
         let local = Vec2::new(40.0, 72.0);
-        let placement = menu_placement(local, outer, original, Vec2::new(1920.0, 1080.0));
+        let placement = menu_placement(
+            local,
+            outer,
+            original,
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)),
+        );
         assert_eq!(placement.shift_physical, Vec2::ZERO);
         assert_eq!(placement.need_physical, Vec2::new(250.0, 370.0));
         pinned.menu_window = original;
-        pinned.menu_extra = placement.need_physical - original;
+        pinned.menu_extra = placement.need_physical;
         pinned.menu_shift = placement.shift_physical;
         pinned.window_size = placement.need_physical;
 
@@ -1701,14 +1909,19 @@ mod tests {
 
         let local = Vec2::new(40.0, 72.0);
         // 竖直：needed = 400（贴图比菜单高），屏幕只有 400 → 窗口塞不下 → 得挪。
-        let placement = menu_placement(local, outer, original, Vec2::new(1920.0, 400.0));
+        let placement = menu_placement(
+            local,
+            outer,
+            original,
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 400.0)),
+        );
         assert!(
             placement.shift_physical.y.abs() > 0.01,
             "这个用例要逼出非零挪动量，实际={:?}",
             placement.shift_physical
         );
         pinned.menu_window = original;
-        pinned.menu_extra = placement.need_physical - original;
+        pinned.menu_extra = placement.need_physical;
         pinned.menu_shift = placement.shift_physical;
         pinned.window_size = placement.need_physical;
 
@@ -1740,13 +1953,21 @@ mod tests {
 
         // 往下滚：一格 5%
         assert!(pinned.adjust_opacity(-120.0));
-        assert!((pinned.opacity - 0.95).abs() < 1e-6, "实际={}", pinned.opacity);
+        assert!(
+            (pinned.opacity - 0.95).abs() < 1e-6,
+            "实际={}",
+            pinned.opacity
+        );
 
         // 一路滚到底：夹在 MIN_OPACITY，而不是掉到 0（0 = 完全看不见，用户就找不回来了）
         for _ in 0..100 {
             pinned.adjust_opacity(-120.0);
         }
-        assert!((pinned.opacity - MIN_OPACITY).abs() < 1e-6, "实际={}", pinned.opacity);
+        assert!(
+            (pinned.opacity - MIN_OPACITY).abs() < 1e-6,
+            "实际={}",
+            pinned.opacity
+        );
         assert!(!pinned.adjust_opacity(-120.0), "到底之后不该再报变化");
     }
 
@@ -1775,7 +1996,10 @@ mod tests {
         assert_eq!(edge_at(content, egui::pos2(11.0, 11.0)), Some(PinEdge::Nw));
         assert_eq!(edge_at(content, egui::pos2(209.0, 11.0)), Some(PinEdge::Ne));
         assert_eq!(edge_at(content, egui::pos2(11.0, 109.0)), Some(PinEdge::Sw));
-        assert_eq!(edge_at(content, egui::pos2(209.0, 109.0)), Some(PinEdge::Se));
+        assert_eq!(
+            edge_at(content, egui::pos2(209.0, 109.0)),
+            Some(PinEdge::Se)
+        );
         // 离得太远：不算抓手（否则整张图都变成"拉边"）
         assert_eq!(edge_at(content, egui::pos2(110.0, 120.0)), None);
     }
@@ -1786,16 +2010,37 @@ mod tests {
         let content = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 100.0));
         let window = content.expand(8.0);
         // 窗口最外层（阴影里）也是边
-        assert_eq!(edge_at_window(content, window, egui::pos2(3.0, 60.0)), Some(PinEdge::W));
-        assert_eq!(edge_at_window(content, window, egui::pos2(217.0, 60.0)), Some(PinEdge::E));
-        assert_eq!(edge_at_window(content, window, egui::pos2(110.0, 3.0)), Some(PinEdge::N));
-        assert_eq!(edge_at_window(content, window, egui::pos2(110.0, 117.0)), Some(PinEdge::S));
+        assert_eq!(
+            edge_at_window(content, window, egui::pos2(3.0, 60.0)),
+            Some(PinEdge::W)
+        );
+        assert_eq!(
+            edge_at_window(content, window, egui::pos2(217.0, 60.0)),
+            Some(PinEdge::E)
+        );
+        assert_eq!(
+            edge_at_window(content, window, egui::pos2(110.0, 3.0)),
+            Some(PinEdge::N)
+        );
+        assert_eq!(
+            edge_at_window(content, window, egui::pos2(110.0, 117.0)),
+            Some(PinEdge::S)
+        );
         // 阴影角上就是角
-        assert_eq!(edge_at_window(content, window, egui::pos2(3.0, 3.0)), Some(PinEdge::Nw));
+        assert_eq!(
+            edge_at_window(content, window, egui::pos2(3.0, 3.0)),
+            Some(PinEdge::Nw)
+        );
         // 中间仍然是移动窗口
-        assert_eq!(edge_at_window(content, window, egui::pos2(110.0, 60.0)), None);
+        assert_eq!(
+            edge_at_window(content, window, egui::pos2(110.0, 60.0)),
+            None
+        );
         // 窗口外面不算
-        assert_eq!(edge_at_window(content, window, egui::pos2(240.0, 60.0)), None);
+        assert_eq!(
+            edge_at_window(content, window, egui::pos2(240.0, 60.0)),
+            None
+        );
     }
 
     /// 拉边 = 等比缩放，而且越拉越大、往回收会变小。
@@ -1819,5 +2064,363 @@ mod tests {
         assert!((tiny - MIN_SCALE).abs() < 1e-6, "实际={tiny}");
         let huge = scale_after_drag(1.0, PinEdge::E, egui::vec2(5000.0, 0.0), content);
         assert!((huge - MAX_SCALE).abs() < 1e-6, "实际={huge}");
+    }
+
+    fn wheel_event(
+        unit: egui::MouseWheelUnit,
+        delta: Vec2,
+        modifiers: egui::Modifiers,
+    ) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit,
+            delta,
+            phase: egui::TouchPhase::Move,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn ctrl_wheel_opacity_decodes_raw_events_but_plain_scroll_does_not() {
+        let up = wheel_event(
+            egui::MouseWheelUnit::Line,
+            Vec2::new(0.0, 1.0),
+            egui::Modifiers::CTRL,
+        );
+        let down = wheel_event(
+            egui::MouseWheelUnit::Point,
+            Vec2::new(0.0, -12.0),
+            egui::Modifiers::CTRL,
+        );
+        let plain = wheel_event(
+            egui::MouseWheelUnit::Line,
+            Vec2::new(0.0, 1.0),
+            egui::Modifiers::NONE,
+        );
+        let horizontal = wheel_event(
+            egui::MouseWheelUnit::Point,
+            Vec2::new(20.0, 0.0),
+            egui::Modifiers::CTRL,
+        );
+
+        assert_eq!(ctrl_wheel_scroll(std::slice::from_ref(&up)), 120.0);
+        assert_eq!(ctrl_wheel_scroll(&[down]), -12.0);
+        assert_eq!(ctrl_wheel_scroll(&[plain]), 0.0);
+        assert_eq!(ctrl_wheel_scroll(&[horizontal]), 0.0);
+
+        // 恢复出的量走不透明度步进，同时不改变缩放/内容尺寸。
+        let mut pinned = pin_with(|_| {});
+        pinned.opacity = 0.5;
+        let before = pinned.content_size();
+        assert!(pinned.adjust_opacity(ctrl_wheel_scroll(&[up])));
+        assert!((pinned.opacity - 0.55).abs() < 1e-6);
+        assert_eq!(pinned.content_size(), before);
+        assert!(pinned.adjust_opacity(ctrl_wheel_scroll(&[wheel_event(
+            egui::MouseWheelUnit::Point,
+            Vec2::new(0.0, -12.0),
+            egui::Modifiers::CTRL,
+        )])));
+        assert!((pinned.opacity - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn menu_placement_supports_negative_coordinates_on_a_left_monitor() {
+        // 主屏 1920×1080 在 (0,0)，副屏在主屏左侧 [-1920,0)。窗口左上角为负。
+        let monitor = Rect::from_min_size(Pos2::new(-1920.0, 0.0), Vec2::new(1920.0, 1080.0));
+        let outer = Pos2::new(-1600.0, 120.0);
+        let original = Vec2::new(264.0, 144.0);
+        let local = Vec2::new(132.0, 72.0);
+
+        let placement = menu_placement(local, outer, original, monitor);
+        assert_eq!(
+            placement.shift_physical,
+            Vec2::ZERO,
+            "副屏中段放得下菜单，不该动窗"
+        );
+        assert_eq!(placement.anchor_physical, local.to_pos2());
+        assert_eq!(
+            placement.need_physical,
+            Vec2::new(132.0 + 210.0, 72.0 + 298.0)
+        );
+
+        // 菜单绝对落点必须仍在左侧副屏内，而不是被夹到主屏的 [0,1920]。
+        let menu_min = outer + placement.shift_physical + placement.anchor_physical.to_vec2();
+        assert!((menu_min.x - (-1468.0)).abs() < 0.01);
+        assert!(menu_min.x >= monitor.min.x && menu_min.y >= monitor.min.y);
+        assert!(menu_min.x + MENU_WIDTH + MENU_PAD <= monitor.max.x);
+        assert!(menu_min.y + MENU_HEIGHT + MENU_PAD <= monitor.max.y);
+    }
+
+    #[test]
+    fn menu_placement_stays_on_a_right_secondary_monitor() {
+        // 主屏 [0,1920)，副屏 [1920,3840)。窗口在右侧副屏右下区域。
+        let monitor = Rect::from_min_size(Pos2::new(1920.0, 0.0), Vec2::new(1920.0, 1080.0));
+        let outer = Pos2::new(3486.0, 718.4);
+        let original = Vec2::new(264.0, 144.0);
+        let local = Vec2::new(132.0, 72.0);
+
+        let placement = menu_placement(local, outer, original, monitor);
+        assert!(placement.origin_physical.x >= monitor.min.x);
+        assert_eq!(
+            placement.origin_physical.x, 3486.0,
+            "不能把右侧副屏的窗口挪回主屏坐标"
+        );
+        assert_eq!(placement.shift_physical.x, 0.0);
+        assert!((placement.shift_physical.y + 8.4).abs() < 0.01);
+        assert!((placement.need_physical.x - 342.0).abs() < 0.01);
+        assert!((placement.need_physical.y - 370.0).abs() < 0.01);
+        assert!(placement.anchor_physical.x + MENU_WIDTH + MENU_PAD <= placement.need_physical.x);
+
+        let menu_min = placement.origin_physical.to_vec2() + placement.anchor_physical.to_vec2();
+        assert!(menu_min.x >= monitor.min.x && menu_min.y >= monitor.min.y);
+        assert!(menu_min.x + MENU_WIDTH + MENU_PAD <= monitor.max.x);
+        assert!(menu_min.y + MENU_HEIGHT + MENU_PAD <= monitor.max.y);
+    }
+
+    #[test]
+    fn inferred_monitor_rect_keeps_negative_and_secondary_windows_inside() {
+        let window = Vec2::new(264.0, 144.0);
+        let size = Vec2::new(1920.0, 1080.0);
+        let primary = infer_monitor_rect(Pos2::new(100.0, 100.0), window, size);
+        assert_eq!(primary.min, Pos2::ZERO);
+
+        for origin in [Pos2::new(-1700.0, 100.0), Pos2::new(3576.0, 900.0)] {
+            let inferred = infer_monitor_rect(origin, window, size);
+            assert!(
+                inferred.contains(origin),
+                "窗口左上角必须在推定显示器内：{inferred:?}"
+            );
+            assert!(
+                inferred.expand(0.5).contains(origin + window),
+                "窗口右下角必须在推定显示器内：{inferred:?}"
+            );
+            assert!(inferred.min.x <= origin.x && inferred.min.y <= origin.y);
+        }
+    }
+
+    fn raw_pin_input(
+        screen: Rect,
+        outer: Rect,
+        monitor: Vec2,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> egui::RawInput {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        raw.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                outer_rect: Some(outer),
+                monitor_size: Some(monitor),
+                focused: Some(true),
+                ..Default::default()
+            },
+        );
+        raw
+    }
+
+    /// 测试里直接丢弃 `FullOutput` 会触发 epaint 的“TexturesDelta 未处理”断言，
+    /// 这里统一清空纹理增量，避免把后台渲染队列的断言误当成业务失败。
+    fn run_ui_clean(ctx: &egui::Context, raw: egui::RawInput, mut run: impl FnMut(&mut egui::Ui)) {
+        let mut output = ctx.run_ui(raw, |ui| run(ui));
+        output.textures_delta.clear();
+    }
+
+    /// 回归：`grow_for_menu` 必须保存完整的 `need`，不能只保存 `need-current` 增量。
+    #[test]
+    fn opening_menu_grows_window_to_the_full_required_extent() {
+        let ctx = egui::Context::default();
+        let mut pinned = pin_with(|_| {});
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 50.0));
+        let raw = raw_pin_input(
+            screen,
+            Rect::from_min_size(Pos2::new(100.0, 100.0), screen.size()),
+            Vec2::new(1920.0, 1080.0),
+            Vec::new(),
+            0.0,
+        );
+
+        run_ui_clean(&ctx, raw, |ui| {
+            pinned.grow_for_menu(ui.ctx(), Pos2::new(50.0, 25.0));
+        });
+
+        // 点击点 (50,25) + 菜单 200×288 + 留白10：目标应是 260×323，
+        // 而不是旧实现保存的增量 (160,273)。
+        assert_eq!(pinned.menu_extra, Vec2::new(260.0, 323.0));
+        assert_eq!(pinned.menu_target_size(), Vec2::new(260.0, 323.0));
+        assert_eq!(pinned.desired_window_size(), Size::new(260, 323));
+    }
+
+    /// 回归：菜单为贴边挪窗后，保存的必须是挪动前原点；关闭时把窗口还原到那里。
+    #[test]
+    fn menu_remembers_pre_move_origin_and_restores_it_on_close() {
+        let ctx = egui::Context::default();
+        let mut pinned = pin_with(|_| {});
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 50.0));
+        let original_origin = Pos2::new(1500.0, 800.0);
+        let raw = raw_pin_input(
+            screen,
+            Rect::from_min_size(original_origin, screen.size()),
+            Vec2::new(1536.0, 864.0),
+            Vec::new(),
+            0.0,
+        );
+
+        let mut restored_action = None;
+        run_ui_clean(&ctx, raw, |ui| {
+            pinned.grow_for_menu(ui.ctx(), Pos2::new(50.0, 25.0));
+            assert_ne!(pinned.menu_shift, Vec2::ZERO, "这个位置必须发生临时挪窗");
+            // 旧实现这里存的是挪动后的目标 (1276,541)，导致关闭后贴图永久左移上移。
+            assert_eq!(pinned.menu_target_origin(), Some(original_origin));
+
+            pinned.menu_open = false;
+            pinned.shrink_after_menu(ui.ctx(), &mut restored_action);
+        });
+
+        assert!(matches!(
+            restored_action,
+            Some(PinAction::Resize {
+                size: Size { w: 100, h: 50 },
+                at: None,
+            })
+        ));
+        assert_eq!(pinned.menu_shift, Vec2::ZERO);
+        assert_eq!(pinned.menu_target_origin(), None);
+        assert_eq!(pinned.desired_window_size(), Size::new(100, 50));
+    }
+
+    #[test]
+    fn middle_click_candidate_survives_until_release_and_restores_zoom() {
+        let ctx = egui::Context::default();
+        let mut pinned = pin_with(|_| {});
+        pinned.scale = 2.0;
+        let pos = Pos2::new(50.0, 25.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 50.0));
+        let outer = Rect::from_min_size(Pos2::new(100.0, 100.0), screen.size());
+
+        let press = raw_pin_input(
+            screen,
+            outer,
+            Vec2::new(1920.0, 1080.0),
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Middle,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.0,
+        );
+        let mut press_action = None;
+        run_ui_clean(&ctx, press, |ui| {
+            press_action = pinned.ui(ui.ctx());
+        });
+        assert_eq!(press_action, None);
+        assert!(
+            pinned.middle_click_pending,
+            "按下帧结束后仍要记得这是一个待判定的中键单击"
+        );
+
+        // 普通点击的按下与松开分属两个 pass；松开帧必须恢复 100%。
+        let release = raw_pin_input(
+            screen,
+            outer,
+            Vec2::new(1920.0, 1080.0),
+            vec![egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Middle,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            1.0 / 60.0,
+        );
+        let mut release_action = None;
+        run_ui_clean(&ctx, release, |ui| {
+            release_action = pinned.ui(ui.ctx());
+        });
+        assert!(!pinned.middle_click_pending);
+        assert_eq!(pinned.scale, 1.0, "跨帧松开的普通中键单击应恢复100%");
+        assert!(matches!(
+            release_action,
+            Some(PinAction::Resize {
+                size: Size { w: 100, h: 50 },
+                at: None,
+            })
+        ));
+    }
+
+    #[test]
+    fn ctrl_wheel_in_pin_ui_changes_opacity_without_zooming() {
+        let ctx = egui::Context::default();
+        let mut pinned = pin_with(|_| {});
+        pinned.opacity = 0.5;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 50.0));
+        let raw = raw_pin_input(
+            screen,
+            Rect::from_min_size(Pos2::new(100.0, 100.0), screen.size()),
+            Vec2::new(1920.0, 1080.0),
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::CTRL | egui::Modifiers::COMMAND),
+                wheel_event(
+                    egui::MouseWheelUnit::Line,
+                    Vec2::new(0.0, 1.0),
+                    egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+                ),
+            ],
+            0.0,
+        );
+
+        let mut action = None;
+        run_ui_clean(&ctx, raw, |ui| {
+            action = pinned.ui(ui.ctx());
+        });
+
+        assert!((pinned.opacity - 0.55).abs() < 1e-6);
+        assert_eq!(pinned.scale, 1.0, "Ctrl+滚轮不能顺带缩放");
+        assert_eq!(
+            pinned.desired_window_size(),
+            Size::new(100, 50),
+            "调不透明度不该改变窗口尺寸"
+        );
+        assert!(matches!(
+            action,
+            Some(PinAction::SetOpacity(value)) if (value - 0.55).abs() < 1e-6
+        ));
+    }
+
+    #[test]
+    fn plain_wheel_in_pin_ui_still_zooms_normally() {
+        let ctx = egui::Context::default();
+        let mut pinned = pin_with(|_| {});
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 50.0));
+        let raw = raw_pin_input(
+            screen,
+            Rect::from_min_size(Pos2::new(100.0, 100.0), screen.size()),
+            Vec2::new(1920.0, 1080.0),
+            vec![wheel_event(
+                egui::MouseWheelUnit::Line,
+                Vec2::new(0.0, 1.0),
+                egui::Modifiers::NONE,
+            )],
+            0.0,
+        );
+
+        let mut action = None;
+        run_ui_clean(&ctx, raw, |ui| {
+            action = pinned.ui(ui.ctx());
+        });
+
+        assert!(
+            pinned.scale > 1.0,
+            "普通滚轮仍应放大，实际 scale={}",
+            pinned.scale
+        );
+        assert!((pinned.opacity - 0.95).abs() < 1e-6);
+        assert!(matches!(action, Some(PinAction::Resize { .. })));
     }
 }

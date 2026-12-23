@@ -4,7 +4,7 @@ description = "Cuter 界面层：冻结遮罩、框选、标注画布、贴图�
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 cuter-core.workspace = true

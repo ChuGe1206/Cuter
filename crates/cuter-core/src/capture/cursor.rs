@@ -38,22 +38,28 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 #[cfg(windows)]
-use windows::Win32::Foundation::GetLastError;
+use windows::Win32::Foundation::{GetLastError, POINT};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ, SelectObject,
 };
 #[cfg(windows)]
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, HICON, ICONINFO,
+    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetCursorPos, GetIconInfo, HCURSOR, HICON, ICONINFO,
 };
 
 /// 当前鼠标光标：位图 + 热点 + 屏幕位置。
 #[derive(Clone, Debug)]
 pub struct CursorImage {
+    /// 带真实 alpha 的光标位图（已裁掉四周全透明空白）。
     pub image: Frame,
-    /// 热点在 `image` 内的相对坐标（光标"尖"的位置）。
+    /// 热点相对裁剪后 `image` 左上角的坐标（光标"尖"的位置）。
+    ///
+    /// 裁剪会把原热点所在像素一并保留，所以正常光标里它仍是非负且在 `image` 内；
+    /// 只有系统给出的源热点本来就超出原始位图时，才按有符号偏移原样保留。
     pub hotspot: Point,
     /// 取到光标那一刻系统报告的光标位置（全局物理坐标）。
     ///
@@ -178,11 +184,65 @@ pub fn cursor_position() -> Option<Point> {
     Some(position)
 }
 
+/// 直接取系统光标坐标，**不要求 CURSOR_SHOWING 标志**。
+///
+/// [`cursor_position`] 走 `GetCursorInfo`，当系统把光标临时标成不可见时会返回 None；
+/// 托盘菜单的 hover 轮询只需要坐标、不需要位图，用这个更可靠的入口。
+#[cfg(windows)]
+#[must_use]
+pub fn pointer_position() -> Option<Point> {
+    let mut point = POINT::default();
+    // SAFETY: point 是有效的可写 POINT。
+    unsafe { GetCursorPos(&raw mut point) }.ok()?;
+    Some(Point::new(point.x, point.y))
+}
+
+/// 非 Windows 平台：拿不到系统光标坐标。
+#[cfg(not(windows))]
+#[must_use]
+pub fn pointer_position() -> Option<Point> {
+    None
+}
+
 /// 非 Windows 平台：拿不到光标位置。
 #[cfg(not(windows))]
 #[must_use]
 pub fn cursor_position() -> Option<Point> {
     None
+}
+
+/// 左键此刻是否按下（全局按键状态，不依赖窗口是否收到鼠标事件）。
+///
+/// 遮罩/托盘在一个新窗口或新子视口上时，Windows 可能晚几秒才把 PointerMoved/MouseInput
+/// 送进 winit；用户在截图一开始就拖动时，单看 egui 事件会丢掉按下并出现巨块选区。
+/// 宿主用这个异步全局状态配合 [`cursor_position`] 自己合成按压/拖动/释放。
+#[cfg(windows)]
+#[must_use]
+pub fn left_button_down() -> bool {
+    // SAFETY: 无指针参数；高位的 0x8000 表示当前按下。
+    (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0
+}
+
+/// 非 Windows 平台：没有全局按键轮询，调用方退回 egui 事件。
+#[cfg(not(windows))]
+#[must_use]
+pub fn left_button_down() -> bool {
+    false
+}
+
+/// 右键此刻是否按下；用途同 [`left_button_down`]。
+#[cfg(windows)]
+#[must_use]
+pub fn right_button_down() -> bool {
+    // SAFETY: 无指针参数；高位的 0x8000 表示当前按下。
+    (unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) } as u16 & 0x8000) != 0
+}
+
+/// 非 Windows 平台：没有全局按键轮询。
+#[cfg(not(windows))]
+#[must_use]
+pub fn right_button_down() -> bool {
+    false
 }
 
 /// 询问系统当前光标句柄与位置；光标不可用时返回 `Ok(None)`。
@@ -575,7 +635,13 @@ fn apply_mask_alpha(frame: &mut Frame, mask: HBITMAP) {
         log::debug!("AND 掩码转换失败，按全不透明处理：{err}");
         return;
     }
-    for (px, a) in frame.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
+    for (px, a) in frame
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(alpha)
+    {
         px[3] = a;
     }
 }
@@ -610,35 +676,30 @@ fn opaque_bounds(frame: &Frame) -> Option<Rect> {
     Some(Rect::from_ltrb(min_x, min_y, max_x + 1, max_y + 1))
 }
 
-/// 把热点夹进图像范围内（保证「热点一定落在位图里」这个不变量）。
-#[cfg(any(windows, test))]
-fn clamp_hotspot(hotspot: Point, size: Size) -> Point {
-    if size.is_empty() {
-        return Point::ZERO;
-    }
-    Point::new(
-        hotspot.x.clamp(0, size.w as i32 - 1),
-        hotspot.y.clamp(0, size.h as i32 - 1),
-    )
-}
-
-/// 裁到非透明边界，并把热点同步平移。
+/// 裁到“非透明边界 + 原热点”，并把热点同步平移。
 ///
 /// 系统给的光标位图常常是 32x32 而实际图形只有 12x19，四周全是透明像素：裁掉它们
-/// 既省内存，也让调试时看到的位图就是光标本身。
+/// 既省内存，也让调试时看到的位图就是光标本身。但如果热点位于透明留白里，绝不能把
+/// 它夹到非透明矩形的边缘：那会改变 `cursor_pos - hotspot` 的绘制原点，让指针整体
+/// 偏移。正确做法是让裁剪范围覆盖原热点（热点相对图像的位置随之平移），保留真实锚点。
 #[cfg(any(windows, test))]
 fn crop_to_opaque(frame: Frame, hotspot: Point) -> (Frame, Point) {
     // 理论上到不了 None（调用方已保证存在不透明像素），真到了就退化为不裁。
-    let crop = opaque_bounds(&frame).unwrap_or_else(|| frame.bounds());
+    let frame_bounds = frame.bounds();
+    let opaque = opaque_bounds(&frame).unwrap_or(frame_bounds);
+    let crop = if !opaque.is_empty() && frame_bounds.contains(hotspot) {
+        // 用一个 1x1 像素矩形把热点所在位置并入裁剪范围。
+        opaque.union(Rect::new(hotspot.x, hotspot.y, 1, 1))
+    } else {
+        opaque
+    };
     let image = if crop == frame.bounds() {
         frame
     } else {
         frame.crop(crop)
     };
-    let hotspot = clamp_hotspot(
-        Point::new(hotspot.x - crop.x, hotspot.y - crop.y),
-        image.size(),
-    );
+    // 允许为负：若系统给的源热点本来就在位图之外，也不能偷偷改成另一个像素。
+    let hotspot = Point::new(hotspot.x - crop.x, hotspot.y - crop.y);
     (image, hotspot)
 }
 
@@ -829,7 +890,12 @@ mod tests {
         let mut frame = Frame::from_bgrx(size, bgra.clone()).unwrap();
         // from_bgrx 会把 alpha 一律置为 255（屏幕捕获没有有效 alpha）
         assert!(
-            frame.data().as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+            frame
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 255),
             "from_bgrx 应先把 alpha 强制成不透明"
         );
 
@@ -889,16 +955,77 @@ mod tests {
         assert_eq!(hotspot, Point::new(1, 1));
         assert!(image.pixel(0, 0)[3] > 0, "裁剪后左上角就是第一个不透明像素");
 
-        // 整张全透明：不裁（退化），热点被夹回图内
+        // 整张全透明：不裁（退化）；即使源热点越出位图也原样保留，绝不篡改锚点。
         let (image, hotspot) = crop_to_opaque(Frame::new(Size::new(4, 4)), Point::new(9, 9));
         assert_eq!(image.size(), Size::new(4, 4));
-        assert_eq!(hotspot, Point::new(3, 3));
+        assert_eq!(hotspot, Point::new(9, 9));
         assert_eq!(opaque_bounds(&image), None);
 
-        // 热点必须始终落在图像范围内
+        // 空位图：坐标按裁剪原点 (0,0) 原样平移，允许有符号结果。
         let (image, hotspot) = crop_to_opaque(Frame::new(Size::ZERO), Point::new(-5, -5));
         assert!(image.is_empty());
-        assert_eq!(hotspot, Point::ZERO);
+        assert_eq!(hotspot, Point::new(-5, -5));
+    }
+
+    #[test]
+    fn crop_to_opaque_keeps_a_hotspot_outside_the_opaque_bounds_anchored() {
+        // 32x32 光标只有 (12..20, 10..22) 不透明，真实热点 (3,3) 在左上透明留白里。
+        // 以前裁剪到不透明外接矩形后会把热点 clamp 到 (0,0)，绘制时整只指针向右下偏。
+        let mut frame = Frame::new(Size::new(32, 32));
+        let opaque = [255, 255, 255, 255];
+        frame.fill_rect(Rect::new(12, 10, 8, 12), opaque);
+        let (image, hotspot) = crop_to_opaque(frame, Point::new(3, 3));
+        assert_eq!(hotspot, Point::ZERO, "裁剪范围必须包含真实热点所在位置");
+        assert_eq!(
+            image.size(),
+            Size::new(17, 19),
+            "裁剪范围 = 不透明区 ∪ 原热点像素"
+        );
+        assert_eq!(
+            image.pixel(0, 0)[3],
+            0,
+            "热点附近透明留白应保留，不能把热点挪走"
+        );
+        assert_eq!(image.pixel(9, 7), opaque, "原 (12,10) 应落在裁剪图 (9,7)");
+
+        let cursor = CursorImage {
+            image,
+            hotspot,
+            screen_pos: Point::new(100, 110),
+        };
+        let mut screen = Frame::filled(Size::new(160, 160), [0, 0, 0, 255]);
+        assert!(composite_with(
+            &mut screen,
+            &cursor,
+            Rect::new(0, 0, 160, 160),
+            Some(Point::new(100, 110)),
+        ));
+        // 真正锚点：不透明像素 = 指针位置 + (原不透明坐标 - 原热点) = (109,117)。
+        assert_eq!(screen.pixel(109, 117), opaque);
+        assert_eq!(
+            screen.pixel(100, 110),
+            [0, 0, 0, 255],
+            "热点像素本身透明，不应被涂黑"
+        );
+
+        // 对称情形：热点在图像右下的透明留白中，裁剪同样要把它包含进来。
+        let mut frame = Frame::new(Size::new(16, 16));
+        frame.fill_rect(Rect::new(2, 3, 4, 5), opaque);
+        let (image, hotspot) = crop_to_opaque(frame, Point::new(10, 12));
+        assert_eq!(hotspot, Point::new(8, 9), "热点应平移到相对保留区域的位置");
+        assert_eq!(image.size(), Size::new(9, 10));
+        assert_eq!(image.pixel(0, 0), opaque);
+        assert_eq!(image.pixel(8, 9)[3], 0, "透明热点像素本身也被保留");
+    }
+
+    #[test]
+    fn source_hotspot_outside_frame_keeps_signed_translation() {
+        let mut frame = Frame::new(Size::new(8, 8));
+        frame.fill_rect(Rect::new(0, 0, 4, 4), [255, 255, 255, 255]);
+        // 源位图/热点不一致时也不得把负热点 clamp 成 0 或改成别的像素。
+        let (image, hotspot) = crop_to_opaque(frame, Point::new(-3, 2));
+        assert_eq!(image.size(), Size::new(4, 4));
+        assert_eq!(hotspot, Point::new(-3, 2));
     }
 
     // ------------------------------------------------------------------

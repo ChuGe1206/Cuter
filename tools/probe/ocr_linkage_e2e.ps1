@@ -5,7 +5,7 @@
 # The flow is the one a user does: open a window with known text, Alt+C, drag over the text,
 # Ctrl+O (= OCR this selection), then the result panel appears. The probe:
 #   1. asserts the panel window shows up;
-#   2. presses L to switch to the line list ("逐行对照");
+#   2. presses L to switch to the line-by-line list (the second read-only mode);
 #   3. screenshots the panel, then walks the cursor down the line column, screenshotting until
 #      one row's hover really repaints the panel (that is the text -> image half of the linkage);
 #   4. keeps the two PNGs next to the probe's temp dir so a human can confirm the highlight

@@ -21,14 +21,23 @@ use crate::scroll::MatchOptions;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// 通用外观、启动与语言设置。
     pub general: GeneralConfig,
+    /// 全局热键绑定。
     pub hotkeys: HotkeyConfig,
+    /// 截图、吸附与图像合成选项。
     pub capture: CaptureConfig,
+    /// 标注默认样式与字体。
     pub annotate: AnnotateConfig,
+    /// 保存目录、命名与图片格式。
     pub save: SaveConfig,
+    /// 贴图窗口默认行为。
     pub pin: PinConfig,
+    /// OCR 后端与预处理选项。
     pub ocr: OcrConfig,
+    /// 滚动截屏匹配参数。
     pub scroll: ScrollConfig,
+    /// 截图历史保留策略。
     pub history: HistoryConfig,
 }
 
@@ -122,9 +131,8 @@ impl Config {
                 let mut backup = None;
                 if path.exists() {
                     log::warn!("读取配置失败（{err}），已回退默认值：{}", path.display());
-                    let target = broken_backup_path(path);
-                    match std::fs::rename(path, &target) {
-                        Ok(()) => {
+                    match backup_corrupt_config(path) {
+                        Ok(target) => {
                             log::warn!("损坏的配置已备份到：{}", target.display());
                             backup = Some(target);
                         }
@@ -148,16 +156,19 @@ impl Config {
         RECOVERY.get()
     }
 
+    /// 从指定 TOML 文件读取配置，不进行损坏回退（供测试/调用方自行处理错误）。
     pub fn load_from(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
         let cfg: Self = toml::from_str(&text)?;
         Ok(cfg)
     }
 
+    /// 将配置保存到默认配置路径。
     pub fn save(&self) -> Result<()> {
         self.save_to(&Self::path())
     }
 
+    /// 将配置原子写入指定路径（必要时创建父目录）。
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
@@ -188,6 +199,11 @@ impl Config {
     }
 }
 
+/// 非有限浮点值（TOML 的 `nan` / `inf`）无法靠 `clamp` 修正，先回退到默认值。
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
 /// exe 所在目录（取不到时为 `None`）。
 #[must_use]
 pub fn exe_dir() -> Option<PathBuf> {
@@ -204,28 +220,29 @@ fn portable_root(dir: &Path) -> Option<PathBuf> {
         .then(|| dir.to_path_buf())
 }
 
-/// 原子写入：先写同目录下的临时文件，落盘后再 `rename` 覆盖目标。
+/// 原子写入：先写同目录下的唯一临时文件，落盘后再 `rename` 覆盖目标。
 ///
 /// 为什么不能直接 `fs::write`：配置是**每次退出**、每次改设置都会重写的。直接覆写意味着
 /// "写到一半断电 / 被杀进程"会留下半个文件——虽然 [`Config::load`] 会把损坏的配置备份并
 /// 回退默认值（程序仍然起得来），但用户所有设置会一起丢。`rename` 在同一个卷上是原子的
 /// （Windows 上底层是带 `REPLACE_EXISTING` 的 `MoveFileEx`）。
 ///
+/// 临时文件名包含 pid、进程内递增序号与纳秒时间戳，并用 `create_new` 独占创建：
+/// 并发写同一目标时各自写自己的临时文件，不会互相截断/混写，也不会误删别人的临时文件。
+/// Windows 上并发 `MoveFileEx(REPLACE_EXISTING)` 可能瞬时返回 ACCESS_DENIED /
+/// SHARING_VIOLATION；提交阶段只对这些瞬时冲突短暂重试，临时文件始终保留到真正 rename 成功。
+///
 /// `sync_all` 不能省：不把数据真的刷到盘上就 `rename`，断电后可能得到一个"文件名对、
 /// 内容为空"的配置。
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-
+    let (tmp, mut file) = create_unique_temp_file(path)?;
     let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        rename_replacing(&tmp, path)
     })();
 
     if result.is_err() {
@@ -233,6 +250,83 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// 只在 Windows 的瞬时共享冲突上重试 `rename`；每次重试都复用并保留同一个已落盘的临时文件。
+fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: u32 = 80;
+    for attempt in 0..MAX_ATTEMPTS {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt + 1 < MAX_ATTEMPTS && is_transient_rename_conflict(&err) => {
+                let backoff_ms = attempt.saturating_sub(7).min(8);
+                if backoff_ms == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(backoff_ms)));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("最后一次 rename 失败会直接返回错误")
+}
+
+fn is_transient_rename_conflict(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Interrupted {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED=5、ERROR_SHARING_VIOLATION=32、ERROR_LOCK_VIOLATION=33。
+        // Rust 对其中部分错误的 ErrorKind 映射会随版本变化，所以同时检查原始 Win32 码。
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            return true;
+        }
+        matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 在目标同目录独占创建一个唯一临时文件，返回路径和已打开的文件句柄。
+fn create_unique_temp_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "原子写目标没有文件名，无法在同一目录创建临时文件",
+        )
+    })?;
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let pid = std::process::id();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..1_000 {
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = file_name.to_os_string();
+        temp_name.push(format!(".{pid}.{sequence}.{stamp}.tmp"));
+        let temp_path = parent.join(temp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "无法生成不与已有临时文件冲突的文件名",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +342,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
+    /// 界面主题：跟随系统/深色/浅色。
     pub theme: ThemeKind,
     /// 界面语言：`auto`（跟随系统）/ `zh-CN` / `en-US`。
     ///
@@ -302,15 +397,20 @@ impl Default for GeneralConfig {
     }
 }
 
+/// 界面主题选择。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeKind {
+    /// 跟随操作系统主题。
     Auto,
+    /// 深色主题。
     Dark,
+    /// 浅色主题。
     Light,
 }
 
 impl ThemeKind {
+    /// 稳定中文显示名（同时用作 i18n 查找键）。
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -391,6 +491,7 @@ impl HotkeyConfig {
         ]
     }
 
+    /// 按配置项名设置热键字符串；未知名称记录 WARN 并忽略。
     pub fn set(&mut self, key: &str, value: String) {
         match key {
             "capture" => self.capture = value,
@@ -411,6 +512,7 @@ impl HotkeyConfig {
 // capture
 // ---------------------------------------------------------------------------
 
+/// 截图捕获、遮罩显示与吸附选项。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CaptureConfig {
@@ -425,6 +527,7 @@ pub struct CaptureConfig {
     pub delay_ms: u32,
     /// 记住上次框选区域，下次按方向键可快速复原。
     pub remember_last_region: bool,
+    /// 上一次成功框选的区域（用于快速恢复）。
     pub last_region: Option<Rect>,
     /// 遮罩上显示放大镜 + 取色。
     pub show_magnifier: bool,
@@ -468,16 +571,25 @@ impl Default for CaptureConfig {
 pub enum ToolKind {
     /// 无工具：纯框选 / 移动选区。
     Select,
+    /// 矩形标注。
     Rectangle,
+    /// 椭圆标注。
     Ellipse,
+    /// 箭头标注。
     Arrow,
+    /// 自由画笔。
     Pen,
+    /// 半透明荧光笔。
     Highlighter,
+    /// 马赛克遮挡。
     Mosaic,
+    /// 高斯模糊遮挡。
     Blur,
+    /// 文字标注。
     Text,
     /// 序号标记（①②③…）。
     Counter,
+    /// 激光笔演示点。
     Laser,
 }
 
@@ -496,6 +608,7 @@ impl ToolKind {
         Self::Counter,
     ];
 
+    /// 工具的中文显示名（同时用作 i18n 查找键）。
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -514,17 +627,23 @@ impl ToolKind {
     }
 }
 
+/// 标注工具默认样式与文字输入配置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnnotateConfig {
+    /// 打开遮罩时默认选中的工具。
     pub default_tool: ToolKind,
     /// RGB 描边颜色，范围 0-255。
     pub stroke_color: [u8; 3],
+    /// 默认描边粗细（逻辑像素）。
     pub stroke_width: f32,
     /// 矩形/椭圆是否填充半透明底色。
     pub fill_shapes: bool,
+    /// 文字标注字号。
     pub font_size: f32,
+    /// 马赛克块大小（像素）。
     pub mosaic_block: u32,
+    /// 模糊半径（像素）。
     pub blur_radius: u32,
     /// 文字标注使用系统字体还是内置等宽字体。
     pub text_font: String,
@@ -559,8 +678,9 @@ impl AnnotateConfig {
     /// 夹取到合法范围。遮罩里改完样式后写回配置也要过这一道，
     /// 免得滑块/手改配置留下越界值。
     pub fn clamp(&mut self) {
-        self.stroke_width = self.stroke_width.clamp(1.0, 64.0);
-        self.font_size = self.font_size.clamp(8.0, 200.0);
+        let defaults = Self::default();
+        self.stroke_width = finite_or(self.stroke_width, defaults.stroke_width).clamp(1.0, 64.0);
+        self.font_size = finite_or(self.font_size, defaults.font_size).clamp(8.0, 200.0);
         self.mosaic_block = self.mosaic_block.clamp(2, 128);
         self.blur_radius = self.blur_radius.clamp(1, 64);
         self.undo_limit = self.undo_limit.clamp(1, 1000);
@@ -571,6 +691,7 @@ impl AnnotateConfig {
 // save
 // ---------------------------------------------------------------------------
 
+/// 截图保存目录、文件名与格式配置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SaveConfig {
@@ -581,7 +702,7 @@ pub struct SaveConfig {
     /// JPEG 质量。
     pub quality: u8,
     /// 文件名模板，支持 `{date}` `{time}` `{datetime}` `{unix}` `{seq}` `{w}` `{h}`
-/// `{monitor}`（显示器序号）`{app}`（按热键时前台程序名）。
+    /// `{monitor}`（显示器序号）`{app}`（按热键时前台程序名）。
     pub filename_pattern: String,
     /// 完成截图后自动复制到剪贴板。
     pub auto_copy: bool,
@@ -641,26 +762,42 @@ impl SaveConfig {
 }
 
 /// 展开 `%VAR%`（Windows）与 `~`（其它平台）前缀。
+///
+/// `%VAR%` 只在原始路径上扫描一遍，变量值里的 `%` 不会再被当作变量展开；
+/// 找不到的变量按旧行为替换为空串，没有配对结尾 `%` 的部分原样保留。
 #[must_use]
 pub fn expand_env(input: &str) -> String {
-    let mut out = input.to_owned();
-    if let Some(rest) = out.strip_prefix('~') {
-        let home = dirs::home_dir().unwrap_or_default();
-        out = format!("{}{}", home.display(), rest);
-    }
-    // 逐个替换 %VAR%
-    while let Some(start) = out.find('%') {
-        let Some(rel_end) = out[start + 1..].find('%') else {
-            break;
-        };
-        let end = start + 1 + rel_end;
-        let name = out[start + 1..end].to_owned();
-        let value = std::env::var(&name).unwrap_or_default();
-        out.replace_range(start..=end, &value);
-        if value.is_empty() && name.is_empty() {
-            break;
+    let expanded = match input.strip_prefix('~') {
+        Some(rest) => {
+            let home = dirs::home_dir().unwrap_or_default();
+            format!("{}{}", home.display(), rest)
         }
+        None => input.to_owned(),
+    };
+    expand_env_with(&expanded, |name| std::env::var(name).ok())
+}
+
+/// `expand_env` 的纯扫描部分：`lookup` 返回值只追加、不再进入下一轮扫描。
+fn expand_env_with<F>(input: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            // 没有闭合的 %：它是字面字符，连同余下内容原样保留。
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        if let Some(value) = lookup(&after[..end]) {
+            out.push_str(&value);
+        }
+        rest = &after[end + 1..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -670,9 +807,11 @@ pub fn expand_env(input: &str) -> String {
 /// 位置参数多了以后调用点会变成一串看不懂的实参。
 #[derive(Debug, Clone)]
 pub struct NameContext {
+    /// 当前本地时间。
     pub now: LocalTime,
     /// 本次进程内的第几张（1 开始）。
     pub seq: u64,
+    /// 输出图像的像素尺寸。
     pub size: crate::geom::Size,
     /// 截图所在显示器序号（1 开始；单独一个虚拟桌面的 GDI 后端下永远是 1）。
     pub monitor: u32,
@@ -694,6 +833,63 @@ impl NameContext {
     }
 }
 
+/// 传给保存层的文件名主干上限。按 UTF-16 码元计，给后续追加的扩展名和 Windows
+/// 单组件上限留足余量。
+const MAX_FILENAME_STEM_UTF16: usize = 180;
+
+/// 按 Windows 规则去掉首尾空白以及尾部连续的点和空格（如 `name . . `）。
+fn trim_windows_tail(value: &str) -> &str {
+    value.trim().trim_end_matches([' ', '.'])
+}
+
+/// 截断到最多 `max_units` 个 UTF-16 码元，保证落在字符边界。
+fn truncate_utf16(value: &str, max_units: usize) -> &str {
+    if value.encode_utf16().count() <= max_units {
+        return value;
+    }
+    let mut used = 0;
+    let mut end = 0;
+    for (index, ch) in value.char_indices() {
+        let next = used + ch.len_utf16();
+        if next > max_units {
+            break;
+        }
+        used = next;
+        end = index + ch.len_utf8();
+    }
+    &value[..end]
+}
+
+/// 文件名主干是否会被 Win32 解析成保留设备。
+///
+/// 设备名不区分大小写，带扩展名也仍然保留（`NUL.txt` 等价于 `NUL`）；
+/// `COM`/`LPT` 还识别上标 ¹/²/³。
+fn is_windows_reserved_component(component: &str) -> bool {
+    let base = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches([' ', '.']);
+    let upper = base.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    matches!(
+        chars.next(),
+        Some('1'..='9' | '\u{00b9}' | '\u{00b2}' | '\u{00b3}')
+    ) && chars.next().is_none()
+}
+
 /// 按模板渲染文件名（不含扩展名）。
 #[must_use]
 pub fn render_filename(pattern: &str, context: &NameContext) -> String {
@@ -711,7 +907,7 @@ pub fn render_filename(pattern: &str, context: &NameContext) -> String {
         .replace("{h}", &size.h.to_string())
         .replace("{monitor}", &context.monitor.to_string())
         .replace("{app}", &context.app);
-    // 清理文件名非法字符与尾部空白/点
+    // 清理文件名非法字符、Windows 保留设备名与尾部空白/点，并限制主干长度。
     out = out
         .chars()
         .map(|c| match c {
@@ -720,22 +916,38 @@ pub fn render_filename(pattern: &str, context: &NameContext) -> String {
             c => c,
         })
         .collect();
-    let trimmed = out.trim().trim_end_matches('.').to_owned();
-    if trimmed.is_empty() {
-        format!("Cuter_{date}_{time}")
-    } else {
-        trimmed
+    let fallback = format!("Cuter_{date}_{time}");
+    let mut component = trim_windows_tail(&out);
+    component = truncate_utf16(component, MAX_FILENAME_STEM_UTF16);
+    // 截断可能刚好落在一串空格/点之前，清理后可能变空或变成保留设备名。
+    component = component.trim_end_matches([' ', '.']);
+    if component.is_empty() {
+        return fallback;
     }
+    if is_windows_reserved_component(component) {
+        let mut safe = String::from("_");
+        safe.push_str(
+            truncate_utf16(component, MAX_FILENAME_STEM_UTF16 - 1).trim_end_matches([' ', '.']),
+        );
+        return safe;
+    }
+    component.to_owned()
 }
 
 /// 本地时间（避免引入时区依赖）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalTime {
+    /// 本地年份。
     pub year: u16,
+    /// 本地月份（1–12）。
     pub month: u16,
+    /// 本地日（1–31）。
     pub day: u16,
+    /// 本地小时（0–23）。
     pub hour: u16,
+    /// 本地分钟（0–59）。
     pub minute: u16,
+    /// 本地秒（0–59）。
     pub second: u16,
     /// Unix 时间戳（秒）。
     pub unix: u64,
@@ -802,6 +1014,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 // pin（贴图）
 // ---------------------------------------------------------------------------
 
+/// 贴图窗口的默认外观与交互配置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PinConfig {
@@ -809,9 +1022,11 @@ pub struct PinConfig {
     pub opacity: f32,
     /// 鼠标穿透（点击穿过贴图）。
     pub click_through: bool,
+    /// 贴图是否始终保持在其它窗口之上。
     pub always_on_top: bool,
     /// 显示 1px 描边，便于区分贴图与背景。
     pub border: bool,
+    /// 是否绘制贴图阴影。
     pub shadow: bool,
     /// 图片本身也裁成圆角（阴影早就是圆角了，图片还是直角会露出来）。
     /// 半径按短边自适应：短边的 6%，夹在 2~24 像素之间。
@@ -820,6 +1035,7 @@ pub struct PinConfig {
     pub wheel_zoom: bool,
     /// 滚轮缩放时固定窗口大小（只放大内容）——同类工具里常见的做法。
     pub zoom_within_window: bool,
+    /// 新贴图的初始缩放比例。
     pub initial_scale: f32,
     /// 贴图纹理总量预算（MB）。超过时**提醒**用户（不降质、也不拒绝新贴图）：
     /// 4K 截图一张的纹理就是 33 MB，十几张就是几百 MB，用户通常不知道自己占了这么多。
@@ -851,9 +1067,12 @@ impl Default for PinConfig {
 }
 
 impl PinConfig {
+    /// 将不透明度、缩放、分组数与纹理预算夹取到合法范围。
     pub fn clamp(&mut self) {
-        self.opacity = self.opacity.clamp(0.1, 1.0);
-        self.initial_scale = self.initial_scale.clamp(0.05, 16.0);
+        let defaults = Self::default();
+        self.opacity = finite_or(self.opacity, defaults.opacity).clamp(0.1, 1.0);
+        self.initial_scale =
+            finite_or(self.initial_scale, defaults.initial_scale).clamp(0.05, 16.0);
         self.groups = self.groups.clamp(1, 9);
         // 下限 32 MB（再小一张 4K 就超了，提醒会变成噪音），上限 4 GB
         self.texture_budget_mb = self.texture_budget_mb.clamp(32, 4_096);
@@ -866,6 +1085,7 @@ impl PinConfig {
 // ocr
 // ---------------------------------------------------------------------------
 
+/// OCR 引擎选择。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OcrEngine {
@@ -881,6 +1101,7 @@ pub enum OcrEngine {
 }
 
 impl OcrEngine {
+    /// OCR 引擎的中文显示名（同时用作 i18n 查找键）。
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -893,9 +1114,11 @@ impl OcrEngine {
     }
 }
 
+/// OCR 引擎、语言与结果处理配置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OcrConfig {
+    /// 当前使用的 OCR 引擎。
     pub engine: OcrEngine,
     /// 语言代码，如 `ch` / `en` / `japan`。
     pub languages: Vec<String>,
@@ -931,7 +1154,7 @@ impl Default for OcrConfig {
 
 impl OcrConfig {
     fn clamp(&mut self) {
-        self.min_score = self.min_score.clamp(0.0, 1.0);
+        self.min_score = finite_or(self.min_score, Self::default().min_score).clamp(0.0, 1.0);
     }
 }
 
@@ -1080,7 +1303,46 @@ mod tests {
         assert_eq!(cfg.annotate.stroke_width, 64.0);
         assert_eq!(cfg.pin.opacity, 1.0);
         assert_eq!(cfg.ocr.min_score, 0.0);
-        assert_eq!(cfg.save.filename_pattern, SaveConfig::default().filename_pattern);
+        assert_eq!(
+            cfg.save.filename_pattern,
+            SaveConfig::default().filename_pattern
+        );
+    }
+
+    #[test]
+    fn sanitize_replaces_toml_nan_and_infinity_with_defaults() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+[annotate]
+stroke_width = nan
+font_size = inf
+
+[pin]
+opacity = -inf
+initial_scale = nan
+
+[ocr]
+min_score = -inf
+"#,
+        )
+        .expect("TOML 允许 nan/inf 浮点");
+        cfg.sanitize();
+
+        let defaults = Config::default();
+        assert_eq!(cfg.annotate.stroke_width, defaults.annotate.stroke_width);
+        assert_eq!(cfg.annotate.font_size, defaults.annotate.font_size);
+        assert_eq!(cfg.pin.opacity, defaults.pin.opacity);
+        assert_eq!(cfg.pin.initial_scale, defaults.pin.initial_scale);
+        assert_eq!(cfg.ocr.min_score, defaults.ocr.min_score);
+        for value in [
+            cfg.annotate.stroke_width,
+            cfg.annotate.font_size,
+            cfg.pin.opacity,
+            cfg.pin.initial_scale,
+            cfg.ocr.min_score,
+        ] {
+            assert!(value.is_finite(), "非有限值必须在 sanitize 后被默认值替代");
+        }
     }
 
     #[test]
@@ -1111,6 +1373,82 @@ mod tests {
         let context = NameContext::minimal(now, Size::new(1, 1));
         let name = render_filename("a/b:c*d?", &context);
         assert!(!name.contains(['/', ':', '*', '?']));
+    }
+
+    #[test]
+    fn filename_pattern_avoids_windows_reserved_devices() {
+        let context = NameContext::minimal(LocalTime::now(), Size::new(1, 1));
+        for reserved in [
+            "CON",
+            "con",
+            "Prn.txt",
+            "AUX",
+            "NUL.foo.bar",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9",
+            "COM\u{00b9}",
+            "lpt\u{00b2}.txt",
+            "CONIN$",
+            "CONOUT$",
+        ] {
+            let rendered = render_filename(reserved, &context);
+            assert!(
+                !is_windows_reserved_component(&rendered),
+                "{reserved} 渲染后仍是保留设备名：{rendered}"
+            );
+        }
+        assert_eq!(render_filename("CON", &context), "_CON");
+        assert_eq!(render_filename("NUL.txt", &context), "_NUL.txt");
+        assert_eq!(
+            render_filename("com\u{00b9}.log", &context),
+            "_com\u{00b9}.log"
+        );
+        assert_eq!(render_filename("CONSOLE", &context), "CONSOLE");
+        assert_eq!(render_filename("COM10", &context), "COM10");
+    }
+
+    #[test]
+    fn filename_pattern_trims_trailing_space_dot_runs_and_bounds_component() {
+        let context = NameContext::minimal(LocalTime::now(), Size::new(1, 1));
+        assert_eq!(render_filename(" report. . . ", &context), "report");
+
+        let truncated = render_filename(&"x".repeat(300), &context);
+        assert_eq!(truncated, "x".repeat(MAX_FILENAME_STEM_UTF16));
+        assert_eq!(truncated.encode_utf16().count(), MAX_FILENAME_STEM_UTF16);
+
+        // 第 180 个 UTF-16 码元刚好是空格：截断后还要继续清尾，不能留下尾空格。
+        let spaced = format!("{} .tail", "a".repeat(MAX_FILENAME_STEM_UTF16 - 1));
+        let trimmed = render_filename(&spaced, &context);
+        assert_eq!(trimmed, "a".repeat(MAX_FILENAME_STEM_UTF16 - 1));
+    }
+
+    #[test]
+    fn expand_env_with_scans_original_input_once() {
+        let vars = [("HOME_LIKE", "C:\\Users\\demo"), ("PAIR", "%HOME_LIKE%")];
+        let lookup = |name: &str| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        };
+        assert_eq!(
+            expand_env_with("%HOME_LIKE%|%PAIR%|%MISSING%|C:\\100%\\tail", lookup),
+            "C:\\Users\\demo|%HOME_LIKE%||C:\\100%\\tail"
+        );
+    }
+
+    #[test]
+    fn expand_env_with_does_not_rescan_self_or_mutually_referencing_values() {
+        let vars = [("A", "%B%"), ("B", "%A%")];
+        let lookup = |name: &str| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        };
+        assert_eq!(expand_env_with("%A%|%B%", lookup), "%B%|%A%");
+        assert_eq!(expand_env_with("%MISSING%", lookup), "");
+        assert_eq!(expand_env_with("50%\\unpaired", lookup), "50%\\unpaired");
     }
 
     /// 热键表必须与 `HotkeyCommand::ALL` 一一对应：两边数量不一致时，
@@ -1190,7 +1528,10 @@ mod tests {
         assert_eq!(options.min_offset, cfg.min_offset);
         assert_eq!(options.max_offset, cfg.max_offset);
         // 调参项不进配置，保持算法默认值
-        assert_eq!(options.sample_columns, MatchOptions::default().sample_columns);
+        assert_eq!(
+            options.sample_columns,
+            MatchOptions::default().sample_columns
+        );
     }
 
     #[test]
@@ -1265,22 +1606,80 @@ mod tests {
         std::fs::write(&path, "this is not = valid toml [").expect("write");
 
         let (config, recovery) = Config::load_from_with_recovery(&path);
-        assert_eq!(config, Config::default(), "a broken file must fall back to defaults");
+        assert_eq!(
+            config,
+            Config::default(),
+            "a broken file must fall back to defaults"
+        );
 
         let recovery = recovery.expect("the caller must be told");
         assert!(!recovery.error.is_empty(), "the error text is what we log");
         let backup = recovery.backup.expect("the broken file should be kept");
         assert!(backup.exists(), "backup missing: {}", backup.display());
-        let name = backup.file_name().expect("name").to_string_lossy().into_owned();
+        let name = backup
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
         assert!(
             name.starts_with("config.toml.broken-"),
             "the backup must be timestamped so a second failure cannot overwrite the first: {name}"
         );
-        assert!(!path.exists(), "the broken file should have been moved away");
+        assert!(
+            !path.exists(),
+            "the broken file should have been moved away"
+        );
         // 备份内容就是原来那份坏文件。
         let kept = std::fs::read_to_string(&backup).expect("read backup");
         assert!(kept.contains("not = valid toml"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_broken_configs_written_back_to_back_keep_distinct_backups() {
+        let dir = std::env::temp_dir().join(format!(
+            "cuter-cfg-repeat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let first_text = "first broken config = [";
+        std::fs::write(&path, first_text).unwrap();
+        let (_, first_recovery) = Config::load_from_with_recovery(&path);
+        let first = first_recovery
+            .expect("第一次损坏应返回 recovery")
+            .backup
+            .expect("第一次损坏必须留下备份");
+
+        let second_text = "second broken config = { still not valid";
+        std::fs::write(&path, second_text).unwrap();
+        let (_, second_recovery) = Config::load_from_with_recovery(&path);
+        let second = second_recovery
+            .expect("第二次损坏应返回 recovery")
+            .backup
+            .expect("第二次损坏必须留下备份");
+
+        assert_ne!(first, second, "连续损坏不能复用同一个备份路径");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), first_text);
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), second_text);
+        assert!(first.is_file() && second.is_file(), "两份备份必须同时保留");
+        assert!(!path.exists(), "第二次损坏的原文件也应移入备份");
+        let backup_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("config.toml.broken-")
+            })
+            .count();
+        assert_eq!(backup_count, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1292,7 +1691,10 @@ mod tests {
 
         let (config, recovery) = Config::load_from_with_recovery(&path);
         assert_eq!(config, Config::default());
-        assert!(recovery.is_none(), "a first run is not a recovery: there was nothing to lose");
+        assert!(
+            recovery.is_none(),
+            "a first run is not a recovery: there was nothing to lose"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1363,6 +1765,69 @@ mod tests {
             .filter(|name| name.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "不该留下临时文件：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_save_to_same_path_keeps_one_complete_config_and_no_temp_files() {
+        use std::sync::{Arc, Barrier};
+
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 12;
+        let dir = std::env::temp_dir().join(format!(
+            "cuter-config-concurrent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let barrier = Arc::new(Barrier::new(WRITERS));
+
+        let mut expected = Vec::new();
+        let mut handles = Vec::new();
+        for writer in 0..WRITERS {
+            let mut cfg = Config::default();
+            cfg.save.quality = (writer * 11 % 90 + 1) as u8;
+            cfg.save.filename_pattern = format!("probe_{writer}_{{date}}_{{time}}");
+            cfg.general.skipped_version =
+                format!("writer-{writer}-{}", "x".repeat(writer * 137 + 1));
+            expected.push(cfg.clone());
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(
+                move || -> std::result::Result<(), String> {
+                    barrier.wait();
+                    for round in 0..ROUNDS {
+                        cfg.save_to(&path)
+                            .map_err(|err| format!("writer {writer} round {round}: {err}"))?;
+                    }
+                    Ok(())
+                },
+            ));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .expect("并发保存线程不应 panic")
+                .expect("并发原子写同一路径不应失败");
+        }
+
+        let loaded = Config::load_from(&path).expect("最终文件必须是完整可解析的 TOML");
+        assert!(
+            expected.contains(&loaded),
+            "最终内容必须是某一个写者的完整配置，不能是不同写者混写的半成品"
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["config.toml".to_owned()],
+            "不应残留任何唯一临时文件"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1470,34 +1935,71 @@ mod tests {
             ..context
         };
         assert_eq!(render_filename("{app}", &odd), "a_b_c");
-    }}
+    }
+}
 
 /// 一次"配置读坏了、已回退默认值"的记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovery {
     /// 原始错误（TOML 解析错误里通常带行列号）。
     pub error: String,
-    /// 损坏文件被备份到哪（改名失败时为 `None`）。
+    /// 损坏文件被备份到哪（备份失败时为 `None`）。
     pub backup: Option<PathBuf>,
 }
 
 /// 进程内第一条回退记录：界面启动时读它，给用户一句解释。
 static RECOVERY: std::sync::OnceLock<Recovery> = std::sync::OnceLock::new();
 
-/// `config.toml` → `config.toml.broken-20261018-183000`。
+/// 把损坏配置的原始字节复制到同目录下**独占创建**的新备份，成功后才移除原文件。
 ///
-/// 用 `SystemTime` 手写时间戳，不引入时间库（这个项目对依赖很抠）。
-fn broken_backup_path(path: &Path) -> PathBuf {
+/// 备份名包含纳秒时间戳与 pid；即使同一秒/同一纳秒连续损坏多次，也会用
+/// `create_new` 逐个尝试后缀序号，绝不覆盖前一份备份。这里不用普通 `rename`：
+/// Windows 的 `rename` 会替换已存在目标，无法提供“目标已存在就失败”的语义。
+///
+/// 返回 `Err` 时会清理本次已创建但未提交的备份，原配置保持不动。
+fn backup_corrupt_config(path: &Path) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+
+    let bytes = std::fs::read(path)?;
+    let file_name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("config.toml"));
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    // 只求"同一天里不撞名"，所以直接用秒数：`config.toml.broken-1760790000`
-    let name = format!(
-        "{}.broken-{stamp}",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "config.toml".to_owned())
-    );
-    path.with_file_name(name)
+    let pid = std::process::id();
+    for attempt in 0..1_000_u32 {
+        let mut backup_name = file_name.to_os_string();
+        backup_name.push(format!(".broken-{stamp}-{pid}"));
+        if attempt > 0 {
+            backup_name.push(format!("-{attempt}"));
+        }
+        let backup_path = path.with_file_name(backup_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = match options.open(&backup_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let written = (|| -> std::io::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })();
+        drop(file);
+        if let Err(err) = written {
+            let _ = std::fs::remove_file(&backup_path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::remove_file(path) {
+            let _ = std::fs::remove_file(&backup_path);
+            return Err(err);
+        }
+        return Ok(backup_path);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "无法生成不与旧备份冲突的文件名",
+    ))
 }
