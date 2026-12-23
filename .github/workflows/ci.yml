@@ -53,7 +53,14 @@ jobs:
 
       - name: i18n table has no missing translations
         shell: pwsh
+        env:
+          PYTHONUTF8: "1"
         run: |
+          # en_table.py 读取 extract_keys.py 写出的 target/i18n-keys.json；CI 是干净检出，
+          # 必须先提取键，不能依赖本地/旧缓存。中文输出统一 UTF-8，避免英文 Windows runner 的
+          # cp1252 编码在打印 UNUSED 条目时抛 UnicodeEncodeError。
+          python tools/i18n/extract_keys.py | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'failed to extract i18n keys' }
           # en_table.py also reports UNUSED entries (a known false positive: theme names are
           # resolved through a runtime string), so only MISSING is fatal.
           $out = python tools/i18n/en_table.py 2>&1
