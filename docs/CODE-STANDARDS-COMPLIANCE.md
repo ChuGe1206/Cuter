@@ -187,3 +187,8 @@
   update.rs 10 处 WinHTTP SAFETY、config.rs GetLocalTime、dxgi.rs 6 个新拆 unsafe fn/块、uia.rs 3 处 COM 调用、
   desktop.rs 2 个 unsafe extern 回调 `# Safety`。`cargo fmt`/`cargo check --workspace --all-targets` 通过。
   env 读取 9 处已审计登记 RE-009（启动/平台边界）。
+- **数值字面量**：timeout/退避/缓冲/端口/错误码/阈值/尺寸等基础设施常量已大量具名化；剩余主要为算法系数、RGBA alpha、
+  日期换算、绘图几何与配置默认/夹取范围。作为后续可选风格清理，不再阻塞本轮强制项（RE-004）。
+- **硬件依赖项复核**：`cuter --list-monitors` 实测本机仅一块 `\\.\DISPLAY1 1920×1080 逻辑1536×864 缩放125%`；
+  PIN-063/APP-100 所需的混合 DPI 多显示器真机条件不存在，CORE-028/029 的 DXGI 驱动内嵌光标/静态首帧也需要对应驱动场景；
+  按用户“按真机条件处理”的要求，本轮不盲改这些坐标/捕获逻辑，保持审计台账“待后续”，不以 headless 单测冒充真机通过。

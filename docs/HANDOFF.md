@@ -5936,5 +5936,7 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
 - **验证**：`cargo test --workspace --offline` 488 passed / 0 failed / 11 ignored；clippy -D warnings、fmt --check 通过；
   i18n 483/499/0；docs 24/HANDOFF 109；CI f81761f run 51360312199 五 job success；0.1.85 提交后需观察新 run。
   release exe 9,119,744 字节；zip 4,411,934 SHA256 77A7…F6BFB；setup 5,380,927 SHA256 DD77…214A（见 BUG-AUDIT 4.18）。
+- **硬件条件复核**：`cuter --list-monitors` 实测仅一块 `\\.\DISPLAY1 1920×1080 逻辑1536×864 缩放125%`；PIN-063/APP-100
+  混合 DPI 多屏、CORE-028/029 特定 DXGI 驱动场景没有真机条件，本轮不盲改并维持审计台账“待后续”。
 
 ---
