@@ -78,14 +78,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Set up MSRV toolchain (rust-version = 1.88)
-        uses: dtolnay/rust-toolchain@1.88.0
+      - name: Set up MSRV toolchain (rust-version = 1.95)
+        uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: x86_64-pc-windows-msvc
       - name: compile all targets with MSRV
-        run: cargo +1.88.0 check --workspace --all-targets --locked
+        run: cargo +1.95.0 check --workspace --all-targets --locked
       - name: unit tests with MSRV
-        run: cargo +1.88.0 test --workspace --locked
+        run: cargo +1.95.0 test --workspace --locked
 
   audit:
     runs-on: ubuntu-latest

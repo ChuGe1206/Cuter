@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.1.83"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license-file = "LICENSE"
 repository = "https://github.com/ChuGe/Cuter"
 description = "Cuter —— 纯 Rust 的高性能截图 / 标注 / OCR 工具"
