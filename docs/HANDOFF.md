@@ -5952,6 +5952,7 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   `CursorIcon::Default`。覆盖取色、线宽/工具参数、More 三入口；不改点击/命中/关闭逻辑。
 - 回归：新增 `hovering_the_more_popup_uses_arrow_not_crosshair`：真实跑 `overlay.ui` 生成 More 外框，光标移到
   `popup.center()` 后断言 `platform_output.cursor_icon == CursorIcon::Default`。
+- 用户已实机确认 0.1.86 弹层内鼠标箭头正常。
 - 验证：全量 **489 passed / 0 failed / 11 ignored**（UI 174）；clippy -D warnings、fmt --check 通过。
   i18n keys 483 / entries 499 / MISSING 0；docs 24/HANDOFF 110。release/zip/setup 见 BUG-AUDIT 4.19。
 

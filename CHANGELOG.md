@@ -18,6 +18,7 @@
   区域统一设置 `CursorIcon::Default`。弹层包括取色、线宽/工具参数、More（设置）三个入口。
 - 回归测试：新增 `hovering_the_more_popup_uses_arrow_not_crosshair`（真实跑 overlay.ui 生成弹层外框，再把光标放在
   popup.center() 断言 platform_output.cursor_icon == Default）。全量 **489 passed / 0 failed / 11 ignored**（UI 174）。
+- 用户已实机确认 0.1.86 弹层内鼠标箭头正常，v0.1.86 正式发布。
 - clippy -D warnings、fmt --check 通过；0.1.86 release/zip/setup 见 BUG-AUDIT 4.19。
 
 ## 0.1.85 · 2026-12-23

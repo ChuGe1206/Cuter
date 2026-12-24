@@ -571,7 +571,7 @@
 - **修复**：`ToolbarState.popup_rect` 记录每帧 `show_popups` 返回的真实外框；overlay 对工具条本体或 popup 区域设置
   `CursorIcon::Default`。覆盖取色、线宽/工具参数、More；不改点击/关闭/命中逻辑。
 - **回归**：新增单测 `hovering_the_more_popup_uses_arrow_not_crosshair`（真实渲染弹层并取 popup.center() 断言 Default）。
-- **状态**：已修复（0.1.86；待用户实机确认视觉）。
+- **状态**：已修复（0.1.86；用户已实机确认光标正常）。
 
 ## 3. 全量问题台账（按模块）
 
@@ -1120,4 +1120,4 @@ doctest1）；clippy `-D warnings`、fmt `--check` 通过；release `--capture` 
 | 便携包 | `dist/cuter-0.1.86-portable-x64.zip` 4,411,996 字节（SHA-256 `4CF9B963BFD8B5C4B4440E47F96A6EFB858C77DDF83A8B9B4230719E1B4D4BAB`），自检 PASS，per-user log untouched=True |
 | 安装包 | `dist/cuter-0.1.86-x64-setup.exe` 5,380,383 字节（SHA-256 `3745DCC7B1C588176CC9D2DA2D6DB861FA5A7F1C4F668FC164ACBFF66526D84E`），FileVersion 0.1.86 |
 
-该修复为界面光标问题，真机视觉待用户用 0.1.86 确认；桌面探针未批量运行。
+该修复为界面光标问题，用户已用 0.1.86 实机确认光标视觉正常；桌面探针未批量运行。
