@@ -1192,3 +1192,4 @@ doctest1）；clippy `-D warnings`、fmt `--check` 通过；release `--capture` 
 | 安装包 | `dist/cuter-0.1.88-x64-setup.exe` 5,383,981 字节（SHA-256 `01A9C9ABEB4AF1E84F922E95AC5F4084CF470E452024F9BD52E606F945CFE2C5`），FileVersion 0.1.88 |
 
 以上界面/透明度/旋转/历史点击体验待用户 0.1.88 实机确认；桌面探针未批量运行。规范强制口径复核仍通过（见 CODE-STANDARDS-COMPLIANCE §9）。
+CI run **51525009723**（06d748b）fmt/msrv/audit/deny/windows 全 success；后续 develop `a49dfa0` 增加贴图右键描边开关，未另行发布。

@@ -6002,5 +6002,6 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   i18n keys489/entries506/MISSING0；docs 24/HANDOFF112。release exe 9,127,936；zip 4,417,415
   SHA `8D3FE064EF5D2F65C0F0D47279C794D72F98BCA20F471F0115E88B837E03E500`；setup 5,383,981
   SHA `01A9C9ABEB4AF1E84F922E95AC5F4084CF470E452024F9BD52E606F945CFE2C5`（BUG-AUDIT 4.21）。
+  CI run **51525009723**（06d748b）fmt/msrv/audit/deny/windows **全 success**。后续 `a49dfa0` 在 develop 增加右键描边开关（未另发版）。
 
 ---
