@@ -5934,7 +5934,8 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   core update.rs 5 个外部 WinHTTP `unsafe extern "system"` 声明（Rule-Exception）；生产 let_ Result：app 2 处带注释写回适配。
   数值字面量/绘图坐标常量仍有可选美化项，不影响强制规则口径。
 - **验证**：`cargo test --workspace --offline` 488 passed / 0 failed / 11 ignored；clippy -D warnings、fmt --check 通过；
-  i18n 483/499/0；docs 24/HANDOFF 109；CI f81761f run 51360312199 五 job success；0.1.85 提交后需观察新 run。
+  i18n 483/499/0；docs 24/HANDOFF 109；CI f81761f run 51360312199、0.1.85 977ac0c run 51368825993、78db2d4 run
+  51369105136 的 fmt/msrv/audit/deny/windows 全部 success。
   release exe 9,119,744 字节；zip 4,411,934 SHA256 77A7…F6BFB；setup 5,380,927 SHA256 DD77…214A（见 BUG-AUDIT 4.18）。
 - **硬件条件复核**：`cuter --list-monitors` 实测仅一块 `\\.\DISPLAY1 1920×1080 逻辑1536×864 缩放125%`；PIN-063/APP-100
   混合 DPI 多屏、CORE-028/029 特定 DXGI 驱动场景没有真机条件，本轮不盲改并维持审计台账“待后续”。

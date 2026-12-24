@@ -1085,7 +1085,8 @@ doctest1）；clippy `-D warnings`、fmt `--check` 通过；release `--capture` 
   >4 参数仅 5 个外部 WinHTTP FFI 声明（Rule-Exception）；生产 let_ Result 仅 2 处带注释写回适配；
   unsafe 生产 191 站点缺 SAFETY 22→0；9 处 env 读取审计登记 RE-009。
 - 验证：**488 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt --check 通过；i18n 483/499/0；
-  docs 24 文件/HANDOFF 109 节；CI f81761f run 51360312199 全绿；0.1.85 变更新 CI run 待观察。
+  docs 24 文件/HANDOFF 109 节；CI f81761f run 51360312199、0.1.85 run 51368825993（977ac0c）与
+  51369105136（78db2d4）的 fmt/msrv/audit/deny/windows 全部 success。
 
 | 项目 | 结果 |
 |---|---|

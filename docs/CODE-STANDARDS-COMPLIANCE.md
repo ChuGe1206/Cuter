@@ -182,7 +182,8 @@
   其余 `let _ = title/ctx/origin` 为非 Result 占位/测试。>4 参数仅剩 core 更新模块的 5 个外部 WinHTTP `unsafe extern "system"` 声明
   （Rule-Exception）；其他扫描候选为带 self 的方法/FFI 形状。数值字面量部分仍可作为后续美化项。
 - **验证（第二波）**：tests 488 passed/0 failed/11 ignored；clippy -D warnings、fmt --check 通过；i18n 483/499/0；
-  app / core / UI 子任务测试全绿。CI run 51360312199（f81761f）五 job 全 success；第二波提交后需再观察新 run。
+  app / core / UI 子任务测试全绿。CI run 51360312199（f81761f）、51368825993（977ac0c）、51369105136（78db2d4）
+  的 fmt/msrv/audit/deny/windows 五个 job **全部 success**。
 - **unsafe 审计收口**：全量扫描生产代码 191 个 unsafe 站点（178 block +11 fn +2 impl），缺注释 22 → **0**：
   update.rs 10 处 WinHTTP SAFETY、config.rs GetLocalTime、dxgi.rs 6 个新拆 unsafe fn/块、uia.rs 3 处 COM 调用、
   desktop.rs 2 个 unsafe extern 回调 `# Safety`。`cargo fmt`/`cargo check --workspace --all-targets` 通过。
