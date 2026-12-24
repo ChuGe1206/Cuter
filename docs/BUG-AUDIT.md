@@ -707,6 +707,24 @@
   断言 selection None、annotations空、!can_undo && !can_redo；全量503 tests通过。
 - **状态**：已修复（0.1.93；真实右键事件回归单测覆盖）。
 
+### CUTER-062 · OCR 长文本出现两个相同 tooltip 气泡，短文本只有一个 · P2
+
+- **来源**：用户0.1.93截图长文本出现两个重叠气泡，问原因。
+- **根因**：0.1.93 Label::truncate() 在 egui 默认 show_tooltip_when_elided=true，截断时自动加全文tooltip；又手写 on_hover_text(text)
+  叠加第二个。短文本未截断，自动tooltip不触发，只剩手写一个。
+- **修复**：删除手写 on_hover_text，仅保留 Label::truncate 的自动省略全文提示；长/短文本最多一个气泡。
+- **状态**：已修复（0.1.94；OCR面板测试/clippy通过，待实机确认单气泡）。
+
+### CUTER-063 · 鼠标直接重新框选仍保留上一轮标注/马赛克 · P1
+
+- **来源**：用户补充：右键路径0.1.93已好，但标记后直接鼠标重新选区也会遗留标记。
+- **根因**：鼠标Select在旧选区内拖新框走 drag_create，只写 self.selection，不经过 reset_selection；0.1.93清理未覆盖该路径。
+- **修复**：drag_create 在超过点击容差、即将覆盖旧选区时，若旧选区存在则 doc.clear_annotations()；未超容差（双击确认）不清理；
+  drag_resize/drag_move 保留当前标注。
+- **验证**：新增 mouse_reselecting_region_discards_previous_annotations_and_mosaic：马赛克+文字→按下不提前清→拖新框后selection新矩形、
+  annotations空、undo/redo空；全量504 tests通过。
+- **状态**：已修复（0.1.94；鼠标拖动回归单测覆盖）。
+
 ## 3. 全量问题台账（按模块）
 
 > 本表包含 P1-P3 的已确认问题；未列入的纯风格、不可达的极端位数溢出不作为本轮产品缺陷。
@@ -838,11 +856,11 @@
 | GATE-115 | P3 | `tools/probe/run_all.ps1`；`docs/MAINTAINER.md` 12、15、83、160-161 | 维护手册门禁步骤漏 docs references；-WithProbes 只跑 Quick 26/32，不是全部；Drag 实为等250ms→按下→200ms→重锚→120ms→12步，不是“MoveTo后150ms”；leak_probe 默认60轮不是120；Quick 实际包含 idle_trim_probe；全 SKIP 退出0标 RESULT PASS 但表格单列 SKIP | 更新操作文档数字，run_all 结论明确 SKIP 不算通过（探针脚本按用户规则不改行为但要清晰）；不要引用不存在临时探针数字当可复现 | 已修复 |
 | GATE-116 | P3 | `docs/config-audit.md` 112、`docs/MAINTAINER.md` 137 等 | 多处数字/证据过期：config-audit 说 Quick 20个实际26；文档引用的 target/tmp 一次性测量脚本已不存在；README 写8.6MB而当前zip/exe字节数略有变化；全量文档多处“已全绿”与实际门禁 fail-open 冲突 | 统一数字来源/日期/版本；本轮验证结果以新门禁日志和 docs/BUG-AUDIT.md 为准 | 已修复 |
 
-## 4. 修复验收记录（截至 0.1.93）
+## 4. 修复验收记录（截至 0.1.94）
 
 ### 4.1 台账结果
 
-截至 0.1.93 共 **158 项**：**已修复 148 项**、**待后续 10 项**，无部分修复项。
+截至 0.1.94 共 **160 项**：**已修复 150 项**、**待后续 10 项**，无部分修复项。
 0.1.71 第一轮已修复 73 项；0.1.72 第二轮累计到 99 项；0.1.73 第三轮再修复 8 项（含补齐两项部分修复）；
 0.1.74 根据用户 0.1.73 实机截图新增并修复 CUTER-021～025 五项界面/焦点回归；
 0.1.75 针对用户反馈“托盘 hover 仍延迟 2–3 秒”新增并修复 CUTER-026（首帧 velocity=0 + 子视口未点名重绘）；
@@ -1373,3 +1391,18 @@ CI run **51525009723**（06d748b）fmt/msrv/audit/deny/windows 全 success；后
 | 安装包 | `dist/cuter-0.1.93-x64-setup.exe` 5,388,526 字节（SHA-256 `C93FFDE14409F44A68FED63B2DB66FF07EF33DDD20A498F03584A1718DEE3CE9`），FileVersion 0.1.93 |
 
 OCR UI视觉待用户实机确认；右键清理由 overlay 真实右键事件单测验证，全量测试通过。
+
+### 4.27 0.1.94：OCR 长文本双 tooltip；鼠标直接重选清理旧标注
+
+- 见 CUTER-062/063、`CHANGELOG.md` 0.1.94、`HANDOFF.md` §118。
+- 双tooltip根因：Label::truncate默认show_tooltip_when_elided=true自动弹全文，再叠加手写on_hover_text；删手写，保留自动tooltip。
+- 鼠标重选根因：drag_create直接覆盖selection，不经过reset_selection；修复为替换旧选区时doc.clear_annotations()，未超点击容差/缩放/移动不清理。
+- 验证：**504 passed / 0 failed / 11 ignored**（app97、core217、UI183、集成7、doctest1）；clippy、fmt、docs24/HANDOFF118、i18n491/508/0通过。
+
+| 项目 | 结果 |
+|---|---|
+| release | `target/release/cuter.exe` 9,148,416 字节，FileVersion 0.1.94 |
+| 便携包 | `dist/cuter-0.1.94-portable-x64.zip` 4,427,675 字节（SHA-256 `ED03EC606E46228173B9E3714C4E36F0A2A19F4ADA2577D6503D3F55830C8B7A`），自检 PASS，per-user log untouched=True |
+| 安装包 | `dist/cuter-0.1.94-x64-setup.exe` 5,388,465 字节（SHA-256 `BA419C8DC11D6713DEB3E84F4FBB5807D3837E6F85B09798637621C06E64379B`），FileVersion 0.1.94 |
+
+OCR长文本单气泡与鼠标重选体验待用户实机确认；鼠标重选有真实按下/移动回归单测。

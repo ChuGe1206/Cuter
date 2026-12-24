@@ -22,6 +22,12 @@
 
 ## 最近几个版本
 
+### 0.1.94 修复长文本双tooltip；鼠标直接重选清空旧标注/马赛克
+
+- OCR：删除手写 on_hover_text，只保留 egui Label::truncate 自动省略 tooltip；长/短文本最多一个气泡。
+- Overlay：drag_create 替换旧选区时清空 Document annotations/pixels/undo（不提前影响双击；resize/Ctrl移动保留标注）；新增鼠标重选回归。
+- 504 passed / 11 ignored；clippy/fmt通过。
+
 ### 0.1.93 OCR结果窗口UI重做；修复右键取消选区后标注/马赛克残留
 
 - OCR：18/16内边距；去重复标题；语言/行数/耗时胶囊；左右栏42:58；行内复制按钮不再被长文本挤出；底部提示去灰色气泡。

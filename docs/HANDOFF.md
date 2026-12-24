@@ -6118,3 +6118,19 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   OCR UI 视觉待用户实机确认；右键清理有真实事件回归单测。
 
 ---
+
+## 118. 0.1.94：OCR 长文本双 tooltip 根因 + 鼠标直接重选残留标注（2026-12-24）
+
+- **OCR 双气泡**：0.1.93 `Label::truncate()` 在 egui 中默认 `show_tooltip_when_elided=true`，长文本被截断时自动显示全文 tooltip；
+  我们又手写 `.on_hover_text(text)`，长文本出现两个气泡；短文本未截断自动 tooltip 不触发，只剩手写一个。修复：删除手写 on_hover_text，
+  只保留 Label::truncate 的自动 tooltip；长/短文本最多一个。
+- **鼠标直接重选仍残留**：0.1.93 只在 reset_selection（右键/第一次Esc/restore）清理；用户用 Select 工具在旧选区内部直接拖新框走
+  `Overlay::drag_create`，它只覆盖 self.selection，没有清 Document。修复：drag_create 在确认超过 CLICK_SLOP、即将替换旧选区时，
+  若 self.selection.is_some() 调 doc.clear_annotations()；未超过点击容差（双击确认流程）不提前清理；drag_resize/drag_move 保留标注。
+- 新回归 `mouse_reselecting_region_discards_previous_annotations_and_mosaic`：旧选区上马赛克+文字→切Select→按下/移动拖新框，
+  断言按下未超容差旧标注仍在，移动后 selection 新矩形、annotations空、undo/redo空。504 passed（UI183）。
+- 验证：504 passed / 0 failed / 11 ignored；clippy -D warnings、fmt --check；i18n491/508/0；docs24/HANDOFF118。
+  release exe 9,148,416；zip 4,427,675 SHA `ED03EC606E46228173B9E3714C4E36F0A2A19F4ADA2577D6503D3F55830C8B7A`；
+  setup 5,388,465 SHA `BA419C8DC11D6713DEB3E84F4FBB5807D3837E6F85B09798637621C06E64379B`（BUG-AUDIT 4.27）。
+
+---

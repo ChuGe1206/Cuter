@@ -532,7 +532,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "cuter-app"
-version = "0.1.93"
+version = "0.1.94"
 dependencies = [
  "arboard",
  "cuter-core",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "cuter-core"
-version = "0.1.93"
+version = "0.1.94"
 dependencies = [
  "dirs 7.0.0",
  "image",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "cuter-ui"
-version = "0.1.93"
+version = "0.1.94"
 dependencies = [
  "ab_glyph",
  "cuter-core",

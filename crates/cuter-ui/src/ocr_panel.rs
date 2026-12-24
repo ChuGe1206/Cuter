@@ -752,8 +752,7 @@ fn line_row_frame(
                                 egui::RichText::new(text).size(12.0).color(theme.on_surface),
                             )
                             .truncate(),
-                        )
-                        .on_hover_text(text);
+                        );
                     });
                 });
             });

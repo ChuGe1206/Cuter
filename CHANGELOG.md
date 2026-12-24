@@ -7,6 +7,24 @@
 
 ---
 
+## 0.1.94 · 2026-12-24
+
+### 长文本双气泡：egui truncate 自动 tooltip + 手写 on_hover_text 叠加；鼠标直接重选清理旧标注
+
+- **长文本两个气泡、短文本一个**：
+  - 0.1.93 对截断 Label 调用 `.truncate()`，egui 的 `show_tooltip_when_elided` 默认为 true，截断时自动加全文 tooltip；
+      我们又额外 `.on_hover_text(text)`，于是长文本（被省略号截断）弹两个相同气泡；短文本未被截断，自动 tooltip 不触发，只剩手写那个。
+  - 修复：删除手写 `.on_hover_text(text)`，只保留 egui `Label::truncate()` 的自动省略全文 tooltip，长/短文本都最多一个气泡。
+- **鼠标直接重新选区仍残留标注（0.1.93 只覆盖了 reset_selection 路径）**：
+  - 鼠标用 Select 工具在旧选区内部直接拖出新框走的是 `Overlay::drag_create`，它只覆盖 `self.selection`，没有调用 reset_selection；
+      所以 0.1.93 的右键/第一次Esc清理没有覆盖该路径，旧标注和马赛克仍留在 Document。
+  - 修复：`drag_create` 在确认替换旧选区时（已超过点击容差、即将写入新 selection），若原来有选区则调用 `doc.clear_annotations()`；
+      按住未超过点击容差仍是双击确认流程，不提前清理；控制点缩放 `drag_resize` 与 Ctrl 移动 `drag_move` 保留标注。
+  - 新增回归 `mouse_reselecting_region_discards_previous_annotations_and_mosaic`：旧选区上做马赛克+文字→切 Select→真实按下/移动/松开拖新框，
+    断言未超过容差时旧标注还在，拖出新选区后 selection 为新矩形、annotations空、undo/redo空。
+- 验证：**504 passed / 0 failed / 11 ignored**（app97、core217、UI183、集成7、doctest1）；clippy -D warnings、fmt --check；
+  i18n 491/508/0。release/zip/setup 见 BUG-AUDIT 4.27。
+
 ## 0.1.93 · 2026-12-24
 
 ### OCR 结果窗口 UI 重做；修复右键取消选区后标注/马赛克残留

@@ -1283,6 +1283,11 @@ impl Overlay {
             (drag.pos, SnapOutcome::default())
         };
         self.active_snap = outcome;
+        // 直接在旧选区上拖出新的选区，等同于切换编辑区域：上一轮标注/马赛克必须一起丢弃。
+        // 控制点缩放（drag_resize）和 Ctrl 拖动（drag_move）不经过这里，会保留当前标注。
+        if self.selection.is_some() {
+            self.doc.clear_annotations();
+        }
         self.selection = Some(clamp_rect(
             from_egui(ERect::from_two_pos(anchor, pos)),
             drag.screen,
@@ -3383,6 +3388,49 @@ mod tests {
             !overlay.doc.can_undo() && !overlay.doc.can_redo(),
             "取消选区应丢弃上一轮的马赛克/标注撤销历史"
         );
+    }
+
+    #[test]
+    fn mouse_reselecting_region_discards_previous_annotations_and_mosaic() {
+        let config = Config::default();
+        let mut overlay = overlay(&config);
+        overlay.selection = Some(Rect::new(100, 80, 120, 80));
+        overlay.settings.tool = ToolKind::Mosaic;
+        overlay.toolbar.settings.tool = ToolKind::Mosaic;
+        overlay.doc.apply_mosaic(Rect::new(110, 90, 50, 30), 12);
+        overlay.doc.push_text(TextMark {
+            pos: Pos2::new(120.0, 100.0),
+            text: "stale".to_owned(),
+            color: Color32::WHITE,
+            size: 16.0,
+        });
+        assert!(!overlay.doc.annotations().is_empty());
+        assert!(overlay.doc.can_undo());
+
+        // 切回选择工具，在旧选区内部直接拖出新的选区（默认重新框选，不是移动）。
+        overlay.settings.tool = ToolKind::Select;
+        overlay.toolbar.settings.tool = ToolKind::Select;
+        overlay.snap_enabled = false;
+        overlay.toolbar.snap_enabled = false;
+        overlay.control_snap_enabled = false;
+        let start = Pos2::new(160.0, 120.0);
+        let end = Pos2::new(220.0, 170.0);
+        assert!(pointer_frame(&mut overlay, pointer_press(start), 2.0).is_none());
+        assert!(
+            !overlay.doc.annotations().is_empty(),
+            "按下还没超过点击容差时不能提前清掉旧标注"
+        );
+        assert!(pointer_frame(&mut overlay, vec![egui::Event::PointerMoved(end)], 2.04).is_none());
+        assert_eq!(overlay.selection, Some(Rect::new(160, 120, 60, 50)));
+        assert!(
+            overlay.doc.annotations().is_empty(),
+            "重新框选必须丢弃上一轮文字标注"
+        );
+        assert!(
+            !overlay.doc.can_undo() && !overlay.doc.can_redo(),
+            "重新框选必须丢弃上一轮马赛克与撤销历史"
+        );
+        assert!(pointer_frame(&mut overlay, pointer_release(end), 2.06).is_none());
     }
 
     #[test]
