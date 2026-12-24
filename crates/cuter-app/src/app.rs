@@ -2625,8 +2625,8 @@ impl CuterApp {
 
     fn handle_tray(&mut self, ctx: &Context, command: TrayCommand) {
         match command {
-            TrayCommand::Capture => self.begin_request(CaptureRequest::Region),
-            TrayCommand::CaptureMonitor => self.begin_request(CaptureRequest::Monitor),
+            TrayCommand::Capture => self.begin_user_request(CaptureRequest::Region),
+            TrayCommand::CaptureMonitor => self.begin_user_request(CaptureRequest::Monitor),
             TrayCommand::PinFromClipboard => self.pin_from_clipboard(ctx),
             TrayCommand::TogglePins => self.toggle_pins(ctx),
             TrayCommand::ClearPinClickThrough => self.clear_pin_click_through(ctx),
@@ -2660,9 +2660,9 @@ impl CuterApp {
 
     fn handle_hotkey(&mut self, ctx: &Context, command: HotkeyCommand) {
         match command {
-            HotkeyCommand::Capture => self.begin_request(CaptureRequest::Region),
-            HotkeyCommand::CaptureMonitor => self.begin_request(CaptureRequest::Monitor),
-            HotkeyCommand::CaptureDesktop => self.begin_request(CaptureRequest::Desktop),
+            HotkeyCommand::Capture => self.begin_user_request(CaptureRequest::Region),
+            HotkeyCommand::CaptureMonitor => self.begin_user_request(CaptureRequest::Monitor),
+            HotkeyCommand::CaptureDesktop => self.begin_user_request(CaptureRequest::Desktop),
             HotkeyCommand::ScrollCapture => self.request_scroll(ctx),
             HotkeyCommand::PinFromClipboard => self.pin_from_clipboard(ctx),
             HotkeyCommand::TogglePins => self.toggle_pins(ctx),
@@ -2885,7 +2885,7 @@ impl CuterApp {
         if switched {
             self.set_status(tr!("已切到滚动截屏：框选后按回车开始采集"));
         } else {
-            self.begin_request(CaptureRequest::Scroll);
+            self.begin_user_request(CaptureRequest::Scroll);
         }
     }
 
@@ -3142,6 +3142,25 @@ impl CuterApp {
             // 托盘菜单在 hide_all_windows 里已经被置空并关闭；这里无条件按标题兜底，
             // 等它的原生窗口真的从屏幕上消失再结束等待。
             || desktop::UiWake::window_with_title_visible(cuter_ui::tray_panel::window_title())
+    }
+
+    /// 用户级入口是否已有截图在等待/捕获/遮罩展示中；重复 Alt+C 不应重新起一轮。
+    fn user_capture_busy(&self) -> bool {
+        CaptureMarkers {
+            requested: self.request.is_some(),
+            overlay_open: self.overlay_root.is_some() || self.overlay_viewport.is_some(),
+        }
+        .busy()
+    }
+
+    /// 用户级截图入口（热键/托盘/按钮/IPC）：已有截图流程时直接忽略，
+    /// 只有空闲才登记新请求；遮罩里的「重新截图」仍走 [`Self::begin_request`]。
+    fn begin_user_request(&mut self, request: CaptureRequest) {
+        if self.user_capture_busy() {
+            log::debug!("截图已在进行中，忽略重复请求：{request:?}");
+            return;
+        }
+        self.begin_request(request);
     }
 
     /// 记下"用户要求截图"的时刻，并登记请求。
@@ -5535,7 +5554,7 @@ impl CuterApp {
         };
         self.paint_capture_split_chrome(ui, rect, divider, hovered);
         if left.clicked() {
-            self.begin_request(CaptureRequest::Region);
+            self.begin_user_request(CaptureRequest::Region);
         }
         // 右半开的是同一份菜单（原来挂在 ⋯ 上，2026-10-20 起改成 ▾）。
         egui::Popup::menu(&right).show(|ui| self.paint_capture_menu(ui, ctx));
@@ -5599,11 +5618,11 @@ impl CuterApp {
     fn paint_capture_menu(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         ui.set_min_width(150.0);
         if ui.button(tr!("当前显示器")).clicked() {
-            self.begin_request(CaptureRequest::Monitor);
+            self.begin_user_request(CaptureRequest::Monitor);
             ui.close();
         }
         if ui.button(tr!("整个桌面")).clicked() {
-            self.begin_request(CaptureRequest::Desktop);
+            self.begin_user_request(CaptureRequest::Desktop);
             ui.close();
         }
         if ui.button(tr!("滚动截屏")).clicked() {
@@ -7952,7 +7971,7 @@ impl CuterApp {
                     self.show_settings_window(ctx, Some(SettingsPage::About));
                 }
                 Activation::Capture => {
-                    self.begin_request(CaptureRequest::Region);
+                    self.begin_user_request(CaptureRequest::Region);
                 }
                 Activation::Pin => {
                     self.pending_start_pin = true;
@@ -8003,6 +8022,19 @@ enum PendingCapture {
         deadline: Instant,
         hidden_at: Option<Instant>,
     },
+}
+
+/// 一次用户级截图入口看到的占用状态；已有请求或遮罩时，重复热键/按钮应被忽略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaptureMarkers {
+    requested: bool,
+    overlay_open: bool,
+}
+
+impl CaptureMarkers {
+    fn busy(self) -> bool {
+        self.requested || self.overlay_open
+    }
 }
 
 /// 截图请求采用“最后一次请求生效”策略：新请求必须丢弃上一请求遗留的
@@ -9562,6 +9594,34 @@ mod tests {
         let mut none = None;
         assert!(!reset_pending_for_new_request(&mut none));
         assert_eq!(none, None);
+    }
+
+    #[test]
+    fn repeated_user_capture_is_ignored_while_request_or_overlay_is_active() {
+        assert!(
+            !CaptureMarkers {
+                requested: false,
+                overlay_open: false,
+            }
+            .busy(),
+            "空闲时首次 Alt+C 应被接受"
+        );
+        assert!(
+            CaptureMarkers {
+                requested: true,
+                overlay_open: false,
+            }
+            .busy(),
+            "捕获请求等待/隐藏阶段应忽略重复热键"
+        );
+        assert!(
+            CaptureMarkers {
+                requested: false,
+                overlay_open: true,
+            }
+            .busy(),
+            "遮罩已经展示时重复 Alt+C 不应再起一轮截图"
+        );
     }
 
     #[test]

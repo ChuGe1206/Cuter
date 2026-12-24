@@ -7,6 +7,20 @@
 
 ---
 
+## 0.1.87 · 2026-12-24
+
+### 修复连续按 Alt+C 会重复启动多轮截图
+
+- 根因：热键/托盘/按钮/第二实例等用户入口都直接调用 `begin_request`，request/pending 或 root-host/deferred
+  遮罩已经活动时仍会覆盖请求、重新进入隐藏/捕获；热键队列里多次 Pressed 会被逐帧消费成多轮截图。
+- 修复：新增 `CaptureMarkers { requested, overlay_open }` 与 `user_capture_busy()` / `begin_user_request()`；
+  热键（Capture/CaptureMonitor/CaptureDesktop/Scroll）、托盘、设置页开始截图按钮/菜单、第二实例 IPC 等用户入口
+  在已有等待/隐藏/捕获请求或遮罩时记录 debug 并忽略重复请求；遮罩内「重新截图」仍走原始 `begin_request` 以保留重截能力。
+- 回归：新增 `repeated_user_capture_is_ignored_while_request_or_overlay_is_active`；全量 **490 passed / 0 failed / 11 ignored**。
+- 说明：截图默认包含鼠标指针早已可配置：设置 → 截图 → 「包含鼠标指针」（`capture.include_cursor`，默认开）；关闭后
+  不把光标位图合成进冻结帧。鼠标位置/屏幕内容冻结时刻本身仍是截图语义。
+- clippy -D warnings、fmt --check 通过；0.1.87 release/zip/setup 见 BUG-AUDIT 4.20。
+
 ## 0.1.86 · 2026-12-24
 
 ### 修复截图“更多”设置弹层内鼠标仍显示截图十字线

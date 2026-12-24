@@ -5957,3 +5957,20 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   i18n keys 483 / entries 499 / MISSING 0；docs 24/HANDOFF 110。release/zip/setup 见 BUG-AUDIT 4.19。
 
 ---
+
+## 111. 0.1.87：连续 Alt+C 重复启动多轮截图修复（2026-12-24）
+
+- 用户反馈：多次按 Alt+C 会启动多次截图。
+- 根因：热键/托盘/设置按钮/第二实例等用户入口都直接调用 `begin_request`；`request`/`pending` 或遮罩已活动时
+  仍覆盖请求并重新进入隐藏/捕获；global-hotkey 队列中的多次 Pressed 会被逐帧消费，形成多轮截图。
+- 修复：新增 `CaptureMarkers { requested, overlay_open }`、`user_capture_busy()`、`begin_user_request()`；
+  HotkeyCommand Capture/CaptureMonitor/CaptureDesktop/Scroll、TrayCommand Capture/CaptureMonitor、设置页开始截图
+  分裂按钮/菜单、第二实例 Activation::Capture 统一走带占用检查的入口，忙时仅 debug 日志并忽略。
+  遮罩内的 `OverlayAction::Recapture` 仍直接 `begin_request`，保持“重新截图”能力。
+- 回归：`repeated_user_capture_is_ignored_while_request_or_overlay_is_active`；全量 **490 passed / 0 failed / 11 ignored**
+  （app 97、core 212、UI 174、集成 7）；clippy -D warnings、fmt --check 通过。
+- 光标说明：Cuter 已有 `capture.include_cursor` 开关（设置 → 截图 →「包含鼠标指针」，默认开）；关闭后
+  `decorate_shot` 跳过光标合成，冻结帧不含鼠标指针。Snipaste/sniplite 功能差距调研见本轮对话报告，尚未排期实现。
+- release：exe 9,122,304；zip 4,412,354 SHA256 `1F07…519D`；setup 5,381,121 SHA256 `AA2D…0404`（见 BUG-AUDIT 4.20）。
+
+---

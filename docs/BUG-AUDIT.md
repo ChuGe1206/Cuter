@@ -573,6 +573,16 @@
 - **回归**：新增单测 `hovering_the_more_popup_uses_arrow_not_crosshair`（真实渲染弹层并取 popup.center() 断言 Default）。
 - **状态**：已修复（0.1.86；用户已实机确认光标正常）。
 
+### CUTER-047 · 多次按 Alt+C 会重复启动多轮截图 · P1
+
+- **来源**：用户 0.1.87 前反馈“多次 alt+c 会启动多次截图，请检查逻辑”。
+- **根因**：热键/托盘/设置按钮/IPC 用户入口直接 `begin_request`，在 request/pending 或 root-host/deferred 遮罩已活动时
+  仍覆盖 request、重走隐藏与捕获；多次 Pressed 排队会被逐帧消费成多轮截图。
+- **修复**：`CaptureMarkers`/`user_capture_busy`/`begin_user_request` 用户入口占用检查；忙时忽略（debug 日志）。
+  遮罩内“重新截图”仍走原始 `begin_request`。覆盖 Region/Monitor/Desktop/Scroll 热键、托盘、按钮/菜单、第二实例。
+- **回归**：新增 `repeated_user_capture_is_ignored_while_request_or_overlay_is_active`；全量 490 passed/0 failed/11 ignored。
+- **状态**：已修复（0.1.87；待用户实机复验连续 Alt+C）。
+
 ## 3. 全量问题台账（按模块）
 
 > 本表包含 P1-P3 的已确认问题；未列入的纯风格、不可达的极端位数溢出不作为本轮产品缺陷。
@@ -704,11 +714,11 @@
 | GATE-115 | P3 | `tools/probe/run_all.ps1`；`docs/MAINTAINER.md` 12、15、83、160-161 | 维护手册门禁步骤漏 docs references；-WithProbes 只跑 Quick 26/32，不是全部；Drag 实为等250ms→按下→200ms→重锚→120ms→12步，不是“MoveTo后150ms”；leak_probe 默认60轮不是120；Quick 实际包含 idle_trim_probe；全 SKIP 退出0标 RESULT PASS 但表格单列 SKIP | 更新操作文档数字，run_all 结论明确 SKIP 不算通过（探针脚本按用户规则不改行为但要清晰）；不要引用不存在临时探针数字当可复现 | 已修复 |
 | GATE-116 | P3 | `docs/config-audit.md` 112、`docs/MAINTAINER.md` 137 等 | 多处数字/证据过期：config-audit 说 Quick 20个实际26；文档引用的 target/tmp 一次性测量脚本已不存在；README 写8.6MB而当前zip/exe字节数略有变化；全量文档多处“已全绿”与实际门禁 fail-open 冲突 | 统一数字来源/日期/版本；本轮验证结果以新门禁日志和 docs/BUG-AUDIT.md 为准 | 已修复 |
 
-## 4. 修复验收记录（截至 0.1.86）
+## 4. 修复验收记录（截至 0.1.87）
 
 ### 4.1 台账结果
 
-截至 0.1.86 共 **143 项**：**已修复 133 项**、**待后续 10 项**，无部分修复项。
+截至 0.1.87 共 **144 项**：**已修复 134 项**、**待后续 10 项**，无部分修复项。
 0.1.71 第一轮已修复 73 项；0.1.72 第二轮累计到 99 项；0.1.73 第三轮再修复 8 项（含补齐两项部分修复）；
 0.1.74 根据用户 0.1.73 实机截图新增并修复 CUTER-021～025 五项界面/焦点回归；
 0.1.75 针对用户反馈“托盘 hover 仍延迟 2–3 秒”新增并修复 CUTER-026（首帧 velocity=0 + 子视口未点名重绘）；
@@ -1121,3 +1131,19 @@ doctest1）；clippy `-D warnings`、fmt `--check` 通过；release `--capture` 
 | 安装包 | `dist/cuter-0.1.86-x64-setup.exe` 5,380,383 字节（SHA-256 `3745DCC7B1C588176CC9D2DA2D6DB861FA5A7F1C4F668FC164ACBFF66526D84E`），FileVersion 0.1.86 |
 
 该修复为界面光标问题，用户已用 0.1.86 实机确认光标视觉正常；桌面探针未批量运行。
+
+### 4.20 0.1.87：连续 Alt+C 重复启动多轮截图修复
+
+- 见 CUTER-047、`CHANGELOG.md` 0.1.87、`HANDOFF.md` §111。
+- 用户级截图入口统一经 `CaptureMarkers` 占用检查；已有请求/捕获/遮罩则忽略（debug 日志）；遮罩“重新截图”保留。
+- 回归 `repeated_user_capture_is_ignored_while_request_or_overlay_is_active`；全量 **490 passed / 0 failed / 11 ignored**
+  （app 97、UI 174、core 212、集成 7）；clippy -D warnings、fmt --check 通过；i18n 483/499/0。
+- 同时确认 Cuter 已有“设置 → 截图 → 包含鼠标指针”（`capture.include_cursor` 默认 true）；关闭后 `decorate_shot` 不合成光标。
+
+| 项目 | 结果 |
+|---|---|
+| release | `target/release/cuter.exe` 9,122,304 字节，FileVersion 0.1.87 |
+| 便携包 | `dist/cuter-0.1.87-portable-x64.zip` 4,412,354 字节（SHA-256 `1F0729D01EFE755B40FD2C4865888AB1F7B5E414607CBA690C6A787DD192519D`），自检 PASS，per-user log untouched=True |
+| 安装包 | `dist/cuter-0.1.87-x64-setup.exe` 5,381,121 字节（SHA-256 `AA2DBE01B7872077319E311D79A3CA9843BA8341CC0E088AC4B62380D6BD0404`），FileVersion 0.1.87 |
+
+该修复待用户实机复验连续 Alt+C；Snipaste/sniplite 功能差距调研见本轮报告，未排期实现。
