@@ -1088,7 +1088,7 @@ impl Default for PinConfig {
             opacity: 0.95,
             click_through: false,
             always_on_top: true,
-            border: true,
+            border: false,
             shadow: true,
             rounded_corners: true,
             wheel_zoom: true,

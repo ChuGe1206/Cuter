@@ -44,7 +44,7 @@ use cuter_ui::ocr_panel::{OcrAction, OcrPanel};
 use cuter_ui::overlay::{
     Overlay, OverlayAction, OverlayInit, OverlayResult, OverlayScrollMode, PointerButtons,
 };
-use cuter_ui::pin::{ClickThroughState, Pin, PinAction, RoundedState};
+use cuter_ui::pin::{ClickThroughState, Pin, PinAction, PinTransform, RoundedState};
 use cuter_ui::scroll_panel::{ScrollAction, ScrollPanel, ScrollPanelInput};
 use cuter_ui::theme::Theme;
 use cuter_ui::tray_panel::{TrayAction, TrayPanel, TrayPanelInput};
@@ -1744,9 +1744,11 @@ impl PinViewportContext {
         match action {
             Some(PinAction::Close) => self.action_close(ctx),
             Some(PinAction::Copy) => self.action_copy(ctx),
+            Some(PinAction::CopyDisplayed) => self.action_copy_displayed(ctx),
             Some(PinAction::Save) => self.action_save(ctx),
             Some(PinAction::DragOut) => self.action_drag_out(ctx),
             Some(PinAction::Ocr) => self.action_ocr(ctx),
+            Some(PinAction::Transform(transform)) => self.action_transform(ctx, transform),
             Some(PinAction::Resize { size, at }) => self.action_resize(ctx, size, at),
             Some(PinAction::SetOpacity(opacity)) => self.action_set_opacity(ctx, opacity),
             Some(PinAction::ToggleClickThrough(enabled)) => {
@@ -1768,11 +1770,31 @@ impl PinViewportContext {
     /// 把贴图图片复制到剪贴板。
     fn action_copy(&self, ctx: &Context) {
         let frame = lock(&self.pin).frame().clone();
-        let message = match desktop::copy_image(&frame) {
+        self.copy_frame(ctx, &frame);
+    }
+
+    /// 把贴图按当前显示缩放重采样后复制到剪贴板。
+    fn action_copy_displayed(&self, ctx: &Context) {
+        let frame = lock(&self.pin).display_frame();
+        self.copy_frame(ctx, &frame);
+    }
+
+    /// 复制一帧到剪贴板并把结果提示给这张贴图。
+    fn copy_frame(&self, ctx: &Context, frame: &Frame) {
+        let message = match desktop::copy_image(frame) {
             Ok(()) => tr!("已复制").to_owned(),
             Err(err) => err,
         };
         lock(&self.pin).toast(ctx, message);
+    }
+
+    /// 对贴图应用一次旋转/翻转，并按新的内容尺寸和菜单还原后的位置重排窗口。
+    fn action_transform(&self, ctx: &Context, transform: PinTransform) {
+        let resize = lock(&self.pin).apply_transform(ctx, transform);
+        if let Some(PinAction::Resize { size, at }) = resize {
+            self.action_resize(ctx, size, at);
+        }
+        ctx.request_repaint();
     }
 
     /// 把贴图图片另存为固定前缀 + 时间的 PNG。
@@ -3684,6 +3706,7 @@ impl CuterApp {
 
             ctx.show_viewport_deferred(ocr_viewport_id(), builder, move |ui, _class| {
                 pin_viewport_theme(ui, &theme, viewport_theme.egui());
+                keep_window_windowed(ui);
                 // 用户点了 OCR 窗口的关闭按钮：通知宿主收起面板、停止声明该视口。
                 // eframe 对子视口的 CloseRequested 只投递 close_requested 标志，不会自行销毁窗口。
                 if ui.ctx().input(|i| i.viewport().close_requested()) {
@@ -3718,12 +3741,15 @@ impl CuterApp {
             let actions = Arc::clone(&self.history_actions);
             let theme = self.theme;
             let viewport_theme = ViewportTheme::for_kind(self.config.general.theme, ctx);
+            let wake = self.wake.clone();
 
             ctx.show_viewport_deferred(history_viewport_id(), builder, move |ui, _class| {
                 pin_viewport_theme(ui, &theme, viewport_theme.egui());
+                keep_window_windowed(ui);
                 // 用户点了窗口的关闭按钮：面板没有"必须拦住"的理由，等价于「关闭」
                 if ui.ctx().input(|i| i.viewport().close_requested()) {
                     lock(&actions).push(HistoryAction::Close);
+                    wake.wake(ui.ctx());
                 }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(theme.surface))
@@ -3733,6 +3759,10 @@ impl CuterApp {
                             Some(panel) => {
                                 if let Some(action) = panel.ui(ui) {
                                     lock(&actions).push(action);
+                                    // 复制/贴图/另存为/打开目录等仍由宿主执行：立刻叫醒根视口，
+                                    // 不再等 120ms 心跳才处理，面板下一帧也能马上看到结果。
+                                    wake.wake(ui.ctx());
+                                    ui.ctx().request_repaint();
                                 }
                             }
                             None => {
@@ -3763,6 +3793,7 @@ impl CuterApp {
 
             ctx.show_viewport_deferred(scroll_viewport_id(), builder, move |ui, _class| {
                 pin_viewport_theme(ui, &theme, viewport_theme.egui());
+                keep_window_windowed(ui);
 
                 // 用户点了窗口的关闭按钮：等价于「取消」，让宿主把线程一起停掉，
                 // 否则采集会在后台无限跑下去而用户已经没有出口了。
@@ -5218,12 +5249,8 @@ impl CuterApp {
         ctx: &Context,
         bar: egui::Rect,
     ) -> Vec<egui::Rect> {
-        // 右侧三个按钮：先收交互结果、再画，避免同时借用 ui 与 painter
-        let kinds = [
-            TitleButton::Minimize,
-            TitleButton::Maximize,
-            TitleButton::Close,
-        ];
+        // 右侧两个按钮：不再提供最大化/全屏；先收交互结果、再画。
+        let kinds = [TitleButton::Minimize, TitleButton::Close];
         let count = kinds.len();
         let mut rects = Vec::with_capacity(count);
         let mut responses = Vec::with_capacity(count);
@@ -5244,15 +5271,10 @@ impl CuterApp {
             rects.push(rect);
         }
         let painter = ui.painter().clone();
-        let chrome = if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-            WindowChrome::Maximized
-        } else {
-            WindowChrome::Normal
-        };
         for ((kind, rect), response) in kinds.iter().copied().zip(rects.iter()).zip(responses) {
             self.paint_title_button(&painter, kind, *rect, &response);
             if response.clicked() {
-                send_title_button_command(ctx, kind, chrome);
+                send_title_button_command(ctx, kind);
             }
         }
         rects
@@ -5284,25 +5306,19 @@ impl CuterApp {
         paint_title_button_glyph(painter, rect, kind, color);
     }
 
-    /// 拖拽移动 / 双击最大化：指针压在按钮上时不生效。
+    /// 只允许拖拽移动；双击标题栏不再最大化。
     fn handle_title_bar_drag(
         &self,
         ctx: &Context,
         bar_response: egui::Response,
         rects: &[egui::Rect],
     ) {
-        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        // 拖拽移动 / 双击最大化：压在按钮上时不生效
+        // 拖拽移动：压在按钮上时不生效
         let over_button = ctx
             .input(|i| i.pointer.hover_pos())
             .is_some_and(|p| rects.iter().any(|r| r.contains(p)));
-        if !over_button {
-            if bar_response.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-            if bar_response.double_clicked() {
-                ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-            }
+        if !over_button && bar_response.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
     }
 
@@ -8173,7 +8189,6 @@ fn play_capture_sound() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TitleButton {
     Minimize,
-    Maximize,
     Close,
 }
 
@@ -8203,20 +8218,10 @@ enum OverlayRootReturn {
     Borrowed { keep_visible: bool },
 }
 
-/// 标题栏按钮对应的窗口最大化状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WindowChrome {
-    Normal,
-    Maximized,
-}
-
 /// 把标题栏按钮的点击翻译成视口命令。
-fn send_title_button_command(ctx: &Context, kind: TitleButton, chrome: WindowChrome) {
+fn send_title_button_command(ctx: &Context, kind: TitleButton) {
     match kind {
         TitleButton::Minimize => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
-        TitleButton::Maximize => {
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(chrome == WindowChrome::Normal));
-        }
         TitleButton::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
     }
 }
@@ -8313,15 +8318,6 @@ fn paint_title_button_glyph(
                 stroke,
             );
         }
-        TitleButton::Maximize => {
-            let glyph = egui::Rect::from_center_size(center, egui::Vec2::splat(half * 2.0));
-            painter.rect_stroke(
-                glyph,
-                egui::CornerRadius::same(1),
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-        }
         TitleButton::Close => {
             painter.line_segment(
                 [
@@ -8349,6 +8345,14 @@ fn paint_title_button_glyph(
 fn pin_viewport_theme(ui: &egui::Ui, theme: &Theme, mode: egui::Theme) {
     ui.ctx().set_theme(mode);
     ui.ctx().set_visuals(theme.visuals());
+}
+
+/// 设置/历史/OCR/滚动等普通窗口不提供最大化：即使被系统手势最大化也立刻还原。
+fn keep_window_windowed(ui: &egui::Ui) {
+    if ui.ctx().input(|i| i.viewport().maximized == Some(true)) {
+        ui.ctx()
+            .send_viewport_cmd(ViewportCommand::Maximized(false));
+    }
 }
 
 /// 视口主题（浅/深）：二态用枚举表达，避免 bool 位置参数。
@@ -8391,6 +8395,7 @@ fn ocr_viewport_builder() -> ViewportBuilder {
         .with_title(cuter_ui::ocr_panel::window_title())
         .with_inner_size([980.0, 620.0])
         .with_min_inner_size([520.0, 320.0])
+        .with_maximize_button(false)
 }
 
 /// 历史面板的视口描述。
@@ -8399,8 +8404,9 @@ fn ocr_viewport_builder() -> ViewportBuilder {
 fn history_viewport_builder() -> ViewportBuilder {
     ViewportBuilder::default()
         .with_title(cuter_ui::history_panel::window_title())
-        .with_inner_size([720.0, 560.0])
-        .with_min_inner_size([420.0, 260.0])
+        .with_inner_size([760.0, 580.0])
+        .with_min_inner_size([600.0, 360.0])
+        .with_maximize_button(false)
 }
 
 /// 滚动截屏控制窗的尺寸（egui 点）。设计稿：460 × 420；真机上中文标题 + 三颗胶囊 +
@@ -8418,6 +8424,7 @@ fn scroll_viewport_builder(pos: [f32; 2]) -> ViewportBuilder {
         .with_inner_size([SCROLL_PANEL_SIZE.0, SCROLL_PANEL_SIZE.1])
         .with_min_inner_size([420.0, 340.0])
         .with_position(pos)
+        .with_maximize_button(false)
         // 采集期间用户可能在目标窗口里操作，控制窗必须浮在最上层，
         // 否则它会被目标窗口盖住，用户找不到「完成」按钮。
         .with_always_on_top()
@@ -8882,6 +8889,9 @@ impl CuterApp {
         // 设置窗口自己的最小尺寸（builder 的 min 已为紧凑托盘菜单放宽到 240×300）。
         // 只在真正作为设置页显示时守住 560×416，避免用户把设置布局拖坏。
         if self.control_visible.get() && self.overlay_root.is_none() && self.tray_root.is_none() {
+            if ctx.input(|i| i.viewport().maximized == Some(true)) {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            }
             let too_small = ctx.input(|i| {
                 i.viewport().inner_rect.is_some_and(|rect| {
                     rect.width() + 0.5 < SETTINGS_MIN_INNER.x
@@ -9230,10 +9240,12 @@ impl eframe::App for CuterApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // clear_color 是 eframe 全局的（没有 per-viewport 版本）。遮罩存在期间只让透明
-        // 子视口可见；此时若还用主题 surface 清屏，透明窗口在首帧/末帧仍会闪一块主题色。
-        // 其他可见窗口（设置/贴图/托盘）都自绘完整背景，不会因这个透明清屏露出桌面。
-        if self.overlay_viewport.is_some() {
+        // clear_color 是 eframe 全局的（没有 per-viewport 版本）：所有视口共用这个清屏色。
+        // 贴图视口是 with_transparent(true)，必须用全透明清屏，否则 DWM 合成前先被
+        // theme.surface 填成有色画布（图片 opacity 只是盖在它上面，永远不透明）。
+        // 设置/历史/OCR/滚动/托盘都自绘完整主题背景；遮罩 root-host 画满冻结帧；
+        // 只有 deferred 遮罩与贴图窗口需要透明清屏。
+        if self.overlay_viewport.is_some() || !lock(&self.pins).is_empty() {
             return [0.0, 0.0, 0.0, 0.0];
         }
         let [r, g, b, a] = self.theme.surface.to_array();

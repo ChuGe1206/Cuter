@@ -188,6 +188,59 @@ impl Frame {
         Self::from_rgba(Size::new(h, w), out).expect("转置后的尺寸与数据长度一致")
     }
 
+    /// 顺时针旋转 90°（宽高互换，RGBA 原样搬运）。
+    ///
+    /// 空图、单像素图与零宽/零高的图都按普通像素循环安全处理，不依赖尺寸非零。
+    #[must_use]
+    pub fn rotated_cw(&self) -> Self {
+        // 转置把 (x, y) 送到 (y, x)；再水平翻转得到 (h - 1 - y, x)，正是顺时针。
+        self.transposed().flipped_horizontal()
+    }
+
+    /// 逆时针旋转 90°（宽高互换，RGBA 原样搬运）。
+    #[must_use]
+    pub fn rotated_ccw(&self) -> Self {
+        // 转置后纵向翻转： (x, y) → (y, x) → (y, w - 1 - x)。
+        self.transposed().flipped_vertical()
+    }
+
+    /// 水平翻转：左右镜像，尺寸不变。
+    #[must_use]
+    pub fn flipped_horizontal(&self) -> Self {
+        let (w, h) = (self.width(), self.height());
+        let row_bytes = w as usize * 4;
+        let mut out = vec![0u8; self.data.len()];
+        for y in 0..h as usize {
+            let row = y * row_bytes;
+            for x in 0..w as usize {
+                let from = row + x * 4;
+                let to = row + (w as usize - 1 - x) * 4;
+                out[to..to + 4].copy_from_slice(&self.data[from..from + 4]);
+            }
+        }
+        Self {
+            size: self.size,
+            data: out,
+        }
+    }
+
+    /// 垂直翻转：上下镜像，尺寸不变。
+    #[must_use]
+    pub fn flipped_vertical(&self) -> Self {
+        let (w, h) = (self.width(), self.height());
+        let row_bytes = w as usize * 4;
+        let mut out = vec![0u8; self.data.len()];
+        for y in 0..h as usize {
+            let from = (h as usize - 1 - y) * row_bytes;
+            let to = y * row_bytes;
+            out[to..to + row_bytes].copy_from_slice(&self.data[from..from + row_bytes]);
+        }
+        Self {
+            size: self.size,
+            data: out,
+        }
+    }
+
     /// 按**局部坐标**裁剪（自动与自身范围求交；完全越界时返回空图）。
     #[must_use]
     pub fn crop(&self, region: Rect) -> Self {
@@ -706,6 +759,119 @@ mod tests {
         assert_eq!(clamped.pixel(0, 0), [11, 11, 11, 255]);
 
         assert!(f.crop(Rect::new(50, 50, 2, 2)).is_empty());
+    }
+
+    fn alpha_sample() -> Frame {
+        let mut f = Frame::new(Size::new(3, 2));
+        for y in 0..2 {
+            for x in 0..3 {
+                f.set_pixel(
+                    x,
+                    y,
+                    [
+                        (x * 10 + y) as u8,
+                        (20 + x) as u8,
+                        (30 + y) as u8,
+                        (40 + x + y) as u8,
+                    ],
+                );
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn clockwise_rotation_maps_each_rgba_pixel_and_swaps_dimensions() {
+        let f = alpha_sample();
+        let turned = f.rotated_cw();
+        assert_eq!(turned.size(), Size::new(2, 3));
+        for y in 0..f.height() {
+            for x in 0..f.width() {
+                let dest = (f.height() - 1 - y, x);
+                assert_eq!(
+                    turned.pixel(dest.0 as i32, dest.1 as i32),
+                    f.pixel(x as i32, y as i32)
+                );
+            }
+        }
+        assert_eq!(turned.rotated_ccw(), f, "顺时针后再逆时针应还原");
+    }
+
+    #[test]
+    fn counterclockwise_rotation_maps_each_rgba_pixel_and_swaps_dimensions() {
+        let f = alpha_sample();
+        let turned = f.rotated_ccw();
+        assert_eq!(turned.size(), Size::new(2, 3));
+        for y in 0..f.height() {
+            for x in 0..f.width() {
+                let dest = (y, f.width() - 1 - x);
+                assert_eq!(
+                    turned.pixel(dest.0 as i32, dest.1 as i32),
+                    f.pixel(x as i32, y as i32)
+                );
+            }
+        }
+        assert_eq!(turned.rotated_cw(), f, "逆时针后再顺时针应还原");
+    }
+
+    #[test]
+    fn horizontal_flip_mirrors_columns_and_preserves_rgba() {
+        let f = alpha_sample();
+        let flipped = f.flipped_horizontal();
+        assert_eq!(flipped.size(), f.size());
+        for y in 0..f.height() {
+            for x in 0..f.width() {
+                let dest = (f.width() - 1 - x, y);
+                assert_eq!(
+                    flipped.pixel(dest.0 as i32, dest.1 as i32),
+                    f.pixel(x as i32, y as i32)
+                );
+            }
+        }
+        assert_eq!(flipped.flipped_horizontal(), f);
+    }
+
+    #[test]
+    fn vertical_flip_mirrors_rows_and_preserves_rgba() {
+        let f = alpha_sample();
+        let flipped = f.flipped_vertical();
+        assert_eq!(flipped.size(), f.size());
+        for y in 0..f.height() {
+            for x in 0..f.width() {
+                let dest = (x, f.height() - 1 - y);
+                assert_eq!(
+                    flipped.pixel(dest.0 as i32, dest.1 as i32),
+                    f.pixel(x as i32, y as i32)
+                );
+            }
+        }
+        assert_eq!(flipped.flipped_vertical(), f);
+    }
+
+    #[test]
+    fn transforms_handle_empty_and_single_pixel_frames() {
+        let empty = Frame::new(Size::ZERO);
+        assert_eq!(empty.rotated_cw().size(), Size::ZERO);
+        assert_eq!(empty.rotated_ccw().size(), Size::ZERO);
+        assert_eq!(empty.flipped_horizontal().size(), Size::ZERO);
+        assert_eq!(empty.flipped_vertical().size(), Size::ZERO);
+
+        let wide = Frame::new(Size::new(4, 0));
+        assert_eq!(wide.rotated_cw().size(), Size::new(0, 4));
+        assert_eq!(wide.rotated_ccw().size(), Size::new(0, 4));
+        assert_eq!(wide.flipped_horizontal().size(), Size::new(4, 0));
+        assert_eq!(wide.flipped_vertical().size(), Size::new(4, 0));
+
+        let dot = Frame::filled(Size::new(1, 1), [1, 2, 3, 4]);
+        for transformed in [
+            dot.rotated_cw(),
+            dot.rotated_ccw(),
+            dot.flipped_horizontal(),
+            dot.flipped_vertical(),
+        ] {
+            assert_eq!(transformed.size(), Size::new(1, 1));
+            assert_eq!(transformed.pixel(0, 0), [1, 2, 3, 4]);
+        }
     }
 
     #[test]

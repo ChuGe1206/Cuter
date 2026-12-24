@@ -769,6 +769,8 @@ fn build_native_options(cli: &Cli, config: &Config) -> eframe::NativeOptions {
             // 代价是窗口自己也失去了系统缩放边框，所以在 `app.rs` 里用
             // `ViewportCommand::BeginResize` 接管了八向缩放。
             .with_decorations(false)
+            // 设置窗口不需要最大化/全屏：布局按 780×596 的桌面窗口设计。
+            .with_maximize_button(false)
             // 高度多给 36px，客户区高度与加标题栏之前保持一致
             .with_inner_size([780.0, 596.0])
             // 根窗口同时被托盘菜单临时借用（紧凑面板约 248×306）；设置页自己的

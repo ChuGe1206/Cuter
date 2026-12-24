@@ -583,6 +583,34 @@
 - **回归**：新增 `repeated_user_capture_is_ignored_while_request_or_overlay_is_active`；全量 490 passed/0 failed/11 ignored。
 - **状态**：已修复（0.1.87；待用户实机复验连续 Alt+C）。
 
+### CUTER-048 · 截图历史 UI 拥挤且删除点击延迟 · P2
+
+- **来源**：用户反馈“截图历史 UI 有些丑，点击删除会有延迟，检查是否和托盘的 deferred/刷新问题一样”。
+- **根因**：历史是 deferred 子视口，点击只把 action 入根队列；根窗口 busy 心跳 120ms 才分发，历史子视口又独立重绘。
+  布局上标题用 20pt 强调色、每行 4 个按钮 + 160px 缩略图 + 顶部状态/4 按钮挤占 720 宽；亮绿实底复制按钮重复 6 次。
+- **修复**：`HistoryPanel::delete_now/clear_now` 点击当帧直接操作共享 store、失效纹理并请求重绘；其余动作经 `UiWake` 立即叫醒根；
+  UI 重做为 760×580/最小600×360：18pt 标题 + 胶囊、状态并入副标题、移除顶部关闭按钮、缩略图最大104、按钮间距6、
+  复制按钮浅强调底悬停实底、圆角/间距统一；清空仍二次确认。新增 `delete_now_removes_store_entry_and_texture_immediately`。
+- **状态**：已修复（0.1.88；待用户实机视觉/点击延迟确认）。
+
+### CUTER-049 · 设置主窗与历史/OCR/滚动辅助窗可最大化/全屏导致布局难看 · P2
+
+- **来源**：用户反馈“禁用掉全屏或者删掉全屏。全屏下整体布局全都很丑，而且也不需要全屏”。
+- **修复**：根自定义标题栏仅最小化/关闭，删除 TitleButton::Maximize/WindowChrome 与双击最大化；main builder、
+  OCR/history/scroll builder 加 `with_maximize_button(false)`；deferred 视口每帧 `keep_window_windowed`、根约束检测到最大化立即还原。
+  root-host 遮罩/托盘借用路径不变。
+- **状态**：已修复（0.1.88；待用户实机确认不能再最大化/全屏）。
+
+### CUTER-050 · 贴图有色画布/明显边框/透明度无效 · P1
+
+- **来源**：用户截图对比 Cuter 贴图(1) 与 Snipaste 贴图(2)：“贴图是放在有色画布上的，有明显边框；调整透明度完全不会透明，
+  是有一定背景颜色的。”
+- **根因**：eframe `clear_color` 为全局清屏色，旧实现只在 deferred overlay 打开时透明；pin 视口虽 `with_transparent(true)`，
+  仍被 theme.surface 不透明清屏，image opacity 只是盖在有色画布；border 默认 true 且用 accent 亮绿色、固定方角、不随 opacity。
+- **修复**：`clear_color` 存在贴图时返回全透明；border 默认 false，开启时用 theme.outline 中性色、跟随圆角、随 opacity 缩放；
+  旧配置显式 border=true 由用户可在设置关闭（不自动改用户配置）。
+- **状态**：已修复（0.1.88；待用户实机确认透明/无画布边框）。
+
 ## 3. 全量问题台账（按模块）
 
 > 本表包含 P1-P3 的已确认问题；未列入的纯风格、不可达的极端位数溢出不作为本轮产品缺陷。
@@ -714,11 +742,11 @@
 | GATE-115 | P3 | `tools/probe/run_all.ps1`；`docs/MAINTAINER.md` 12、15、83、160-161 | 维护手册门禁步骤漏 docs references；-WithProbes 只跑 Quick 26/32，不是全部；Drag 实为等250ms→按下→200ms→重锚→120ms→12步，不是“MoveTo后150ms”；leak_probe 默认60轮不是120；Quick 实际包含 idle_trim_probe；全 SKIP 退出0标 RESULT PASS 但表格单列 SKIP | 更新操作文档数字，run_all 结论明确 SKIP 不算通过（探针脚本按用户规则不改行为但要清晰）；不要引用不存在临时探针数字当可复现 | 已修复 |
 | GATE-116 | P3 | `docs/config-audit.md` 112、`docs/MAINTAINER.md` 137 等 | 多处数字/证据过期：config-audit 说 Quick 20个实际26；文档引用的 target/tmp 一次性测量脚本已不存在；README 写8.6MB而当前zip/exe字节数略有变化；全量文档多处“已全绿”与实际门禁 fail-open 冲突 | 统一数字来源/日期/版本；本轮验证结果以新门禁日志和 docs/BUG-AUDIT.md 为准 | 已修复 |
 
-## 4. 修复验收记录（截至 0.1.87）
+## 4. 修复验收记录（截至 0.1.88）
 
 ### 4.1 台账结果
 
-截至 0.1.87 共 **144 项**：**已修复 134 项**、**待后续 10 项**，无部分修复项。
+截至 0.1.88 共 **147 项**：**已修复 137 项**、**待后续 10 项**，无部分修复项。
 0.1.71 第一轮已修复 73 项；0.1.72 第二轮累计到 99 项；0.1.73 第三轮再修复 8 项（含补齐两项部分修复）；
 0.1.74 根据用户 0.1.73 实机截图新增并修复 CUTER-021～025 五项界面/焦点回归；
 0.1.75 针对用户反馈“托盘 hover 仍延迟 2–3 秒”新增并修复 CUTER-026（首帧 velocity=0 + 子视口未点名重绘）；
@@ -1147,3 +1175,20 @@ doctest1）；clippy `-D warnings`、fmt `--check` 通过；release `--capture` 
 | 安装包 | `dist/cuter-0.1.87-x64-setup.exe` 5,381,121 字节（SHA-256 `AA2DBE01B7872077319E311D79A3CA9843BA8341CC0E088AC4B62380D6BD0404`），FileVersion 0.1.87 |
 
 该修复待用户实机复验连续 Alt+C；Snipaste/sniplite 功能差距调研见本轮报告，未排期实现。
+
+### 4.21 0.1.88：截图历史重做/即时删除、禁止全屏、贴图透明与右键图像处理
+
+- 见 CUTER-048/049/050、`CHANGELOG.md` 0.1.88、`HANDOFF.md` §112。
+- 历史：delete_now/clear_now 在面板内同步操作共享 store 并 request_repaint；其他动作 UiWake 立即叫醒根；UI 重做紧凑版。
+- 全屏：设置根自绘标题栏去掉最大化/双击最大化，根 + OCR/历史/滚动 builder 关 maximize button，deferred 每帧还原最大化。
+- 贴图：clear_color 存在 pin 时透明；border 默认 false，开启用中性 outline/圆角/随 opacity；右键新增原始/显示大小复制与四项图像处理。
+- 验证：**501 passed / 0 failed / 11 ignored**（app97、core217、UI180、集成7、doctest1）；clippy -D warnings、fmt --check；
+  i18n keys489/entries506/MISSING0；docs24/HANDOFF112。
+
+| 项目 | 结果 |
+|---|---|
+| release | `target/release/cuter.exe` 9,127,936 字节，FileVersion 0.1.88 |
+| 便携包 | `dist/cuter-0.1.88-portable-x64.zip` 4,417,415 字节（SHA-256 `8D3FE064EF5D2F65C0F0D47279C794D72F98BCA20F471F0115E88B837E03E500`），自检 PASS，per-user log untouched=True |
+| 安装包 | `dist/cuter-0.1.88-x64-setup.exe` 5,383,981 字节（SHA-256 `01A9C9ABEB4AF1E84F922E95AC5F4084CF470E452024F9BD52E606F945CFE2C5`），FileVersion 0.1.88 |
+
+以上界面/透明度/旋转/历史点击体验待用户 0.1.88 实机确认；桌面探针未批量运行。规范强制口径复核仍通过（见 CODE-STANDARDS-COMPLIANCE §9）。

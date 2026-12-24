@@ -42,14 +42,14 @@ const ROW_PADDING_Y: i8 = 10;
 const ROW_HEIGHT: f32 = ROW_THUMBNAIL_HEIGHT + ROW_PADDING_Y as f32 * 2.0;
 /// 卡片与按钮圆角。
 const CARD_RADIUS: u8 = 10;
-const BUTTON_RADIUS: u8 = 8;
+const BUTTON_RADIUS: u8 = 7;
 /// 缩略图最大显示宽度、圆角，以及缩略图列的固定占位宽度（无图时）。
-const THUMB_MAX_WIDTH: f32 = 160.0;
+const THUMB_MAX_WIDTH: f32 = 104.0;
 const THUMB_RADIUS: u8 = 6;
 const THUMB_FALLBACK_WIDTH: f32 = 64.0;
 const THUMB_TEXT_GAP: f32 = 10.0;
 /// 顶栏标题字号与元素间距。
-const TITLE_SIZE: f32 = 20.0;
+const TITLE_SIZE: f32 = 18.0;
 const HEADER_GAP: f32 = 6.0;
 const HEADER_BOTTOM_GAP: f32 = 4.0;
 const HINT_BOTTOM_GAP: f32 = 8.0;
@@ -134,17 +134,44 @@ impl HistoryPanel {
         let mut action = self.header(ui, count, total);
         ui.add_space(HEADER_BOTTOM_GAP);
         if action == Some(HistoryAction::Clear) {
-            invalidate_textures_for_action(&mut self.textures, &HistoryAction::Clear);
-            return action;
+            self.clear_now(ui.ctx());
+            return None;
         }
-        self.hint_text(ui, &theme);
+        ui.add_space(HINT_BOTTOM_GAP);
         if entries.is_empty() {
             self.empty_state(ui, &theme);
             return action;
         }
 
         action = self.rows(ui, &entries, action);
+        if let Some(HistoryAction::Delete(id)) = action {
+            self.delete_now(ui.ctx(), id);
+            return None;
+        }
         action
+    }
+
+    /// 删除在面板内同步落盘并立刻重绘：不经过根视口的延迟动作队列，
+    /// 点击当帧 store 里就已经没有这条记录（不再等根窗口心跳）。
+    fn delete_now(&mut self, ctx: &egui::Context, id: u64) {
+        invalidate_textures_for_action(&mut self.textures, &HistoryAction::Delete(id));
+        let result = lock(&self.store).remove(id);
+        self.status = Some(match result {
+            Ok(()) => tr!("已删除这一张").to_owned(),
+            Err(err) => fill!(tr!("删除失败：{}"), err),
+        });
+        ctx.request_repaint();
+    }
+
+    /// 清空同样在面板内同步执行（整个历史目录删除），并立即请求重绘。
+    fn clear_now(&mut self, ctx: &egui::Context) {
+        invalidate_textures_for_action(&mut self.textures, &HistoryAction::Clear);
+        let result = lock(&self.store).clear();
+        self.status = Some(match result {
+            Ok(()) => tr!("历史已清空").to_owned(),
+            Err(err) => fill!(tr!("清空失败：{}"), err),
+        });
+        ctx.request_repaint();
     }
 
     /// 历史快照：张数、占用字节与元数据列表。
@@ -156,16 +183,32 @@ impl HistoryPanel {
     /// 顶栏：标题 + 张数/占用胶囊 + 右侧状态与动作按钮（清空需二次确认）。
     fn header(&mut self, ui: &mut egui::Ui, count: usize, total: u64) -> Option<HistoryAction> {
         let theme = self.theme;
+        let status = self.status.clone();
         let mut action = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr!("截图历史")).size(TITLE_SIZE).strong());
-            ui.add_space(HEADER_GAP);
-            chip(ui, &theme, &fill!(tr!("{} 张"), count));
-            chip(ui, &theme, &cuter_core::history::human_bytes(total));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(status) = &self.status {
-                    ui.label(RichText::new(status).size(12.0).color(theme.accent));
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr!("截图历史"))
+                            .size(TITLE_SIZE)
+                            .strong()
+                            .color(theme.on_surface),
+                    );
+                    ui.add_space(HEADER_GAP);
+                    chip(ui, &theme, &fill!(tr!("{} 张"), count));
+                    chip(ui, &theme, &cuter_core::history::human_bytes(total));
+                });
+                if let Some(text) = status {
+                    ui.label(RichText::new(text).size(11.0).color(theme.accent));
+                } else {
+                    ui.label(
+                        RichText::new(tr!("仅本机历史 · 不包含剪贴板贴图"))
+                            .size(11.0)
+                            .color(theme.on_surface_dim),
+                    );
                 }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.confirm_clear {
                     if danger_button(ui, &theme, tr!("确定清空？")) {
                         self.confirm_clear = false;
@@ -181,23 +224,10 @@ impl HistoryPanel {
                     if outline_button(ui, &theme, tr!("打开目录")) {
                         action = Some(HistoryAction::OpenDir);
                     }
-                    if outline_button(ui, &theme, tr!("关闭")) {
-                        action = Some(HistoryAction::Close);
-                    }
                 }
             });
         });
         action
-    }
-
-    /// 顶栏下的说明：这里只有你自己的截图。
-    fn hint_text(&self, ui: &mut egui::Ui, theme: &Theme) {
-        ui.label(
-            RichText::new(tr!("这里只有你自己的截图（剪贴板里贴进来的图不会进来）。上下限与缩略图大小在「历史」设置里。"))
-                .size(11.0)
-                .color(theme.on_surface_dim),
-        );
-        ui.add_space(HINT_BOTTOM_GAP);
     }
 
     /// 空历史：一块提示卡片。
@@ -271,6 +301,7 @@ impl HistoryPanel {
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if danger_button(ui, theme, tr!("删除")) {
                     action = Some(HistoryAction::Delete(entry.id));
                 }
@@ -398,7 +429,7 @@ fn row_card<R>(
         ui.painter().rect_stroke(
             response.rect,
             CornerRadius::same(CARD_RADIUS),
-            egui::Stroke::new(1.0, theme.accent_subtle),
+            egui::Stroke::new(1.0, theme.accent),
             egui::StrokeKind::Inside,
         );
     }
@@ -433,16 +464,16 @@ fn outline_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
     response.clicked()
 }
 
-/// 实心强调按钮（这一屏里只应该有「复制」一个）。
+/// 强调按钮：浅强调底 + 强调色文字；悬停才加实底，避免整列重复的亮绿块。
 fn primary_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
     let width = (text.chars().count() as f32 * BUTTON_CHAR_WIDTH + PRIMARY_BUTTON_PAD)
         .max(PRIMARY_BUTTON_MIN_WIDTH);
     let (rect, response) =
         ui.allocate_exact_size(egui::Vec2::new(width, BUTTON_HEIGHT), egui::Sense::click());
-    let fill = if response.hovered() {
-        theme.accent_hover
+    let (fill, text_color) = if response.hovered() {
+        (theme.accent, Color32::WHITE)
     } else {
-        theme.accent
+        (theme.accent_subtle, theme.accent)
     };
     ui.painter().rect(
         rect,
@@ -456,7 +487,7 @@ fn primary_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> bool {
         egui::Align2::CENTER_CENTER,
         text,
         egui::FontId::proportional(BUTTON_FONT_SIZE),
-        Color32::WHITE,
+        text_color,
     );
     response.clicked()
 }
@@ -565,6 +596,44 @@ mod tests {
             ROW_HEIGHT >= 28.0 + ROW_PADDING_Y as f32 * 2.0,
             "按钮28点、文字两行都必须装得进固定行高"
         );
+    }
+
+    #[test]
+    fn delete_now_removes_store_entry_and_texture_immediately() {
+        let root = std::env::temp_dir().join(format!(
+            "cuter-history-delete-now-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut store = HistoryStore::open(&root);
+        let frame = Frame::filled(Size::new(16, 12), [20, 120, 220, 255]);
+        store
+            .add(cuter_core::history::HistoryInsert {
+                frame: &frame,
+                limit: 10,
+                thumb_width: 16,
+                created: 1,
+                created_text: "2026-12-24 00:00:00".to_owned(),
+            })
+            .expect("测试历史记录应可写入临时目录");
+        let id = store.entries()[0].id;
+        let store = Arc::new(Mutex::new(store));
+        let mut panel = HistoryPanel::new(Arc::clone(&store), Theme::dark());
+        panel.textures.insert(id, None);
+        let ctx = egui::Context::default();
+        panel.delete_now(&ctx, id);
+        assert!(
+            lock(&store).entries().is_empty(),
+            "点击当帧 store 就必须为空"
+        );
+        assert!(!panel.textures.contains_key(&id), "同帧释放旧缩略图缓存");
+        assert_eq!(panel.status.as_deref(), Some(tr!("已删除这一张")));
+        drop(panel);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! | 左键拖拽 | 移动窗口（交给系统的窗口拖拽） |
 //! | 滚轮 | 缩放（`pin.wheel_zoom` 关闭时无效） |
 //! | 中键 | 恢复 100% |
-//! | 右键 | 弹出菜单（复制 / 保存 / 识别文字 / 不透明度 / 穿透 / 置顶 / 关闭） |
+//! | 右键 | 弹出菜单（复制 / 保存 / 识别文字 / 旋转翻转 / 不透明度 / 穿透 / 置顶 / 关闭） |
 //! | Esc | 关闭 |
 //! | 双击 | 关闭 |
 //!
@@ -69,10 +69,14 @@ pub enum PinAction {
     Close,
     /// 复制贴图图片到剪贴板。
     Copy,
+    /// 复制按当前显示缩放重采样后的图片到剪贴板。
+    CopyDisplayed,
     /// 保存贴图图片。
     Save,
     /// 对贴图图片执行 OCR。
     Ocr,
+    /// 对贴图 frame 做一次几何变换（旋转或翻转）。
+    Transform(PinTransform),
     /// 请求宿主把**窗口**尺寸调整为 `size`（egui 点，已含阴影留白）。
     ///
     /// `at` 供「从左边/上边拖拽缩放」使用：窗口一边变大一边要往左/往上挪，
@@ -93,6 +97,19 @@ pub enum PinAction {
     ///
     /// 宿主负责落一个临时文件并起 OLE 拖放——那需要 HWND 与 COM，属于应用层的事。
     DragOut,
+}
+
+/// 贴图图像处理动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinTransform {
+    /// 顺时针旋转 90°。
+    RotateCw,
+    /// 逆时针旋转 90°。
+    RotateCcw,
+    /// 左右镜像。
+    FlipHorizontal,
+    /// 上下镜像。
+    FlipVertical,
 }
 
 /// 贴图鼠标穿透开关（替代 bool 位置参数）。
@@ -315,7 +332,9 @@ fn ctrl_wheel_scroll(events: &[egui::Event]) -> f32 {
 /// 画在屏幕上时按 `ppp` 缩放，所以物理像素尺寸是 `MENU_WIDTH * ppp`——
 /// 实测 ppp = 1.25 时菜单占 250×360 物理像素，与之相符。
 const MENU_WIDTH: f32 = 200.0;
-const MENU_HEIGHT: f32 = 288.0;
+/// 13 行（4 个图片动作 + 4 个图像处理 + 3 个开关/滑杆 + 信息 + 关闭）、
+/// 5 条分隔线、上下各 6 点内边距。
+const MENU_HEIGHT: f32 = 473.0;
 /// 菜单与窗口边缘之间留的余量（免得菜单贴着边界被描边切掉一像素）。
 const MENU_PAD: f32 = 10.0;
 const MENU_ROW_HEIGHT: f32 = 32.0;
@@ -699,6 +718,55 @@ impl Pin {
         &self.frame
     }
 
+    /// 按当前显示缩放重采样后的图片（用于「复制当前显示大小图像」）。
+    ///
+    /// 只读原始 `frame`，不影响画面本身；缩放倍率为 100% 时直接拷贝原图。
+    /// `zoom_within_window` 模式同样返回按 `scale` 缩放后的完整内容。
+    #[must_use]
+    pub fn display_frame(&self) -> Frame {
+        let size = self.content_size();
+        if size == self.frame.size() {
+            self.frame.clone()
+        } else {
+            self.frame
+                .resized(size, image::imageops::FilterType::Nearest)
+        }
+    }
+
+    /// 应用一次旋转/翻转：改 `frame`、丢掉旧纹理，并返回宿主需要执行的新窗口尺寸。
+    ///
+    /// 菜单开着时顺手结束菜单并还原菜单临时撑大/挪动的窗口；返回的
+    /// [`PinAction::Resize`] 把 `at` 指向菜单挪动前的原点，宿主不会拿菜单期
+    /// 的临时位置覆盖旋转后的几何目标。固定窗口模式只换内容，窗口尺寸不变。
+    pub fn apply_transform(
+        &mut self,
+        ctx: &egui::Context,
+        transform: PinTransform,
+    ) -> Option<PinAction> {
+        self.menu_open = false;
+        let restore_at = self.menu_pos_restore;
+        self.frame = match transform {
+            PinTransform::RotateCw => self.frame.rotated_cw(),
+            PinTransform::RotateCcw => self.frame.rotated_ccw(),
+            PinTransform::FlipHorizontal => self.frame.flipped_horizontal(),
+            PinTransform::FlipVertical => self.frame.flipped_vertical(),
+        };
+        self.drop_texture();
+        let mut action = if self.zoom_within_window {
+            None
+        } else {
+            Some(PinAction::Resize {
+                size: self.desired_window_size(),
+                at: None,
+            })
+        };
+        self.shrink_after_menu(ctx, &mut action);
+        if let Some(PinAction::Resize { at, .. }) = &mut action {
+            *at = at.or(restore_at);
+        }
+        action
+    }
+
     /// 处理一次滚轮缩放。返回 `true` 表示缩放真的变了。
     ///
     /// 关闭 `wheel_zoom` 时这里**必须**原样返回 `false`——设置里的开关只写不读，
@@ -839,10 +907,19 @@ impl Pin {
             Color32::from_white_alpha(alpha),
         );
         if self.border {
+            let radius = self.corner_radius().min(u8::MAX as u32) as u8;
+            let outline = self.theme.outline;
+            let alpha = (f32::from(outline.a()) * self.opacity).round() as u8;
+            let color = Color32::from_rgba_unmultiplied(
+                outline.r(),
+                outline.g(),
+                outline.b(),
+                alpha.max(1),
+            );
             painter.rect_stroke(
                 content.shrink(0.5),
-                CornerRadius::ZERO,
-                Stroke::new(1.0, self.theme.accent),
+                CornerRadius::same(radius),
+                Stroke::new(1.0, color),
                 StrokeKind::Inside,
             );
         }
@@ -1401,6 +1478,8 @@ impl Pin {
 
                         menu_action_rows(ui, &theme, &mut outcome);
                         menu_separator(ui, &theme);
+                        menu_transform_rows(ui, &theme, &mut outcome);
+                        menu_separator(ui, &theme);
                         self.menu_opacity_row(ui, &theme, &mut outcome);
                         self.menu_toggle_rows(ui, &theme, &mut outcome);
                         menu_separator(ui, &theme);
@@ -1518,46 +1597,83 @@ impl Pin {
     }
 }
 
-/// 复制 / 保存 / 识别文字三行（点击后关闭菜单）。
+/// 复制（原始 / 当前显示大小）、保存、识别文字四行（点击后关闭菜单）。
 fn menu_action_rows(ui: &mut egui::Ui, theme: &Theme, outcome: &mut PinMenuOutcome) {
+    menu_action_row(
+        ui,
+        theme,
+        tr!("复制原始大小图像"),
+        Some("Ctrl+C"),
+        PinAction::Copy,
+        outcome,
+    );
+    menu_action_row(
+        ui,
+        theme,
+        tr!("复制当前显示大小图像"),
+        None,
+        PinAction::CopyDisplayed,
+        outcome,
+    );
+    menu_action_row(
+        ui,
+        theme,
+        tr!("保存为…"),
+        Some("Ctrl+S"),
+        PinAction::Save,
+        outcome,
+    );
+    menu_action_row(
+        ui,
+        theme,
+        tr!("识别文字"),
+        Some("Ctrl+O"),
+        PinAction::Ocr,
+        outcome,
+    );
+}
+
+/// 菜单里的一行图片动作：点击后记录动作并关闭菜单。
+fn menu_action_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    hint: Option<&str>,
+    action: PinAction,
+    outcome: &mut PinMenuOutcome,
+) {
     let (_, response) = menu_row(
         ui,
         theme,
         PinMenuRow {
-            label: tr!("复制"),
-            hint: Some("Ctrl+C"),
+            label,
+            hint,
             danger: false,
         },
     );
     if response.clicked() {
-        outcome.action = Some(PinAction::Copy);
+        outcome.action = Some(action);
         outcome.close = true;
     }
-    let (_, response) = menu_row(
-        ui,
-        theme,
-        PinMenuRow {
-            label: tr!("保存为…"),
-            hint: Some("Ctrl+S"),
-            danger: false,
-        },
-    );
-    if response.clicked() {
-        outcome.action = Some(PinAction::Save);
-        outcome.close = true;
-    }
-    let (_, response) = menu_row(
-        ui,
-        theme,
-        PinMenuRow {
-            label: tr!("识别文字"),
-            hint: Some("Ctrl+O"),
-            danger: false,
-        },
-    );
-    if response.clicked() {
-        outcome.action = Some(PinAction::Ocr);
-        outcome.close = true;
+}
+
+/// 图像处理区：向左 / 向右旋转 90°，水平 / 垂直翻转（点击后关闭菜单）。
+fn menu_transform_rows(ui: &mut egui::Ui, theme: &Theme, outcome: &mut PinMenuOutcome) {
+    let rows = [
+        (tr!("向左旋转"), PinTransform::RotateCcw),
+        (tr!("向右旋转"), PinTransform::RotateCw),
+        (tr!("水平翻转"), PinTransform::FlipHorizontal),
+        (tr!("垂直翻转"), PinTransform::FlipVertical),
+    ];
+    for (label, transform) in rows {
+        menu_action_row(
+            ui,
+            theme,
+            label,
+            None,
+            PinAction::Transform(transform),
+            outcome,
+        );
     }
 }
 
@@ -2050,7 +2166,8 @@ mod tests {
     ///
     /// 数字用**实测口径**：贴图窗口 264×144 物理像素摆在工作区右下角，显示器 1920×1080 物理
     /// = 1536×864 egui 点（ppp = 1.25），所以窗口内框原点 (1324.8, 718.4) 点、尺寸
-    /// (211.2, 115.2) 点，右键落在窗口中心即 (105.6, 56.8) 点，菜单 200×288 点 + 10 点留白。
+    /// (211.2, 115.2) 点，右键落在窗口中心即 (105.6, 56.8) 点，菜单尺寸见 [`MENU_WIDTH`] /
+    /// [`MENU_HEIGHT`]，另加 10 点留白。
     #[test]
     fn menu_placement_grows_the_window_in_place_at_the_bottom_right_corner() {
         let outer = Pos2::new(1324.8, 718.4);
@@ -2059,19 +2176,20 @@ mod tests {
         let local = Vec2::new(105.6, 56.8);
         let placement = menu_placement(local, outer, original, monitor);
 
-        // 横向：菜单屏幕落点被屏幕右沿夹到 `1326`，窗口要让到 `1326 - 105.6 = 1220.4`
-        // （`shift.x = 1220.4 - 1324.8 = -104.4`）；纵向：菜单屏幕落点夹到 `566`，
-        // 窗口让到 `566 - 56.8 = 509.2`（`shift.y = -209.2`）。
-        assert!((placement.shift_physical.x + 104.4).abs() < 0.01);
-        assert!((placement.shift_physical.y + 209.2).abs() < 0.01);
-        // 菜单屏幕落点 `1326 / 566` 减窗口原点 `1220.4 / 509.2`。
-        assert!((placement.anchor_physical.x - 105.6).abs() < 0.01);
-        assert!((placement.anchor_physical.y - 56.8).abs() < 0.01);
-        // `need` = max(贴图让位后的右/下沿, 菜单右/下沿)：贴图 `211.2 + 104.4 = 315.6`
-        // 对菜单 `105.6 + 210 = 315.6` ⇒ 315.6；纵向 `115.2 + 209.2 = 324.4` 对
-        // `56.8 + 298 = 354.8` ⇒ 354.8。
-        assert!((placement.need_physical.x - 315.6).abs() < 0.01);
-        assert!((placement.need_physical.y - 354.8).abs() < 0.01);
+        // 菜单屏幕落点被屏幕右/下沿夹住，窗口因此往左上让出相应位移。
+        let screen = Pos2::new(
+            monitor.max.x - MENU_WIDTH - MENU_PAD,
+            monitor.max.y - MENU_HEIGHT - MENU_PAD,
+        );
+        let expected_shift = Vec2::new(screen.x - local.x - outer.x, screen.y - local.y - outer.y);
+        assert!((placement.shift_physical.x - expected_shift.x).abs() < 0.01);
+        assert!((placement.shift_physical.y - expected_shift.y).abs() < 0.01);
+        // 菜单屏幕落点减窗口原点，就是菜单在窗口内的锚点（应仍是点击点相对窗口的位置）。
+        assert!((placement.anchor_physical.x - local.x).abs() < 0.01);
+        assert!((placement.anchor_physical.y - local.y).abs() < 0.01);
+        // `need` 至少装得下菜单；贴图那一侧由 `original - shift` 兜住。
+        assert!((placement.need_physical.x - (local.x + MENU_WIDTH + MENU_PAD)).abs() < 0.01);
+        assert!((placement.need_physical.y - (local.y + MENU_HEIGHT + MENU_PAD)).abs() < 0.01);
 
         // 菜单整块落进窗口内框（锚点 + 菜单本体 + 留白）。
         assert!(
@@ -2104,21 +2222,31 @@ mod tests {
     fn menu_placement_degrades_when_the_screen_is_too_short() {
         let outer = Pos2::new(1656.0, 898.0);
         let original = Vec2::new(264.0, 144.0);
-        // 比菜单还矮的屏幕：菜单自己就要 288 + 10 点，纵向一定塞不下。
+        // 比菜单还矮的屏幕：菜单自己就要 [`MENU_HEIGHT`] + 10 点，纵向一定塞不下。
         let monitor = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 400.0));
         let local = Vec2::new(132.0, 72.0);
         let placement = menu_placement(local, outer, original, monitor);
 
-        // 横向：菜单屏幕落点 `min(1788, 1710) = 1710`，窗口让到 `1710 - 132 = 1578`
-        // （`shift.x = -78`）。纵向：落点 `min(970, 102) = 102`，窗口让到 `102 - 72 = 30`
-        // （`shift.y = -868`）—— 这块屏幕（400 点高）连菜单（298 点）加窗口都放不下，
-        // 多出来的一截由窗口/屏幕裁掉，能露多少露多少。
-        assert_eq!(placement.shift_physical, Vec2::new(-78.0, -868.0));
-        // 菜单屏幕落点 (1710, 102) 减窗口原点 (1578, 30)。
-        assert_eq!(placement.anchor_physical, Pos2::new(132.0, 72.0));
-        // `need` = max(贴图让位后的右/下沿, 菜单右/下沿)：横向 max(264 + 78, 132 + 210)
-        // = 342；纵向 max(144 + 868, 72 + 298) = 1012。
-        assert_eq!(placement.need_physical, Vec2::new(342.0, 1012.0));
+        // 菜单屏幕落点被屏幕右沿夹到 `1710`，纵向夹到 `0`（顶贴上沿）；
+        // 窗口只在当前屏内往左上让，屏幕连菜单都装不下时多出来的一截被裁掉。
+        let screen = Pos2::new(
+            (outer.x + local.x).min(monitor.max.x - MENU_WIDTH - MENU_PAD),
+            monitor.min.y,
+        );
+        let origin = Pos2::new(
+            (screen.x - local.x).clamp(0.0, outer.x),
+            (screen.y - local.y).clamp(0.0, outer.y),
+        );
+        assert_eq!(placement.shift_physical, origin.to_vec2() - outer.to_vec2());
+        assert_eq!(
+            placement.anchor_physical,
+            Pos2::new(screen.x - origin.x, screen.y - origin.y)
+        );
+        let need = Vec2::new(
+            (original.x + outer.x - origin.x).max(screen.x - origin.x + MENU_WIDTH + MENU_PAD),
+            (original.y + outer.y - origin.y).max(screen.y - origin.y + MENU_HEIGHT + MENU_PAD),
+        );
+        assert_eq!(placement.need_physical, need);
         // 挪动量永远在 `[-outer, 0]`：既不会把贴图往右/下推，也不会推出屏幕上沿。
         assert!(placement.shift_physical.x <= 0.0 && placement.shift_physical.y <= 0.0);
         assert!(placement.shift_physical.x >= -outer.x);
@@ -2156,7 +2284,13 @@ mod tests {
             Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)),
         );
         assert_eq!(placement.shift_physical, Vec2::ZERO);
-        assert_eq!(placement.need_physical, Vec2::new(250.0, 370.0));
+        assert_eq!(
+            placement.need_physical,
+            Vec2::new(
+                local.x + MENU_WIDTH + MENU_PAD,
+                local.y + MENU_HEIGHT + MENU_PAD
+            )
+        );
         pinned.menu_window = original;
         pinned.menu_extra = placement.need_physical;
         pinned.menu_shift = placement.shift_physical;
@@ -2410,7 +2544,10 @@ mod tests {
         assert_eq!(placement.anchor_physical, local.to_pos2());
         assert_eq!(
             placement.need_physical,
-            Vec2::new(132.0 + 210.0, 72.0 + 298.0)
+            Vec2::new(
+                local.x + MENU_WIDTH + MENU_PAD,
+                local.y + MENU_HEIGHT + MENU_PAD
+            )
         );
 
         // 菜单绝对落点必须仍在左侧副屏内，而不是被夹到主屏的 [0,1920]。
@@ -2436,9 +2573,10 @@ mod tests {
             "不能把右侧副屏的窗口挪回主屏坐标"
         );
         assert_eq!(placement.shift_physical.x, 0.0);
-        assert!((placement.shift_physical.y + 8.4).abs() < 0.01);
-        assert!((placement.need_physical.x - 342.0).abs() < 0.01);
-        assert!((placement.need_physical.y - 370.0).abs() < 0.01);
+        let expected_y_shift = monitor.max.y - MENU_HEIGHT - MENU_PAD - local.y - outer.y;
+        assert!((placement.shift_physical.y - expected_y_shift).abs() < 0.01);
+        assert!((placement.need_physical.x - (local.x + MENU_WIDTH + MENU_PAD)).abs() < 0.01);
+        assert!((placement.need_physical.y - (local.y + MENU_HEIGHT + MENU_PAD)).abs() < 0.01);
         assert!(placement.anchor_physical.x + MENU_WIDTH + MENU_PAD <= placement.need_physical.x);
 
         let menu_min = placement.origin_physical.to_vec2() + placement.anchor_physical.to_vec2();
@@ -2518,11 +2656,15 @@ mod tests {
             pinned.grow_for_menu(ui.ctx(), Pos2::new(50.0, 25.0));
         });
 
-        // 点击点 (50,25) + 菜单 200×288 + 留白10：目标应是 260×323，
-        // 而不是旧实现保存的增量 (160,273)。
-        assert_eq!(pinned.menu_extra, Vec2::new(260.0, 323.0));
-        assert_eq!(pinned.menu_target_size(), Vec2::new(260.0, 323.0));
-        assert_eq!(pinned.desired_window_size(), Size::new(260, 323));
+        // 点击点 (50,25) + 菜单尺寸 + 留白10：保存的必须是完整目标，
+        // 而不是旧实现保存的 `need - current` 增量。
+        let need = Vec2::new(50.0 + MENU_WIDTH + MENU_PAD, 25.0 + MENU_HEIGHT + MENU_PAD);
+        assert_eq!(pinned.menu_extra, need);
+        assert_eq!(pinned.menu_target_size(), need);
+        assert_eq!(
+            pinned.desired_window_size(),
+            Size::new(need.x as u32, need.y as u32)
+        );
     }
 
     /// 回归：菜单为贴边挪窗后，保存的必须是挪动前原点；关闭时把窗口还原到那里。
@@ -2693,5 +2835,134 @@ mod tests {
         );
         assert!((pinned.opacity - 0.95).abs() < 1e-6);
         assert!(matches!(action, Some(PinAction::Resize { .. })));
+    }
+
+    #[test]
+    fn rotating_pin_clockwise_swaps_size_drops_texture_and_requests_resize() {
+        let ctx = egui::Context::default();
+        let mut pinned = pin_with(|_| {});
+        let image = frame_to_color_image(pinned.frame());
+        pinned.texture =
+            Some(ctx.load_texture("pin-transform-test", image, egui::TextureOptions::NEAREST));
+
+        let action = pinned.apply_transform(&ctx, PinTransform::RotateCw);
+
+        assert_eq!(pinned.frame().size(), Size::new(50, 100));
+        assert_eq!(pinned.content_size(), Size::new(50, 100));
+        assert!(pinned.texture.is_none(), "变换后必须丢掉旧纹理");
+        assert_eq!(
+            action,
+            Some(PinAction::Resize {
+                size: Size::new(50, 100),
+                at: None,
+            })
+        );
+    }
+
+    #[test]
+    fn pin_flips_keep_size_and_are_their_own_inverse() {
+        let ctx = egui::Context::default();
+        let mut pinned = pin_with(|_| {});
+        // 纯色图翻转后像素不变，必须用带空间变化的内容才能证明真的翻转了。
+        pinned.frame = Frame::new(Size::new(100, 50));
+        for y in 0..50 {
+            for x in 0..100 {
+                pinned
+                    .frame
+                    .set_pixel(x, y, [x as u8, y as u8, (x + y) as u8, 255]);
+            }
+        }
+        let original = pinned.frame().clone();
+        for transform in [PinTransform::FlipHorizontal, PinTransform::FlipVertical] {
+            let action = pinned.apply_transform(&ctx, transform);
+            assert_eq!(pinned.frame().size(), original.size());
+            assert_ne!(pinned.frame(), &original, "{transform:?} 应真的翻转像素");
+            assert_eq!(
+                action,
+                Some(PinAction::Resize {
+                    size: Size::new(100, 50),
+                    at: None,
+                })
+            );
+            pinned.apply_transform(&ctx, transform);
+            assert_eq!(pinned.frame(), &original, "{transform:?} 应用两次应还原");
+        }
+        let action = pinned.apply_transform(&ctx, PinTransform::RotateCcw);
+        assert_eq!(pinned.frame().size(), Size::new(50, 100));
+        assert_eq!(
+            action,
+            Some(PinAction::Resize {
+                size: Size::new(50, 100),
+                at: None,
+            })
+        );
+    }
+
+    #[test]
+    fn transforming_in_zoom_within_window_keeps_the_fixed_window_size() {
+        let ctx = egui::Context::default();
+        let mut pinned = pin_with(|c| c.zoom_within_window = true);
+
+        let action = pinned.apply_transform(&ctx, PinTransform::RotateCw);
+
+        assert_eq!(pinned.frame().size(), Size::new(50, 100));
+        assert_eq!(pinned.content_size(), Size::new(50, 100));
+        assert_eq!(
+            pinned.desired_window_size(),
+            Size::new(100, 50),
+            "固定窗口模式只改内容，窗口尺寸仍钉死在创建时的大小"
+        );
+        assert_eq!(action, None);
+    }
+
+    #[test]
+    fn rotating_from_open_menu_restores_position_and_uses_rotated_size() {
+        let ctx = egui::Context::default();
+        let mut pinned = pin_with(|_| {});
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 50.0));
+        let original_origin = Pos2::new(1500.0, 800.0);
+        let raw = raw_pin_input(
+            screen,
+            Rect::from_min_size(original_origin, screen.size()),
+            Vec2::new(1536.0, 864.0),
+            Vec::new(),
+            0.0,
+        );
+
+        let mut action = None;
+        run_ui_clean(&ctx, raw, |ui| {
+            pinned.grow_for_menu(ui.ctx(), Pos2::new(50.0, 25.0));
+            pinned.menu_open = true;
+            assert_ne!(pinned.menu_shift, Vec2::ZERO, "这个位置必须临时挪窗");
+            action = pinned.apply_transform(ui.ctx(), PinTransform::RotateCw);
+        });
+
+        assert_eq!(pinned.menu_extra, Vec2::ZERO);
+        assert_eq!(pinned.menu_shift, Vec2::ZERO);
+        assert_eq!(pinned.menu_target_origin(), None);
+        assert!(!pinned.menu_open);
+        assert_eq!(
+            action,
+            Some(PinAction::Resize {
+                size: Size::new(50, 100),
+                at: Some(original_origin),
+            }),
+            "还原位置要和旋转后的新尺寸一起交给宿主，不能被旧的菜单尺寸覆盖"
+        );
+    }
+
+    #[test]
+    fn display_frame_scales_content_without_changing_the_original() {
+        let mut pinned = pin_with(|_| {});
+        let original = pinned.frame().clone();
+
+        pinned.scale = 0.5;
+        let shrunk = pinned.display_frame();
+        assert_eq!(shrunk.size(), Size::new(50, 25));
+        assert_eq!(shrunk.pixel(0, 0), original.pixel(0, 0));
+        assert_eq!(pinned.frame(), &original, "复制显示大小不能改原始 frame");
+
+        pinned.scale = 2.0;
+        assert_eq!(pinned.display_frame().size(), Size::new(200, 100));
     }
 }

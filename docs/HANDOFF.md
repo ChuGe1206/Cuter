@@ -5974,3 +5974,33 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
 - release：exe 9,122,304；zip 4,412,354 SHA256 `1F07…519D`；setup 5,381,121 SHA256 `AA2D…0404`（见 BUG-AUDIT 4.20）。
 
 ---
+
+## 112. 0.1.88：历史窗口重做/删除即时、禁止全屏、贴图真实透明与右键图像处理（2026-12-24）
+
+- **历史窗口**：用户反馈 UI 丑、点删除延迟。根因：deferred 历史子视口只把 action 推回根队列，根窗口 120ms 心跳才处理；
+  现在 `HistoryPanel::delete_now/clear_now` 在点击当帧同步对共享 store remove/clear、失效纹理并 request_repaint；
+  复制/贴图/另存为/打开目录/关闭仍由宿主处理，但通过 `UiWake::wake` 立即叫醒根视口。UI：标题 18pt 用 on_surface（不再大面积绿），
+  张数/占用胶囊，说明/状态合并副标题一行，去掉顶部拥挤“关闭”按钮，默认 760×580/最小 600×360，缩略图最大宽度104，
+  行内按钮间距6，复制浅强调底悬停实底；删除/清空保留二次确认。新增 `delete_now_removes_store_entry_and_texture_immediately`。
+- **禁止全屏/最大化**：根自定义标题栏只画最小化/关闭、去 Maximize 枚举/WindowChrome/双击最大化；main builder 加
+  `with_maximize_button(false)`；OCR/历史/滚动 builder 同样关闭，并在各自 deferred pass 用 `keep_window_windowed` 检测最大化立即还原；
+  root 设置 `logic_enforce_window_constraints` 也还原；root-host 遮罩/托盘借用保持原逻辑。需要用户 0.1.88 真机确认标题栏。
+- **贴图透明/边框**：eframe `clear_color` 全局；旧代码只在 overlay_viewport Some 时透明，贴图 viewport 清成 theme.surface 不透明，
+  opacity 只盖在有色画布上且圆角外露底色。现在 `clear_color` 在 `overlay_viewport.is_some() || !pins.is_empty()` 时返回透明；
+  设置/历史/OCR/滚动/托盘都自绘完整背景。描边默认 `PinConfig.border=false`；开启时用 theme.outline、跟随圆角半径、随 opacity 缩放。
+  已显式 border=true 的旧配置可在 设置 → 贴图 →「显示 1 像素描边」关闭（不自动改用户配置）。
+- **右键菜单增强**：Frame 新增 rotated_cw/rotated_ccw/flipped_horizontal/flipped_vertical +5 单测；PinAction
+  `Transform(PinTransform)`、`CopyDisplayed`；菜单新增「复制原始大小图像」「复制当前显示大小图像」与图像处理 4 行
+  （向左旋转/向右旋转/水平翻转/垂直翻转），菜单高度 288→473；旋转后窗口尺寸/位置、菜单临时挪窗补偿由 `action_transform` 处理；
+  显示大小复制用最近邻重采样不改原图。未做旋转快捷键；zoom_within_window 的显示复制不是裁剪可见区。
+- **规范复核**：新代码非测试 >50 行 0、bool 位置参数 0；全 workspace 仍为 5 个 WinHTTP FFI 声明例外；
+  unsafe 无缺口；RE-009 env 9 处/RE-001 日志例外维持。数值字面量/绘图常量可选后续。
+- **功能目标（自定，写入 roadmap）**：M1（0.1.88 已完成）历史/窗口/贴图基础体验 + 右键图像处理；
+  M2：截图行为与遮罩样式设置（Esc 确认、完成动作配置、禁用滚轮、Win 键屏蔽、遮罩色/边框/锚点/十字线）、输出独立路径与文件剪贴板策略；
+  M3：贴图文字/HTML、可恢复贴图栈、标注重编辑/图层顺序、录屏 GIF/MP4、表格 OCR、脚本化 CLI/MCP；M4：性能/多屏混合DPI。
+- 验证：**501 passed / 0 failed / 11 ignored**（app97、core217、UI180、集成7、doctest1）；clippy -D warnings、fmt --check；
+  i18n keys489/entries506/MISSING0；docs 24/HANDOFF112。release exe 9,127,936；zip 4,417,415
+  SHA `8D3FE064EF5D2F65C0F0D47279C794D72F98BCA20F471F0115E88B837E03E500`；setup 5,383,981
+  SHA `01A9C9ABEB4AF1E84F922E95AC5F4084CF470E452024F9BD52E606F945CFE2C5`（BUG-AUDIT 4.21）。
+
+---

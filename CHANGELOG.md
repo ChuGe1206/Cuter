@@ -7,6 +7,35 @@
 
 ---
 
+## 0.1.88 · 2026-12-24
+
+### 截图历史重做、禁止全屏、贴图真实透明/去画布边框、右键图像处理
+
+- **截图历史 UI 重做 + 删除零延迟**：
+  - 标题不再用大面积强调色，改为 18pt 深色标题 + 张数/占用胶囊；说明/操作状态整合到副标题一行，去掉顶部拥挤的“关闭”按钮；
+    窗口默认 760×580、最小 600×360；缩略图最大宽度 160→104，行内按钮间距收紧；复制按钮由每行亮绿实底改为浅强调底，
+    悬停才实底；删除/清空仍可一键访问并保留清空二次确认。
+  - 根因：删除/清空只是把 action 从 deferred 历史视口塞回根队列；根窗口 120ms 心跳 + 历史子视口独立重绘导致点击后延迟。
+    现在 `HistoryPanel::delete_now/clear_now` 在点击当帧直接对共享 `HistoryStore` 执行 remove/clear、立即失效纹理并 `request_repaint`;
+    其他动作（复制/贴图/另存为/打开目录/关闭）通过 `UiWake` 立即叫醒根视口，不再等心跳。新增 `delete_now` 回归测试。
+- **禁止全屏/最大化**：设置根窗口自定义标题栏只剩最小化/关闭，双击标题栏不再最大化；根 builder 关 maximize button，
+  检测到最大化时立即 `Maximized(false)`。OCR/历史/滚动 builder 也关闭 maximize button，并在每帧强制还原最大化。
+  遮罩/托盘借用根窗口的 root-host 路径保持不变。
+- **贴图真实透明 / 去掉有色画布与明显边框**：
+  - 根因：eframe `clear_color` 是全局的，只有 deferred 遮罩时返回透明；贴图虽 `with_transparent(true)`，清屏却是主题
+    surface 不透明色。图片 opacity 只是盖在有色画布上，阴影/圆角外的留白露出主题底色，表现为“有色画布 + 明显边框”。
+  - `CuterApp::clear_color` 现在在存在贴图视口时也返回全透明（设置/历史/OCR/滚动/托盘都自绘完整背景）。
+  - 描边默认关闭（`PinConfig::default().border=false`）；开启时改用主题 outline 中性色、跟随圆角、并随 opacity 缩放，不再是亮绿色方框。
+  - 原有配置若已显式 `border=true` 仍可在设置 → 贴图 →「显示 1 像素描边」关闭；默认新配置无边框。
+- **贴图右键菜单增强**：
+  - `Frame` 新增 `rotated_cw/rotated_ccw/flipped_horizontal/flipped_vertical`（单测覆盖空图/单像素/往返）；
+  - `PinAction` 新增 `Transform(PinTransform)` 与 `CopyDisplayed`；右键菜单新增「复制原始大小图像」「复制当前显示大小图像」以及图像处理四项：
+    向左旋转、向右旋转、水平翻转、垂直翻转；旋转后宽高互换时重新计算窗口/几何目标，保留菜单挪窗补偿。
+  - 现有复制/保存/OCR/不透明度/鼠标穿透/始终置顶/关闭保留；复制当前大小图像使用最近邻重采样，不改变原图。
+- 验证：全量 **501 passed / 0 failed / 11 ignored**（app 97、core 217、UI 180、集成 7）；clippy -D warnings、fmt --check 通过；
+  i18n keys 489 / entries 506 / MISSING 0。详细规范复审与后续功能目标见 roadmap / CODE-STANDARDS-COMPLIANCE。
+- 0.1.88 release/zip/setup 见 BUG-AUDIT 4.21。
+
 ## 0.1.87 · 2026-12-24
 
 ### 修复连续按 Alt+C 会重复启动多轮截图

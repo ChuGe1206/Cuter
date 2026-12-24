@@ -482,7 +482,6 @@ EN: dict[str, str] = {
 	"\u8fd8\u6ca1\u6709\u5386\u53f2\u3002\u6309 Alt+C \u622a\u4e00\u5f20\u5c31\u4f1a\u51fa\u73b0\u5728\u8fd9\u91cc\u3002": "No history yet. Press Alt+C to capture one and it will show up here.",
 	"\u8fd8\u6ca1\u6709\u53ef\u590d\u539f\u7684\u9009\u533a\uff08\u6846\u9009\u4e00\u6b21\u540e\u4f1a\u81ea\u52a8\u8bb0\u4f4f\uff09": "No selection to restore yet (one is remembered after you drag it)",
 	"\u8fd8\u6ca1\u68c0\u67e5\u8fc7": "Not checked yet",
-	"\u8fd9\u91cc\u53ea\u6709\u4f60\u81ea\u5df1\u7684\u622a\u56fe\uff08\u526a\u8d34\u677f\u91cc\u8d34\u8fdb\u6765\u7684\u56fe\u4e0d\u4f1a\u8fdb\u6765\uff09\u3002\u4e0a\u4e0b\u9650\u4e0e\u7f29\u7565\u56fe\u5927\u5c0f\u5728\u300c\u5386\u53f2\u300d\u8bbe\u7f6e\u91cc\u3002": "Only your own captures live here (images pasted from the clipboard never do). Limits and thumbnail size are in the History settings.",
 	"\u8fdb\u7a0b\u521b\u5efa \u2192 \u7b2c\u4e00\u5e27": "Process start \u2192 first frame",
 	"\u9000\u51fa Cuter": "Quit Cuter",
 	"\u9000\u51fa\u622a\u56fe": "Exit capture",
@@ -519,6 +518,14 @@ EN: dict[str, str] = {
 	"\u9ed8\u8ba4\u76ee\u5f55": "Default folder",
 	"\u9f20\u6807\u7a7f\u900f": "Ignore mouse",
 	"\uff0c\u5df2\u5ffd\u7565 {} \u884c\u56fa\u5b9a\u9875\u5934": ", ignored {} sticky header rows",
+	"\u4ec5\u672c\u673a\u5386\u53f2 \u00b7 \u4e0d\u5305\u542b\u526a\u8d34\u677f\u8d34\u56fe": "Local captures only \u00b7 clipboard images are not included",
+	"\u5df2\u5220\u9664\u8fd9\u4e00\u5f20": "Deleted this capture",
+	"\u5411\u53f3\u65cb\u8f6c": "Rotate right",
+	"\u5411\u5de6\u65cb\u8f6c": "Rotate left",
+	"\u5782\u76f4\u7ffb\u8f6c": "Flip vertically",
+	"\u590d\u5236\u539f\u59cb\u5927\u5c0f\u56fe\u50cf": "Copy original-size image",
+	"\u590d\u5236\u5f53\u524d\u663e\u793a\u5927\u5c0f\u56fe\u50cf": "Copy displayed-size image",
+	"\u6c34\u5e73\u7ffb\u8f6c": "Flip horizontally",
 }
 
 def _rust_sort_key(key: str) -> bytes:
