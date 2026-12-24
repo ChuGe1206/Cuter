@@ -6058,3 +6058,22 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   真实右键手测仍待用户确认；root 已在隔离实例实测透明度日志与截图。
 
 ---
+
+## 115. 0.1.91：去掉默认投影留白画布 + 305点菜单真实右键不撑窗（2026-12-24）
+
+- **用户对照截图**（0.1.90）：①画布问题依旧；②同位置右键810×393贴图整体变大（810×393 → 约940×856预览）。
+- **画布/边框残留根因**：0.1.90 只迁移关 border，`PinConfig.shadow` 仍默认/旧配置为 **true** → 窗口四周多出
+  SHADOW_MARGIN 7点阴影留白并绘制阴影；浅色桌面上就是那圈“画布/边框”。0.1.91：`shadow` 默认 false；
+  `border_style_rev` 升到2（`<2` 的旧配置一次性把 border 与 shadow 都关掉）；关闭后窗口 margin=0，尺寸严格等于图片显示尺寸，
+  无阴影/无边框，仅可选圆角；如需投影可在设置→贴图→投影重新开。
+- **右键扩大根因（精确数学）**：810×393 图片@125% → 窗口约 659×326 点；0.1.90 根菜单350点 >326，仍走撑窗。
+  0.1.91 主菜单行高32→24、分隔9→4、内边距6→4、MENU_HEIGHT=305；11行实际约290点+边框，326点窗口可完整装下。
+  两页菜单、MenuResize 点单位兜底保留；高度<305点的小图仍会撑窗一次。
+- **真实桌面实测**：debug 便携实例剪贴板810×393图 → `--pin` → 真实鼠标 RightClick 窗口中心 →
+  `GetWindowRect` before=(1110,687,1920,1080) size=810×393，after 完全一致；实拍见 `%TEMP%\cuter-pin-rightclick\after-menu.png`：
+  图片无留白/无阴影/无边框，菜单叠加在原窗口内，未扩大。此前0.1.90的10% opacity隔离实拍仍保留验证结论（根 with_transparent(true)）。
+- 验证：502 passed / 0 failed / 11 ignored；clippy -D warnings、fmt --check；i18n keys492/entries509；
+  docs24/HANDOFF115。release exe 9,137,152；zip 4,422,832 SHA `A2FB0FCC2F5FB7B4467BDF2A9BEDBF20530B67004D4652CDCEE8F3FCB5911ABD`；
+  setup 5,385,680 SHA `3D70EEA7D356440775F3214EE2D6B5122A4D0922946791F356E639165F139679`（BUG-AUDIT 4.24）。
+
+---

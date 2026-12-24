@@ -165,9 +165,10 @@ impl Config {
         let mut cfg: Self = toml::from_str(&text)?;
         // 旧版本把「1px 描边」默认写成 true，且亮色主题下是一条醒目的边框。
         // 第一次读到没有新标记的旧配置时把它关掉一次；之后用户可在右键菜单/设置里重新开启。
-        if !text.contains("border_style_rev") || cfg.pin.border_style_rev == 0 {
+        if !text.contains("border_style_rev") || cfg.pin.border_style_rev < 2 {
             cfg.pin.border = false;
-            cfg.pin.border_style_rev = 1;
+            cfg.pin.shadow = false;
+            cfg.pin.border_style_rev = 2;
         }
         Ok(cfg)
     }
@@ -1097,8 +1098,8 @@ impl Default for PinConfig {
             click_through: false,
             always_on_top: true,
             border: false,
-            border_style_rev: 1,
-            shadow: true,
+            border_style_rev: 2,
+            shadow: false,
             rounded_corners: true,
             wheel_zoom: true,
             zoom_within_window: false,

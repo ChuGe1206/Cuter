@@ -340,13 +340,13 @@ fn ctrl_wheel_scroll(events: &[egui::Event]) -> f32 {
 const MENU_WIDTH: f32 = 200.0;
 /// 14 行（5 个图片动作 + 4 个图像处理 + 4 个开关/滑杆 + 信息 + 关闭）、
 /// 5 条分隔线、上下各 6 点内边距。
-const MENU_HEIGHT: f32 = 350.0;
+const MENU_HEIGHT: f32 = 305.0;
 /// 菜单与窗口边缘之间留的余量（免得菜单贴着边界被描边切掉一像素）。
 const MENU_PAD: f32 = 10.0;
-const MENU_ROW_HEIGHT: f32 = 28.0;
-const MENU_SEPARATOR_HEIGHT: f32 = 6.0;
+const MENU_ROW_HEIGHT: f32 = 24.0;
+const MENU_SEPARATOR_HEIGHT: f32 = 4.0;
 const MENU_PAD_X: f32 = 10.0;
-const MENU_PADDING: i8 = 6;
+const MENU_PADDING: i8 = 4;
 const MENU_CORNER: u8 = 12;
 const SLIDER_WIDTH: f32 = 72.0;
 const SLIDER_HINT_GAP: f32 = 34.0;

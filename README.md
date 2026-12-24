@@ -177,15 +177,15 @@ powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单
 
 探针退出码：`0` 通过，`1` 失败，`2` 环境不允许运行（例如键盘被其他程序占用）。跳过不等于通过，`run_all.ps1` 会单独列出。
 
-### 0.1.90 验收快照（2026-12-24）
+### 0.1.91 验收快照（2026-12-24）
 
 - `cargo test --workspace`：**502 passed / 0 failed / 11 ignored**（Windows x64 MSVC 目标；
   ignored 是需要交互桌面、模态另存为对话框、外网或真实 Paddle 服务的既有测试，**不算通过**）。
 - `cargo clippy --workspace --all-targets -- -D warnings`：exit 0；`cargo build --release` 成功，
-  `target/release/cuter.exe` 为 **9,137,152 字节**，FileVersion **0.1.90**。
-  同版便携包 `dist/cuter-0.1.90-portable-x64.zip` 为 **4,422,542 字节**，
-  其解压自运行/日志隔离自检 PASS；安装包 `dist/cuter-0.1.90-x64-setup.exe` 约 5.14 MB，**没有**把安装包探针算作已跑。
-- i18n 为 keys 492 / entries 509 / MISSING 0；文档引用检查 24 个 Markdown 文件、HANDOFF 114 个
+  `target/release/cuter.exe` 为 **9,137,152 字节**，FileVersion **0.1.91**。
+  同版便携包 `dist/cuter-0.1.91-portable-x64.zip` 为 **4,422,832 字节**，
+  其解压自运行/日志隔离自检 PASS；安装包 `dist/cuter-0.1.91-x64-setup.exe` 约 5.14 MB，**没有**把安装包探针算作已跑。
+- i18n 为 keys 492 / entries 509 / MISSING 0；文档引用检查 24 个 Markdown 文件、HANDOFF 115 个
   唯一小节；配置审计 exit 0；34 个探针脚本纯 ASCII 无 BOM。
 - **32 个探针 / Quick 26 个是当前套件的发现数量**，不是“全部通过”的数字。本次验证只跑无头
   单测、clippy、构建及便携包自检，**未批量运行桌面探针**，也未执行 11 个 ignored 测试；
@@ -195,7 +195,7 @@ powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单
 ## 性能
 
 以下数字是 **0.1.54 发出包在开发机（1080p、125% 缩放、单显示器）上的重测记录，0.1.55
-写回本表**（见 `docs/HANDOFF.md` 第 76 节），**不是 0.1.70 至 0.1.90 的重新实测，也不是后续版本的
+写回本表**（见 `docs/HANDOFF.md` 第 76 节），**不是 0.1.70 至 0.1.91 的重新实测，也不是后续版本的
 性能保证**。0.1.56 起增加了闲置工作集回收，0.1.62 调整了待命心跳，0.1.66 起字体装有后
 不再卸载，因此内存、空闲占用和启动耗时都可能与下表不同；复测请对当前包重新运行下面两条
 命令并记录版本、后端与采样次数。
@@ -212,7 +212,7 @@ powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单
 “8.6 MB”也是上述 0.1.54 包的旧值，后续包请以 `dist\` 实际产物为准。换机器会有差异，也会
 随版本变化。复现命令见 `tools/probe/perf_probe.ps1` 与 `tools/probe/latency_probe.ps1`。
 
-0.1.90 只核实了**构建产物大小与版本资源**（见上面的验收快照），**没有重测**表里的冷启动、`--full` 延迟或待命内存；不要把这些体积数字当作
+0.1.91 只核实了**构建产物大小与版本资源**（见上面的验收快照），**没有重测**表里的冷启动、`--full` 延迟或待命内存；不要把这些体积数字当作
 性能复测，等待真机测量的项目仍保持“历史记录”口径。
 
 ## 已知限制
