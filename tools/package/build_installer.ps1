@@ -28,6 +28,15 @@ $exe = if ($Exe) { $Exe } else { Join-Path $root 'target\release\cuter.exe' }
 if (-not (Test-Path $exe)) { throw "missing $exe - run 'cargo build --release' first" }
 $exe = (Resolve-Path $exe).Path
 
+# Runtime independence gate: refuse to package an exe that still depends on
+# VCRUNTIME/MSVCP/UCRT DLLs from the build machine. See .cargo/config.toml.
+$ascii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+foreach ($runtimeDll in @('VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll', 'ucrtbase.dll', 'api-ms-win-crt-')) {
+    if ($ascii.IndexOf($runtimeDll, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        throw "cuter.exe still imports dynamic CRT runtime '$runtimeDll'; rebuild with -C target-feature=+crt-static (see .cargo/config.toml)"
+    }
+}
+
 $dist = if ($OutDir) { $OutDir } else { Join-Path $root 'dist' }
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $dist = (Resolve-Path $dist).Path
@@ -73,6 +82,10 @@ Uninstalling keeps your settings, logs and screenshots.
 
 Prefer a no-install copy? Use the portable zip: unzip anywhere, run cuter.exe.
 It keeps everything (config, logs, screenshots) in its own folder.
+
+Requirements
+  Windows 10/11 x64 only. The MSVC C runtime is linked statically: you do NOT
+  need Rust, Visual Studio/MSVC, the Windows SDK or VC++ Redistributable.
 "@
 Set-Content -Path (Join-Path $payload 'README.txt') -Value $readme -Encoding UTF8
 

@@ -1,0 +1,8 @@
+# Cuter ships as a standalone Windows x64 executable: link the MSVC C runtime
+# statically so clean machines do not need the Visual C++ Redistributable,
+# Visual Studio Build Tools, the Windows SDK or a Rust toolchain.
+#
+# These tools are only needed on the build machine. The released exe/zip/setup
+# must not import VCRUNTIME140*.dll, MSVCP140*.dll or the UCRT API-set DLLs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

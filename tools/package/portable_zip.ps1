@@ -28,6 +28,16 @@ Set-Location $root
 $exe = if ($Exe) { $Exe } else { Join-Path $root 'target\release\cuter.exe' }
 if (-not (Test-Path $exe)) { throw "missing $exe - run 'cargo build --release' first" }
 $exe = (Resolve-Path $exe).Path
+
+# Runtime independence gate: the exe must have the CRT linked statically (see
+# .cargo/config.toml). Shipping it on a clean Windows machine must not require
+# VC++ Redistributable, Visual Studio, the Windows SDK or Rust.
+$ascii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+foreach ($runtimeDll in @('VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll', 'ucrtbase.dll', 'api-ms-win-crt-')) {
+    if ($ascii.IndexOf($runtimeDll, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        throw "cuter.exe still imports dynamic CRT runtime '$runtimeDll'; build with -C target-feature=+crt-static (see .cargo/config.toml)"
+    }
+}
 $dist = if ($OutDir) { $OutDir } else { Join-Path $root 'dist' }
 
 # Version comes from the exe's own resource block: that is what an installer, the
@@ -72,6 +82,10 @@ Why it is portable
     data\              cache / models
 
   Delete that file and it goes back to %APPDATA%\Cuter.
+
+Requirements
+  Windows 10/11 x64 only. The MSVC C runtime is linked statically: you do NOT
+  need Rust, Visual Studio/MSVC, the Windows SDK or VC++ Redistributable.
 
 CLI
   cuter.exe --full --out shot.png     capture the whole desktop, no UI

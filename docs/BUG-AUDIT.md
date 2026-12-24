@@ -725,6 +725,15 @@
   annotations空、undo/redo空；全量504 tests通过。
 - **状态**：已修复（0.1.94；鼠标拖动回归单测覆盖）。
 
+### CUTER-064 · 发布 exe 动态依赖 VCRUNTIME140/UCRT，干净 Windows 未装 VC++ 运行库无法运行 · P0
+
+- **来源**：用户反馈：没有 MSVC/Windows SDK 的机器安装旧包后 Cuter 整体不能运行，问是否应带环境/没装 Rust 怎么办。
+- **根因**：MSVC 默认动态 CRT；旧 exe dumpbin 有 VCRUNTIME140.dll + api-ms-win-crt-* 动态导入，最终用户没装 VC++ Redistributable 时缺 DLL。
+  Rust/MSVC/Windows SDK 是构建机依赖，不是用户运行前提。安装包和便携包都只复制 exe，未带动态运行库。
+- **修复**：`.cargo/config.toml` 对 x86_64-pc-windows-msvc 启用 `-C target-feature=+crt-static`；0.1.95 release dumpbin 仅剩 Windows 系统 DLL，
+  无 VCRUNTIME/MSVCP/UCRT API-set 动态导入；安装包与便携 zip 均带同一静态 CRT exe。打包脚本增加扫描动态 CRT 导入门禁；README 区分构建/运行要求。
+- **状态**：已修复（0.1.95；dumpbin与静态构建/测试/便携自检验证；未在全新无运行库VM实装）。
+
 ## 3. 全量问题台账（按模块）
 
 > 本表包含 P1-P3 的已确认问题；未列入的纯风格、不可达的极端位数溢出不作为本轮产品缺陷。
@@ -856,11 +865,11 @@
 | GATE-115 | P3 | `tools/probe/run_all.ps1`；`docs/MAINTAINER.md` 12、15、83、160-161 | 维护手册门禁步骤漏 docs references；-WithProbes 只跑 Quick 26/32，不是全部；Drag 实为等250ms→按下→200ms→重锚→120ms→12步，不是“MoveTo后150ms”；leak_probe 默认60轮不是120；Quick 实际包含 idle_trim_probe；全 SKIP 退出0标 RESULT PASS 但表格单列 SKIP | 更新操作文档数字，run_all 结论明确 SKIP 不算通过（探针脚本按用户规则不改行为但要清晰）；不要引用不存在临时探针数字当可复现 | 已修复 |
 | GATE-116 | P3 | `docs/config-audit.md` 112、`docs/MAINTAINER.md` 137 等 | 多处数字/证据过期：config-audit 说 Quick 20个实际26；文档引用的 target/tmp 一次性测量脚本已不存在；README 写8.6MB而当前zip/exe字节数略有变化；全量文档多处“已全绿”与实际门禁 fail-open 冲突 | 统一数字来源/日期/版本；本轮验证结果以新门禁日志和 docs/BUG-AUDIT.md 为准 | 已修复 |
 
-## 4. 修复验收记录（截至 0.1.94）
+## 4. 修复验收记录（截至 0.1.95）
 
 ### 4.1 台账结果
 
-截至 0.1.94 共 **160 项**：**已修复 150 项**、**待后续 10 项**，无部分修复项。
+截至 0.1.95 共 **161 项**：**已修复 151 项**、**待后续 10 项**，无部分修复项。
 0.1.71 第一轮已修复 73 项；0.1.72 第二轮累计到 99 项；0.1.73 第三轮再修复 8 项（含补齐两项部分修复）；
 0.1.74 根据用户 0.1.73 实机截图新增并修复 CUTER-021～025 五项界面/焦点回归；
 0.1.75 针对用户反馈“托盘 hover 仍延迟 2–3 秒”新增并修复 CUTER-026（首帧 velocity=0 + 子视口未点名重绘）；
@@ -1406,3 +1415,18 @@ OCR UI视觉待用户实机确认；右键清理由 overlay 真实右键事件�
 | 安装包 | `dist/cuter-0.1.94-x64-setup.exe` 5,388,465 字节（SHA-256 `BA419C8DC11D6713DEB3E84F4FBB5807D3837E6F85B09798637621C06E64379B`），FileVersion 0.1.94 |
 
 OCR长文本单气泡与鼠标重选体验待用户实机确认；鼠标重选有真实按下/移动回归单测。
+
+### 4.28 0.1.95：静态链接 MSVC CRT，发布 exe 不再依赖 VC++ 运行库
+
+- 见 CUTER-064、`CHANGELOG.md` 0.1.95、`HANDOFF.md` §119。
+- 旧 exe `dumpbin /dependents` 包含 VCRUNTIME140.dll 与 api-ms-win-crt-*；最终用户未装 VC++ Redistributable 可能缺 DLL。
+- `.cargo/config.toml` 设置 `[target.x86_64-pc-windows-msvc] rustflags=["-C","target-feature=+crt-static"]`；
+  0.1.95 release dumpbin 仅剩 Windows 系统 DLL，无 VCRUNTIME140/MSVCP140/UCRT；portable_zip/build_installer 新增动态CRT导入门禁。
+- 实测：dumpbin 导入表如上；静态 CRT 下 cargo test 504 passed / 11 ignored、clippy -D warnings通过；
+  便携包自检 PASS、per-user log untouched=True；未在全新无运行库VM实装（本机有构建工具）。
+
+| 项目 | 结果 |
+|---|---|
+| release | `target/release/cuter.exe` 9,327,616 字节，FileVersion 0.1.95，静态 CRT |
+| 便携包 | `dist/cuter-0.1.95-portable-x64.zip` 4,523,154 字节（SHA-256 `1A05515FBBD9CF43569694C7B45ADF485D040D024FED80A04E29C52E46D111E6`），自检 PASS |
+| 安装包 | `dist/cuter-0.1.95-x64-setup.exe` 5,463,900 字节（SHA-256 `D9C2FCBCB5D792A487EDB5F9E81494EA080B1510EED48EA0C6EA46FE0C4928B6`），FileVersion 0.1.95 |

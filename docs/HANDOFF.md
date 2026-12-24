@@ -6134,3 +6134,23 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   setup 5,388,465 SHA `BA419C8DC11D6713DEB3E84F4FBB5807D3837E6F85B09798637621C06E64379B`（BUG-AUDIT 4.27）。
 
 ---
+
+## 119. 0.1.95：发布 exe 静态链接 MSVC CRT（干净 Windows 无需 VC++ Redistributable/Rust/VS/SDK）（2026-12-24）
+
+- **用户反馈**：最早没有 MSVC/Windows SDK 的机器安装旧安装包后 Cuter 整体不能运行；询问打包是否不带环境，别人没装 Rust 怎么办。
+- **实测根因**：旧 `target\release\cuter.exe` 的 `dumpbin /dependents` 有 `VCRUNTIME140.dll` 与 `api-ms-win-crt-math/string/runtime/stdio/locale/heap-*.dll`；
+  MSVC 默认动态 CRT，用户机若未装 VC++ Redistributable 缺 VCRUNTIME140 就不能启动。MSVC/WinSDK/Rust 应该是构建机依赖，不是最终用户依赖。
+- **修复**：新增 `.cargo/config.toml`：
+  `[target.x86_64-pc-windows-msvc] rustflags = ["-C", "target-feature=+crt-static"]`。
+  重建 0.1.95；`dumpbin /dependents` 仅剩 Windows 系统 DLL：kernel32/user32/shell32/ole32/oleaut32/combase/gdi32/ntdll/
+  api-ms-win-shcore-scaling/dwmapi/advapi32/psapi/dxgi/d3d11/api-ms-win-core-winrt/bcryptprimitives/OPENGL32/winhttp/ws2_32/imm32；
+  **无 VCRUNTIME140/MSVCP140/ucrtbase/api-ms-win-crt-***。
+- **防回归门禁**：portable_zip.ps1 与 build_installer.ps1 读 exe 字节，检测到 VCRUNTIME140*.dll/MSVCP140.dll/ucrtbase.dll/api-ms-win-crt-
+  就抛错拒绝出包；两个脚本生成的 README 明确 Windows10/11 x64 only，不需要 Rust/VS/SDK/VC++ Redistributable。
+- 产物：exe 9,327,616；zip 4,523,154 SHA `1A05515FBBD9CF43569694C7B45ADF485D040D024FED80A04E29C52E46D111E6`；
+  setup 5,463,900 SHA `D9C2FCBCB5D792A487EDB5F9E81494EA080B1510EED48EA0C6EA46FE0C4928B6`；便携自检 PASS + per-user log untouched。
+- 局限：本机仍装有构建工具，未在全新无运行库 Windows VM 实装；但静态依赖由 dumpbin 验证，编译/测试用静态 CRT 完成。
+- 验证：`CARGO_INCREMENTAL=0 cargo test --workspace --offline`（静态 CRT）**504 passed / 0 failed / 11 ignored**；
+  clippy -D warnings（静态 CRT）通过；便携包自检 PASS、per-user log untouched=True；打包脚本动态CRT门禁通过。
+
+---

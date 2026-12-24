@@ -7,6 +7,24 @@
 
 ---
 
+## 0.1.95 · 2026-12-24
+
+### 修复发布 exe 依赖 VC++ 运行库：静态链接 MSVC CRT，干净 Windows 无需 Rust/VS/SDK
+
+- **问题**：用户在没装 MSVC/Windows SDK 的机器上安装旧包后 Cuter 不能运行。`dumpbin /dependents` 证实旧 release
+  导入了 `VCRUNTIME140.dll`、`api-ms-win-crt-*.dll` 等动态 CRT 运行库——它们不是发布 exe 自带文件，干净 Windows 未装
+  VC++ Redistributable 时可能缺失；MSVC/SDK 只应是构建机工具，不应成为用户运行前提。
+- **修复**：新增 `.cargo/config.toml`，对 `x86_64-pc-windows-msvc` 设置 `rustflags = ["-C", "target-feature=+crt-static"]`；
+  重新 release 构建 0.1.95。`dumpbin /dependents target\release\cuter.exe` 确认只剩 Windows 系统 DLL（kernel32/user32/shell32/
+  ole32/oleaut32/combase/gdi32/ntdll/dwmapi/dxgi/d3d11/opengl32/winhttp/ws2_32/imm32 等），**不再导入 VCRUNTIME140/MSVCP140/ucrt**. 
+  最终用户无需安装 Rust、MSVC/Visual Studio、Windows SDK 或 VC++ Redistributable；便携 zip 与安装包均只带静态 CRT 的 cuter.exe。
+- **打包门禁**：`portable_zip.ps1` 与 `build_installer.ps1` 在打包前扫描 exe，若仍出现 VCRUNTIME140*.dll/MSVCP140.dll/
+  ucrtbase.dll/api-ms-win-crt- 动态运行库名就报错拒绝出包，防止以后误发依赖构建环境的产物。README.build 与包内 README 说明构建要求 vs 运行要求。
+- 产物：release exe 9,327,616 字节（静态 CRT 后增大）；zip 4,523,154；setup 5,463,900（SHA 见 BUG-AUDIT 4.28）；
+  便携自检 PASS + per-user log untouched。
+- 验证：静态 CRT 下 **504 passed / 0 failed / 11 ignored**，clippy -D warnings通过；便携包自检 PASS、动态CRT导入门禁通过。
+  本机仍装有构建工具，无法在此模拟完全无运行库的 Windows；静态依赖检查由 dumpbin 实测。
+
 ## 0.1.94 · 2026-12-24
 
 ### 长文本双气泡：egui truncate 自动 tooltip + 手写 on_hover_text 叠加；鼠标直接重选清理旧标注

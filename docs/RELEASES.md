@@ -22,6 +22,12 @@
 
 ## 最近几个版本
 
+### 0.1.95 发布 exe 静态链接 MSVC CRT：用户无需 VC++ Redistributable/Rust/VS/SDK
+
+- 旧 release dumpbin 显示 VCRUNTIME140.dll + api-ms-win-crt-* 动态导入；新增 .cargo/config.toml 启用 +crt-static。
+- 0.1.95 dumpbin 仅剩 Windows 系统 DLL；打包脚本新增动态CRT导入门禁；README 区分构建机要求与最终用户运行要求。
+- exe 9,327,616；zip 4,523,154；setup 5,463,900；便携自检PASS。
+
 ### 0.1.94 修复长文本双tooltip；鼠标直接重选清空旧标注/马赛克
 
 - OCR：删除手写 on_hover_text，只保留 egui Label::truncate 自动省略 tooltip；长/短文本最多一个气泡。
