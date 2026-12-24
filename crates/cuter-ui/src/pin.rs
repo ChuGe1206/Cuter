@@ -93,6 +93,8 @@ pub enum PinAction {
     ToggleClickThrough(bool),
     /// 「始终置顶」被用户改动：宿主据此改窗口层级。
     SetAlwaysOnTop(bool),
+    /// 显示 1 像素描边开关被用户改动。
+    SetBorder(bool),
     /// 请求宿主把这张图**拖到别的程序里**（Ctrl + 左键拖动）。
     ///
     /// 宿主负责落一个临时文件并起 OLE 拖放——那需要 HWND 与 COM，属于应用层的事。
@@ -332,9 +334,9 @@ fn ctrl_wheel_scroll(events: &[egui::Event]) -> f32 {
 /// 画在屏幕上时按 `ppp` 缩放，所以物理像素尺寸是 `MENU_WIDTH * ppp`——
 /// 实测 ppp = 1.25 时菜单占 250×360 物理像素，与之相符。
 const MENU_WIDTH: f32 = 200.0;
-/// 13 行（4 个图片动作 + 4 个图像处理 + 3 个开关/滑杆 + 信息 + 关闭）、
+/// 14 行（5 个图片动作 + 4 个图像处理 + 4 个开关/滑杆 + 信息 + 关闭）、
 /// 5 条分隔线、上下各 6 点内边距。
-const MENU_HEIGHT: f32 = 473.0;
+const MENU_HEIGHT: f32 = 505.0;
 /// 菜单与窗口边缘之间留的余量（免得菜单贴着边界被描边切掉一像素）。
 const MENU_PAD: f32 = 10.0;
 const MENU_ROW_HEIGHT: f32 = 32.0;
@@ -1569,6 +1571,23 @@ impl Pin {
                 },
             );
             outcome.action = Some(PinAction::SetAlwaysOnTop(self.always_on_top));
+        }
+        let (row, response) = menu_row(
+            ui,
+            theme,
+            PinMenuRow {
+                label: tr!("显示 1 像素描边"),
+                hint: None,
+                danger: false,
+            },
+        );
+        let toggle = PinMenuToggle {
+            row,
+            response: &response,
+            on: &mut self.border,
+        };
+        if menu_toggle(ui, theme, toggle) {
+            outcome.action = Some(PinAction::SetBorder(self.border));
         }
     }
 

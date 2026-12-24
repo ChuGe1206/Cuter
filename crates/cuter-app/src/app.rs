@@ -1757,6 +1757,9 @@ impl PinViewportContext {
             Some(PinAction::SetAlwaysOnTop(enabled)) => {
                 self.action_set_always_on_top(ctx, PinPrefPatch::AlwaysOnTop(enabled));
             }
+            Some(PinAction::SetBorder(enabled)) => {
+                lock(&self.prefs).push(PinPrefPatch::Border(enabled));
+            }
             None => {}
         }
     }
@@ -1968,6 +1971,7 @@ enum PinPrefPatch {
     Opacity(f32),
     ClickThrough(bool),
     AlwaysOnTop(bool),
+    Border(bool),
 }
 
 /// 启动选项。
@@ -7927,6 +7931,7 @@ impl CuterApp {
                 PinPrefPatch::Opacity(value) => self.config.pin.opacity = value,
                 PinPrefPatch::ClickThrough(value) => self.config.pin.click_through = value,
                 PinPrefPatch::AlwaysOnTop(value) => self.config.pin.always_on_top = value,
+                PinPrefPatch::Border(value) => self.config.pin.border = value,
             }
         }
         self.persist_config();
