@@ -6099,3 +6099,22 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   setup 5,388,604 SHA `E4ADA3D29971D35F29D6E598D1A2B3ECC446323A8522884E8619E5337D2121DB`（BUG-AUDIT 4.25）。
 
 ---
+
+## 117. 0.1.93：OCR 结果窗口 UI 重做 + 右键取消选区清理标注（2026-12-24）
+
+- **OCR UI**：截图用户指标题/内容贴边、左右拥挤、行复制按钮被长文挤出、底部大灰提示。0.1.93：
+  declare_ocr_viewport CentralPanel 加 inner_margin(18,16)；title_bar 去掉 head("识别结果")（窗口标题已有），保留 language/行数/ms 胶囊与右侧状态/模式按钮；
+  LEFT_COLUMN_RATIO 0.46→0.42；line_row_frame 改为右到左布局先放「复制」按钮，再嵌套左到右受限宽度 + Truncate + 悬停全文；
+  right_column 底部提示改为轻量两行 dim 文本去灰底大块；删除死翻译「识别结果」（keys491/entries508/MISSING0）。
+- **用户复现右键取消选区后标注残留**：确认是 bug。`Overlay::reset_selection` 旧代码只清 selection/pending/drag/text_input，
+  未清 `Document` 的 annotations/像素效果/undo/redo；右键（first Esc/恢复区域）取消选区后旧文字、马赛克留在全屏文档，新框选复用旧文档。
+  修复：`reset_selection` 同步 `self.doc.clear_annotations()`（恢复 pristine 底图、annotations/undo/redo 清空）。右键/第一次Esc/恢复上次区域统一为
+  “取消或切换选区即丢弃本轮全部标注/像素效果”；正常确认复制/保存/OCR 不经过 reset_selection，不影响交付。
+  新回归 `right_click_canceling_selection_discards_annotations_and_mosaic`：selection=Some→apply_mosaic+push_text→真实右键pointer_frame→
+  selection None/annotations空/!can_undo && !can_redo。当前通过503 tests。
+- 验证：**503 passed / 0 failed / 11 ignored**（app97、core217、UI182、集成7、doctest1）；clippy -D warnings、fmt --check；
+  i18n 491/508/0；docs24/HANDOFF117。release exe 9,148,416；zip 4,427,730 SHA `447FB363F8E4EC2CC4F362F8E02378542F9DAC3B61617BAA7469956CAA4AC4EC`；
+  setup 5,388,526 SHA `C93FFDE14409F44A68FED63B2DB66FF07EF33DDD20A498F03584A1718DEE3CE9`（BUG-AUDIT 4.26）。
+  OCR UI 视觉待用户实机确认；右键清理有真实事件回归单测。
+
+---

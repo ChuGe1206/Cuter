@@ -60,7 +60,7 @@ const STATUS_FRAMES: u32 = 150;
 const BODY_BOTTOM_RESERVE: f32 = 80.0;
 const MIN_BODY_HEIGHT: f32 = 80.0;
 /// 左右两栏：左图占可用宽度的比例与允许宽度区间。
-const LEFT_COLUMN_RATIO: f32 = 0.46;
+const LEFT_COLUMN_RATIO: f32 = 0.42;
 const LEFT_COLUMN_MIN_WIDTH: f32 = 200.0;
 const LEFT_COLUMN_MAX_WIDTH: f32 = 720.0;
 /// 预览图上文本块的高亮底色与描边宽度。
@@ -352,12 +352,10 @@ impl OcrPanel {
         action
     }
 
-    /// 标题栏：标题 + 元信息胶囊，右侧是状态提示与视图切换。
+    /// 顶栏：元信息胶囊 + 右侧状态与视图切换（窗口标题栏已有「Cuter 识别结果」，不重复大字）。
     fn title_bar(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
         ui.horizontal(|ui| {
-            ui.heading(tr!("识别结果"));
-            ui.add_space(6.0);
             chip_label(ui, &theme, &self.language);
             chip_label(ui, &theme, &fill!(tr!("{} 行"), self.result.blocks.len()));
             chip_label(ui, &theme, &format!("{} ms", self.result.elapsed_ms));
@@ -468,23 +466,18 @@ impl OcrPanel {
             }
             ViewMode::Lines => self.line_list(ui),
         };
-        // 设计稿：列表下方的提示框
-        egui::Frame::new()
-            .fill(theme.surface_sunken)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                for line in [
-                    tr!("按 Ctrl+C 复制选中行 · H 悬停高亮对应框"),
-                    tr!("Ctrl+Enter 复制并关闭 · Esc 关闭"),
-                ] {
-                    ui.label(
-                        egui::RichText::new(line)
-                            .size(11.0)
-                            .color(theme.on_surface_dim),
-                    );
-                }
-            });
+        // 底部快捷键提示：轻量两行，不再用一大块灰色气泡抢视线。
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(tr!("按 Ctrl+C 复制选中行 · H 悬停高亮对应框"))
+                .size(11.0)
+                .color(theme.on_surface_dim),
+        );
+        ui.label(
+            egui::RichText::new(tr!("Ctrl+Enter 复制并关闭 · Esc 关闭"))
+                .size(11.0)
+                .color(theme.on_surface_dim),
+        );
         action
     }
 
@@ -746,11 +739,22 @@ fn line_row_frame(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 badge(ui, theme, index + 1);
-                ui.label(egui::RichText::new(text).size(12.0).color(theme.on_surface));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button(tr!("复制")).clicked() {
                         copied = true;
                     }
+                    ui.add_space(6.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text).size(12.0).color(theme.on_surface),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(text);
+                    });
                 });
             });
         })

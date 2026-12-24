@@ -449,7 +449,6 @@ EN: dict[str, str] = {
 	"\u8bc6\u522b\u6587\u5b57": "Recognize text",
 	"\u8bc6\u522b\u6587\u5b57\uff08OCR\uff09": "Recognize text (OCR)",
 	"\u8bc6\u522b\u6587\u672c": "Recognized text",
-	"\u8bc6\u522b\u7ed3\u679c": "Recognition result",
 	"\u8bc6\u522b\u7ed3\u679c\u9762\u677f\u5df2\u5173\u95ed\uff0c\u53ef\u4ee5\u5173\u6389\u8fd9\u4e2a\u7a97\u53e3\u4e86\u3002": "The recognition panel is closed; you can close this window now.",
 	"\u8bca\u65ad": "Diagnostics",
 	"\u8bed\u8a00": "Language",

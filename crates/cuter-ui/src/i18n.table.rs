@@ -439,7 +439,6 @@
     ("识别文字", "Recognize text"),
     ("识别文字（OCR）", "Recognize text (OCR)"),
     ("识别文本", "Recognized text"),
-    ("识别结果", "Recognition result"),
     ("识别结果面板已关闭，可以关掉这个窗口了。", "The recognition panel is closed; you can close this window now."),
     ("诊断", "Diagnostics"),
     ("语言", "Language"),

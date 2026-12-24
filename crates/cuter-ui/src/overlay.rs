@@ -1615,6 +1615,9 @@ impl Overlay {
 
     fn reset_selection(&mut self) {
         self.selection = None;
+        // 标注/马赛克属于当前选区这一轮编辑：取消或重选区域时必须一起丢弃，
+        // 否则选区消失后旧标注仍留在全屏文档里，重新框选会带着上一轮的残留。
+        self.doc.clear_annotations();
         self.pending_annotation = None;
         self.pending_effect = None;
         self.text_input = None;
@@ -3342,6 +3345,44 @@ mod tests {
         })
         .drop_without_applying_deltas();
         result
+    }
+
+    #[test]
+    fn right_click_canceling_selection_discards_annotations_and_mosaic() {
+        let config = Config::default();
+        let mut overlay = overlay(&config);
+        overlay.selection = Some(Rect::new(50, 50, 200, 150));
+        overlay.settings.tool = ToolKind::Mosaic;
+        overlay.toolbar.settings.tool = ToolKind::Mosaic;
+        overlay.doc.apply_mosaic(Rect::new(70, 70, 60, 40), 12);
+        overlay.doc.push_text(TextMark {
+            pos: Pos2::new(60.0, 60.0),
+            text: "note".to_owned(),
+            color: Color32::WHITE,
+            size: 16.0,
+        });
+        assert!(!overlay.doc.annotations().is_empty());
+        assert!(overlay.doc.can_undo());
+
+        let secondary = vec![
+            egui::Event::PointerMoved(Pos2::new(160.0, 120.0)),
+            egui::Event::PointerButton {
+                pos: Pos2::new(160.0, 120.0),
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ];
+        assert!(pointer_frame(&mut overlay, secondary, 1.0).is_none());
+        assert!(overlay.selection.is_none(), "右键应取消当前选区");
+        assert!(
+            overlay.doc.annotations().is_empty(),
+            "取消选区不能留下上一轮的文字标注"
+        );
+        assert!(
+            !overlay.doc.can_undo() && !overlay.doc.can_redo(),
+            "取消选区应丢弃上一轮的马赛克/标注撤销历史"
+        );
     }
 
     #[test]

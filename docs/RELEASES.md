@@ -22,6 +22,12 @@
 
 ## 最近几个版本
 
+### 0.1.93 OCR结果窗口UI重做；修复右键取消选区后标注/马赛克残留
+
+- OCR：18/16内边距；去重复标题；语言/行数/耗时胶囊；左右栏42:58；行内复制按钮不再被长文本挤出；底部提示去灰色气泡。
+- Overlay：reset_selection 同步清 Document annotations/像素与 undo/redo；右键/第一次Esc/恢复区域切换都丢弃上一轮标注；
+  新增右键清理回归测试。503 passed / 11 ignored；clippy/fmt通过。
+
 ### 0.1.92 贴图右键改为原生独立 TrackPopupMenu，窗口永不为菜单改变
 
 - Windows右键走独立系统菜单（CreatePopupMenu/AppendMenuW/TrackPopupMenu），含图像处理/不透明度预设子菜单与勾选项；

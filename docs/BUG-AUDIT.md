@@ -689,6 +689,24 @@
   GetWindowRect before=(1408,859,1715,1080) size307×221，after完全一致；EnumWindows检测 #32768 原生菜单窗口 count=1。
 - **状态**：已修复（0.1.92；release真实右键实测窗口不变且原生菜单出现，待用户本机确认）。
 
+### CUTER-060 · OCR 识别结果窗口 UI 拥挤/贴边/复制按钮被挤出 · P2
+
+- **来源**：用户0.1.92截图要求重做文字识别UI。
+- **修复**：OCR CentralPanel 18/16内边距；去掉重复大字标题；顶部灯语/行数/耗时胶囊+右侧状态/模式切换；
+  左右栏42:58；行内复制按钮右对齐，文本受限宽度截断悬停全文；底部灰色大提示改轻量两行；删除死翻译「识别结果」。
+- **状态**：已修复（0.1.93；503 tests/clippy/fmt通过，实机视觉待用户确认）。
+
+### CUTER-061 · 右键取消选区后马赛克/文字标注仍残留，可继续框选带出旧编辑 · P1
+
+- **来源**：用户复现：框选→马赛克/文字→右键，选区消失但标注还在，又能继续选区，询问是否bug。
+- **判定**：是 bug。`Overlay::reset_selection` 只清选区/pending/drag/text_input，未清 Document 的 annotations、base像素与undo/redo；
+  右键/第一次Esc/恢复区域都调用它，于是旧标注留在全屏文档，新选区复用旧文档。
+- **修复**：reset_selection 同步 doc.clear_annotations()（恢复 pristine 底图、清 annotations 与 undo/redo）。
+  语义统一：取消或切换选区=丢弃当前这一轮全部标注/像素效果；正常确认出图不经过该路径。
+- **验证**：新回归 right_click_canceling_selection_discards_annotations_and_mosaic：马赛克+文字标注后真实右键，
+  断言 selection None、annotations空、!can_undo && !can_redo；全量503 tests通过。
+- **状态**：已修复（0.1.93；真实右键事件回归单测覆盖）。
+
 ## 3. 全量问题台账（按模块）
 
 > 本表包含 P1-P3 的已确认问题；未列入的纯风格、不可达的极端位数溢出不作为本轮产品缺陷。
@@ -820,11 +838,11 @@
 | GATE-115 | P3 | `tools/probe/run_all.ps1`；`docs/MAINTAINER.md` 12、15、83、160-161 | 维护手册门禁步骤漏 docs references；-WithProbes 只跑 Quick 26/32，不是全部；Drag 实为等250ms→按下→200ms→重锚→120ms→12步，不是“MoveTo后150ms”；leak_probe 默认60轮不是120；Quick 实际包含 idle_trim_probe；全 SKIP 退出0标 RESULT PASS 但表格单列 SKIP | 更新操作文档数字，run_all 结论明确 SKIP 不算通过（探针脚本按用户规则不改行为但要清晰）；不要引用不存在临时探针数字当可复现 | 已修复 |
 | GATE-116 | P3 | `docs/config-audit.md` 112、`docs/MAINTAINER.md` 137 等 | 多处数字/证据过期：config-audit 说 Quick 20个实际26；文档引用的 target/tmp 一次性测量脚本已不存在；README 写8.6MB而当前zip/exe字节数略有变化；全量文档多处“已全绿”与实际门禁 fail-open 冲突 | 统一数字来源/日期/版本；本轮验证结果以新门禁日志和 docs/BUG-AUDIT.md 为准 | 已修复 |
 
-## 4. 修复验收记录（截至 0.1.92）
+## 4. 修复验收记录（截至 0.1.93）
 
 ### 4.1 台账结果
 
-截至 0.1.92 共 **156 项**：**已修复 146 项**、**待后续 10 项**，无部分修复项。
+截至 0.1.93 共 **158 项**：**已修复 148 项**、**待后续 10 项**，无部分修复项。
 0.1.71 第一轮已修复 73 项；0.1.72 第二轮累计到 99 项；0.1.73 第三轮再修复 8 项（含补齐两项部分修复）；
 0.1.74 根据用户 0.1.73 实机截图新增并修复 CUTER-021～025 五项界面/焦点回归；
 0.1.75 针对用户反馈“托盘 hover 仍延迟 2–3 秒”新增并修复 CUTER-026（首帧 velocity=0 + 子视口未点名重绘）；
@@ -1340,3 +1358,18 @@ CI run **51525009723**（06d748b）fmt/msrv/audit/deny/windows 全 success；后
 | 安装包 | `dist/cuter-0.1.92-x64-setup.exe` 5,388,604 字节（SHA-256 `E4ADA3D29971D35F29D6E598D1A2B3ECC446323A8522884E8619E5337D2121DB`），FileVersion 0.1.92 |
 
 用户旧配置迁移（shadow/border）与10%实际本机观感待确认；右键方案已与 sniplite 一致为原生独立菜单，release真实右键实测窗口矩形不变。
+
+### 4.26 0.1.93：OCR UI 重做；右键取消选区同步清理标注与马赛克
+
+- 见 CUTER-060/061、`CHANGELOG.md` 0.1.93、`HANDOFF.md` §117。
+- OCR：CentralPanel 18/16 padding；标题不再重复；42:58 栏宽；复制按钮固定右侧+文本截断；底部提示去掉灰底大气泡；i18n 491/508/0。
+- 右键清理：reset_selection 同步 doc.clear_annotations()；新增真实右键事件回归测试（马赛克+文字→右键→selection空/annotations空/undo redo空）。
+- 验证：**503 passed / 0 failed / 11 ignored**（app97、core217、UI182、集成7、doctest1）；clippy -D warnings、fmt --check；docs24/HANDOFF117。
+
+| 项目 | 结果 |
+|---|---|
+| release | `target/release/cuter.exe` 9,148,416 字节，FileVersion 0.1.93 |
+| 便携包 | `dist/cuter-0.1.93-portable-x64.zip` 4,427,730 字节（SHA-256 `447FB363F8E4EC2CC4F362F8E02378542F9DAC3B61617BAA7469956CAA4AC4EC`），自检 PASS，per-user log untouched=True |
+| 安装包 | `dist/cuter-0.1.93-x64-setup.exe` 5,388,526 字节（SHA-256 `C93FFDE14409F44A68FED63B2DB66FF07EF33DDD20A498F03584A1718DEE3CE9`），FileVersion 0.1.93 |
+
+OCR UI视觉待用户实机确认；右键清理由 overlay 真实右键事件单测验证，全量测试通过。

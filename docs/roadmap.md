@@ -30,9 +30,9 @@
 
 捕获和后端已经用 `ScreenCapture` trait 隔开，热键和托盘也有跨平台库。但 Wayland 下的 portal 不给帧缓冲，没法做冻结遮罩，要按 compositor 分别适配，这块工作量比看起来大。
 
-### 0.1.92 全量审计后仍未关闭的工程项
+### 0.1.93 全量审计后仍未关闭的工程项
 
-0.1.92（2026-12-24）全量审计台账共 **156 项：已修复 146、待后续 10**（0.1.74 修复用户实机截图反馈的
+0.1.93（2026-12-24）全量审计台账共 **158 项：已修复 148、待后续 10**（0.1.74 修复用户实机截图反馈的
 CUTER-021～025：弹窗膨胀、托盘 hover、设置滚动穿模、侧栏 hover、设置窗可见时再截图的焦点卡死；
 0.1.75 补齐 velocity/子视口重绘；0.1.76 再以 GetCursorPos 轮询 + 16ms 自驱重绘修复真实鼠标 hover 延迟，
 并修复吸附行重叠/不透明度不可读、统一美化托盘与 More 弹层；0.1.77 改用直接 GetCursorPos/GetAsyncKeyState
@@ -56,7 +56,7 @@ CUTER-021～025：弹窗膨胀、托盘 hover、设置滚动穿模、侧栏 hove
   API/开关证据、未见显示；真实鼠标指针在开发机无可用光标位图，只测合成路径；“另存为”
   确认保存未被自动探针确认（`docs/HANDOFF.md` 第 2、36.3、67.4 节）。
 
-0.1.92 的修复结果与未做边界见 `CHANGELOG.md` 的 0.1.73–0.1.92 节、`docs/HANDOFF.md` 第 95–116 节和
+0.1.93 的修复结果与未做边界见 `CHANGELOG.md` 的 0.1.73–0.1.93 节、`docs/HANDOFF.md` 第 95–117 节和
 `docs/BUG-AUDIT.md` 的验收记录；不要把这些仍未关闭项误写为已通过。
 
 ## 不打算做
@@ -68,11 +68,11 @@ CUTER-021～025：弹窗膨胀、托盘 hover、设置滚动穿模、侧栏 hove
 
 主要能力有对应的探针，清单与前置条件在 `tools/probe/README.md`；探针会诚实报告 SKIP，跳过不等于通过。提交门禁 `tools/ci/check.ps1` 会跑 clippy、默认单测、先提取键再校验的 i18n 表、文档引用和 release 构建；`-WithProbes` 只追加 `run_all.ps1 -Quick` 的 26 条，全量 32 条桌面探针需另跑 `tools/probe/run_all.ps1`。
 
-**0.1.92 实测口径**：`cargo test --workspace` 502 passed / 0 failed / 11 ignored，clippy、fmt 与
-release/便携包构建成功；32 条探针和 26 条 Quick 是套件数量，0.1.92 验收**没有批量运行**桌面
+**0.1.93 实测口径**：`cargo test --workspace` 503 passed / 0 failed / 11 ignored，clippy、fmt 与
+release/便携包构建成功；32 条探针和 26 条 Quick 是套件数量，0.1.93 验收**没有批量运行**桌面
 探针，也没有执行 11 个 ignored 测试。性能数字是相应版本用 `perf_probe.ps1` /
 `latency_probe.ps1` 等实测的记录，必须连同版本、机器和后端一起读；README 表中的延迟/内存仍是
-0.1.54 历史复测，0.1.92 只核了构建体积，不是新的性能结论。
+0.1.54 历史复测，0.1.93 只核了构建体积，不是新的性能结论。
 
 ## 0.1.88 后功能丰富目标（按 Snipaste 设置 / sniplite 对比自定）
 

@@ -3857,7 +3857,11 @@ impl CuterApp {
                     lock(&actions).push(OcrAction::Close);
                 }
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme.surface))
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme.surface)
+                            .inner_margin(egui::Margin::symmetric(18, 16)),
+                    )
                     .show(ui, |ui| {
                         let mut guard = lock(&panel);
                         match guard.as_mut() {

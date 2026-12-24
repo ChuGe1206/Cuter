@@ -7,6 +7,25 @@
 
 ---
 
+## 0.1.93 · 2026-12-24
+
+### OCR 结果窗口 UI 重做；修复右键取消选区后标注/马赛克残留
+
+- **OCR UI**：
+  - `declare_ocr_viewport` 的 CentralPanel 增加 18/16 内边距，内容不再贴住窗口边缘与系统标题栏；
+  - 去掉内容区与系统标题栏重复的大字「识别结果」，标题栏改为语言/行数/耗时胶囊 + 右侧状态与视图切换；
+  - 左/右栏比例 46:54→42:58，给文字列留更多空间；
+  - 逐行文本改为右对齐「复制」按钮 + 受约束左对齐文本，单行截断，悬停显示全文；修复长文本把复制按钮挤出窗口；
+  - 底部快捷键提示从大块灰色气泡改为两行轻量 dim 文本；删除死翻译「识别结果」。
+- **右键取消选区后标注残留（确认是 bug）**：
+  - 根因：`Overlay::reset_selection` 只清 `selection/pending_annotation/pending_effect/text_input`，未清 `Document` 的 annotations/base像素与 undo/redo；
+    右键（及第一次 Esc）取消选区后旧文字、马赛克仍在全屏文档中，新框选会带着上一轮残留继续编辑。
+  - 修复：`reset_selection` 同步 `self.doc.clear_annotations()`（含恢复 pristine 底图、清空 undo/redo）；右键/第一次Esc/恢复上次区域统一语义：
+    取消或切换选区 = 丢弃当前这一轮全部标注与像素效果，重新框选从干净底图开始。确认框/复制等正常结果路径不受影响（不调用 reset_selection）。
+  - 回归 `right_click_canceling_selection_discards_annotations_and_mosaic`：先马赛克+文字标注，再真实右键；断言 selection=None、annotations 为空、undo/redo 均清空。
+- 验证：**503 passed / 0 failed / 11 ignored**（app97、core217、UI182、集成7、doctest1）；clippy -D warnings、fmt --check；
+  i18n keys491/entries508/MISSING0。release/zip/setup 见 BUG-AUDIT 4.26。
+
 ## 0.1.92 · 2026-12-24
 
 ### 贴图右键改为 sniplite 同款原生 TrackPopupMenu（独立系统弹窗，永不改贴图窗口）
