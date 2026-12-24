@@ -7,6 +7,33 @@
 
 ---
 
+## 0.1.90 · 2026-12-24
+
+### 按 sniplite 源码结论修正贴图透明度根因；菜单分页不再撑大贴图
+
+- **阅读 sniplite 源码结论**（`src/platform/windows/win_io.c`）：
+  - sniplite 贴图是 `WS_EX_LAYERED` + `UpdateLayeredWindow` 的 per-pixel alpha 窗口，`BLENDFUNCTION` 同时带
+    `SourceConstantAlpha = opacity` 与 `AC_SRC_ALPHA`；
+  - 阴影是四个独立的 `WS_EX_TRANSPARENT | WS_EX_LAYERED` halo 子窗口，只画在四条外沿，且 alpha 随 opacity 变化；
+  - 右键菜单是系统 `TrackPopupMenu`，从不移动/缩放贴图窗口。
+- **Cuter 透明度真正根因**：eframe/glow 的 GL 配置只按 ROOT viewport 的 `transparent` 申请 alpha
+  （`egui glow_integration.rs: with_transparency(native_options.viewport.transparent)`）。Cuter 根窗口没开 transparent，
+  所以实际日志是 `ConfigTemplate ... transparency: false`；子视口即使 `with_transparent(true)` 也拿不到真实 alpha，
+  清屏/阴影/图片永远被当作不透明画布合成。0.1.88/0.1.89 在子视口和 clear_color 上修都绕不开这一层。
+- **修复**：main.rs 根 viewport 加 `.with_transparent(true)`。设置/遮罩/托盘根界面仍自绘完整背景；
+  实测 release 0.1.90 日志 `ConfigTemplate ... transparency: true`；隔离便携实例 10% opacity 截图确认图片/红块很淡、可透出桌面，
+  阴影 alpha 也随 opacity 变淡；旧配置描边一次性迁移 + 右键描边开关保留。
+- **右键仍撑大/抖动**：用户实测的贴图是 `668×415 · 106%`，窗口高度约 363 点，而0.1.89 单列菜单高 437 点，
+  所以每次右键仍会走撑窗/挪窗路径（不是“能装下”的情况）。改为**两页菜单**：
+  - 主菜单把旋转/翻转四项收进「图像处理…」入口，主菜单 11 行，MENU_HEIGHT 437→350、行高28/分隔6；
+  - 点「图像处理…」在同一窗口内切到第二页（旋转/翻转 + 返回），不关闭菜单、不改窗口尺寸；
+  - 对 `668×415·106%` 这类常见贴图，当前窗口高度≥350 即完全原地显示，不移动不缩放；仍小于菜单的贴图才按点单位撑窗一次。
+  - 原有 0.1.89 的 `MenuResize` 点单位、关闭恢复位置修正与新增回归测试保留。
+- **历史与颜色**（0.1.89 已改，本轮复核保留）：历史 18/16 内边距、去掉重复大标题、行卡片描边；标注颜色自绘圆角按钮。
+- 验证：**502 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt --check；i18n keys492 / entries509 / MISSING0。
+  0.1.90 release exe 9,137,152；zip 4,422,542；setup 5,385,500（SHA 见 BUG-AUDIT 4.23）。
+  **右键稳定性与最终观感仍请用户实机确认。**
+
 ## 0.1.89 · 2026-12-24
 
 ### 贴图透明/阴影/右键抖动与历史间距/颜色控件圆角二轮修复

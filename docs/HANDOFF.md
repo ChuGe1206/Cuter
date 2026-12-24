@@ -6033,3 +6033,28 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   **以上视觉/抖动仍待用户实机确认，不以单测代替桌面验证。**
 
 ---
+
+## 114. 0.1.90：读 sniplite 源码后定位 GL 根透明配置与菜单分页（2026-12-24）
+
+- **用户复查 0.1.89**：“边框依旧、抖动依旧、右键还会扩大化出现阴影”；要求不要臆想，去读 sniplite 等源码。
+- **读 sniplite 源码**（解包 temp `sniplite-main/src/platform/windows/win_io.c`）：
+  - 贴图 `CreateWindowExW(... WS_EX_LAYERED)` + `UpdateLayeredWindow`，`BLENDFUNCTION {AC_SRC_OVER,0,opacity*255/100,AC_SRC_ALPHA}`
+    实现 per-pixel alpha；渲染直接写 BGRA DIB，不使用 egui/整窗表面。
+  - 阴影 `update_shadow` 创建 4 个 `WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_LAYERED` STATIC halo strip，
+    只在四条外沿画渐变 alpha，`BLENDFUNCTION.SourceConstantAlpha=p->opacity`；不把阴影画到图片下面。
+  - 右键 `pin_menu` 用系统 `TrackPopupMenu(TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON, point, hwnd)`，从不移动/缩放贴图。
+- **Cuter GL 真正根因**：eframe/glow `glow_integration.rs:1076` 用 `native_options.viewport.transparent.unwrap_or(false)`
+  决定 glutin `with_transparency`；只开子视口 transparent 不够。隔离 0.1.89 debug 日志证实 `ConfigTemplate ... transparency: false`。
+  修复：`main.rs` 根 viewport builder 加 `.with_transparent(true)`；实测 debug/release 日志 `transparency: true`。
+  隔离 release0.1.90 portable + config opacity=0.1 + shadow=true 实拍：图片/红块很淡且透出桌面，无灰色底板（截图在 temp smoke3，未纳入仓库）。
+  设置/遮罩/托盘根界面均 CentralPanel 自绘主题背景，不靠透明显示桌面。
+- **右键仍撑窗原因**：用户贴图 `668×415 · 106%`，窗口高约363点；0.1.89 菜单高437点，永远走撑窗/挪窗。0.1.90 菜单改两页：
+  Root 11 行（复制原始/显示、保存、OCR、图像处理…、不透明度、穿透、置顶、描边、信息、关闭）=350点；点「图像处理…」切到
+  Transform 页（4 变换 + 返回），同窗口内绘制、不关闭不缩放；关闭/重新打开回到 Root。常见贴图窗口≥350点直接原地显示。
+  新增 i18n「图像处理…」「返回」。仍小于350点的贴图才用 MenuResize 点单位撑窗一次。
+- 验证：**502 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt --check；i18n keys492/entries509/MISSING0；
+  docs24/HANDOFF114。release exe 9,137,152；zip 4,422,542 SHA `F6D6AAC0E35258E969A424EE427FD81188CE2C6FAC1A8B0F903670864379C95D`；
+  setup 5,385,500 SHA `95D86F7C2E17209D2213A30CAE6DC2A12F3572E9A29539F9E468D68CCAB368B4`（BUG-AUDIT 4.23）。
+  真实右键手测仍待用户确认；root 已在隔离实例实测透明度日志与截图。
+
+---

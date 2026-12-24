@@ -771,6 +771,10 @@ fn build_native_options(cli: &Cli, config: &Config) -> eframe::NativeOptions {
             .with_decorations(false)
             // 设置窗口不需要最大化/全屏：布局按 780×596 的桌面窗口设计。
             .with_maximize_button(false)
+            // eframe/glow 的 GL 配置只按 ROOT viewport 的 transparent 决定是否申请 alpha；
+            // 根窗口必须同样开启透明，子视口（贴图）的真实透明度才会被 DWM 合成。
+            // 设置/遮罩/托盘根界面仍自绘完整背景，不依赖透明清屏显示桌面。
+            .with_transparent(true)
             // 高度多给 36px，客户区高度与加标题栏之前保持一致
             .with_inner_size([780.0, 596.0])
             // 根窗口同时被托盘菜单临时借用（紧凑面板约 248×306）；设置页自己的

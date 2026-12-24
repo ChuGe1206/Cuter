@@ -642,6 +642,25 @@
   不再直接使用 egui 的方形 `color_edit_button_srgba`。
 - **状态**：已修复（0.1.89；待用户实机视觉确认）。
 
+### CUTER-055 · 0.1.89 仍看不到真实透明：根 GL 配置未申请 alpha · P1
+
+- **来源**：用户再次反馈 10% 仍有底色/边框，并要求阅读 sniplite 源码。
+- **根因**：eframe/glow 只按 ROOT viewport transparent 创建 glutin Display；Cuter 根未开 transparent，实际日志
+  `ConfigTemplate ... transparency: false`，子视口 with_transparent(true) 拿不到真实 alpha。sniplite 则用
+  `WS_EX_LAYERED + UpdateLayeredWindow` + `BLENDFUNCTION(SourceConstantAlpha, AC_SRC_ALPHA)` 每像素 alpha。
+- **修复**：main.rs 根 viewport `.with_transparent(true)`；隔离 release0.1.90 实测日志 `transparency: true`，10% opacity 截图透出桌面；
+  0.1.89 的外侧投影/描边迁移/右键开关保留。
+- **状态**：已修复（0.1.90；root 已隔离实例实拍验证10%透明度，待用户本机最终确认）。
+
+### CUTER-056 · 0.1.89 右键仍然撑大/抖动（小高度贴图永远装不下单列菜单） · P1
+
+- **来源**：用户反馈“抖动依旧，本次右键单击还会扩大化出现一个阴影”。
+- **根因**：用户贴图 668×415·106%（窗口高约363点），0.1.89 单列菜单437点，故每次右键仍触发 MenuResize+挪窗；
+  窗口扩大后透明/阴影组合暴露成“扩大化+阴影”。sniplite 用原生 TrackPopupMenu，从不改变贴图窗口。
+- **修复**：右键菜单改两页：Root 11 行350点；「图像处理…」进入 Transform 页（4 变换 + 返回），同窗绘制不改变尺寸；
+  常见贴图 height≥350 直接原地显示；新 i18n 与回归保持。
+- **状态**：已修复（0.1.90；待用户实机确认右键是否稳定/不再撑窗）。
+
 ## 3. 全量问题台账（按模块）
 
 > 本表包含 P1-P3 的已确认问题；未列入的纯风格、不可达的极端位数溢出不作为本轮产品缺陷。
@@ -773,11 +792,11 @@
 | GATE-115 | P3 | `tools/probe/run_all.ps1`；`docs/MAINTAINER.md` 12、15、83、160-161 | 维护手册门禁步骤漏 docs references；-WithProbes 只跑 Quick 26/32，不是全部；Drag 实为等250ms→按下→200ms→重锚→120ms→12步，不是“MoveTo后150ms”；leak_probe 默认60轮不是120；Quick 实际包含 idle_trim_probe；全 SKIP 退出0标 RESULT PASS 但表格单列 SKIP | 更新操作文档数字，run_all 结论明确 SKIP 不算通过（探针脚本按用户规则不改行为但要清晰）；不要引用不存在临时探针数字当可复现 | 已修复 |
 | GATE-116 | P3 | `docs/config-audit.md` 112、`docs/MAINTAINER.md` 137 等 | 多处数字/证据过期：config-audit 说 Quick 20个实际26；文档引用的 target/tmp 一次性测量脚本已不存在；README 写8.6MB而当前zip/exe字节数略有变化；全量文档多处“已全绿”与实际门禁 fail-open 冲突 | 统一数字来源/日期/版本；本轮验证结果以新门禁日志和 docs/BUG-AUDIT.md 为准 | 已修复 |
 
-## 4. 修复验收记录（截至 0.1.89）
+## 4. 修复验收记录（截至 0.1.90）
 
 ### 4.1 台账结果
 
-截至 0.1.89 共 **151 项**：**已修复 141 项**、**待后续 10 项**，无部分修复项。
+截至 0.1.90 共 **153 项**：**已修复 143 项**、**待后续 10 项**，无部分修复项。
 0.1.71 第一轮已修复 73 项；0.1.72 第二轮累计到 99 项；0.1.73 第三轮再修复 8 项（含补齐两项部分修复）；
 0.1.74 根据用户 0.1.73 实机截图新增并修复 CUTER-021～025 五项界面/焦点回归；
 0.1.75 针对用户反馈“托盘 hover 仍延迟 2–3 秒”新增并修复 CUTER-026（首帧 velocity=0 + 子视口未点名重绘）；
@@ -1241,3 +1260,20 @@ CI run **51525009723**（06d748b）fmt/msrv/audit/deny/windows 全 success；后
 | 安装包 | `dist/cuter-0.1.89-x64-setup.exe` 5,385,446 字节（SHA-256 `A6E12E3E9ED40401DF158DDC37605BC1D5CA70E7BA83BBBB56218629AE6273BF`），FileVersion 0.1.89 |
 
 本轮修复高度依赖桌面视觉/输入行为：**尚未由 root 实机手测**，待用户 0.1.89 确认透明度、阴影、右键稳定性、历史观感与圆角色块；桌面探针未批量运行。
+
+### 4.23 0.1.90：根 GL 透明配置与右键菜单分页（对照 sniplite 源码）
+
+- 见 CUTER-055/056、`CHANGELOG.md` 0.1.90、`HANDOFF.md` §114。
+- 源码学习：sniplite win_io.c 贴图用 WS_EX_LAYERED + UpdateLayeredWindow per-pixel alpha；阴影是 4 个独立透明 halo
+  子窗；右键用原生 TrackPopupMenu 不移动窗口。
+- Cuter 根因：glutin GL 配置只按 ROOT viewport transparent 申请 alpha；根 builder `.with_transparent(true)` 后日志
+  `transparency: true`。隔离 release0.1.90 便携实例 opacity=0.10 实拍确认透出桌面（root 已实测此项，未纳入仓库截图）。
+- 菜单分页 Root 11行350点 + Transform页；668×415·106% 常见贴图原地显示不撑窗。右键稳定性待用户实机确认。
+- 验证：**502 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt --check；i18n keys492/entries509/MISSING0；
+  docs24/HANDOFF114。
+
+| 项目 | 结果 |
+|---|---|
+| release | `target/release/cuter.exe` 9,137,152 字节，FileVersion 0.1.90 |
+| 便携包 | `dist/cuter-0.1.90-portable-x64.zip` 4,422,542 字节（SHA-256 `F6D6AAC0E35258E969A424EE427FD81188CE2C6FAC1A8B0F903670864379C95D`），自检 PASS，per-user log untouched=True |
+| 安装包 | `dist/cuter-0.1.90-x64-setup.exe` 5,385,500 字节（SHA-256 `95D86F7C2E17209D2213A30CAE6DC2A12F3572E9A29539F9E468D68CCAB368B4`），FileVersion 0.1.90 |

@@ -527,6 +527,8 @@ EN: dict[str, str] = {
 	"\u590d\u5236\u5f53\u524d\u663e\u793a\u5927\u5c0f\u56fe\u50cf": "Copy displayed-size image",
 	"\u6c34\u5e73\u7ffb\u8f6c": "Flip horizontally",
 	"\u70b9\u51fb\u9009\u62e9\u989c\u8272": "Click to choose a color",
+	"\u56fe\u50cf\u5904\u7406\u2026": "Image processing\u2026",
+	"\u8fd4\u56de": "Back",
 }
 
 def _rust_sort_key(key: str) -> bytes:

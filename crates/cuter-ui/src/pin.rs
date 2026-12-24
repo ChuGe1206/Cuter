@@ -340,7 +340,7 @@ fn ctrl_wheel_scroll(events: &[egui::Event]) -> f32 {
 const MENU_WIDTH: f32 = 200.0;
 /// 14 行（5 个图片动作 + 4 个图像处理 + 4 个开关/滑杆 + 信息 + 关闭）、
 /// 5 条分隔线、上下各 6 点内边距。
-const MENU_HEIGHT: f32 = 437.0;
+const MENU_HEIGHT: f32 = 350.0;
 /// 菜单与窗口边缘之间留的余量（免得菜单贴着边界被描边切掉一像素）。
 const MENU_PAD: f32 = 10.0;
 const MENU_ROW_HEIGHT: f32 = 28.0;
@@ -384,6 +384,7 @@ pub struct Pin {
     /// 把当前显示器矩形传进来。未提供时退回保守的 [`infer_monitor_rect`]。
     monitor_rect: Option<Rect>,
     menu_open: bool,
+    menu_page: PinMenuPage,
     /// 为菜单撑出后的完整目标窗口尺寸（egui 点），不是增量；菜单关掉就归零。
     /// 常规模式下 [`Self::desired_window_size`] 用它与“内容 + 阴影”取大。
     menu_extra: Vec2,
@@ -536,6 +537,7 @@ impl Pin {
             base_window_size: window_size,
             monitor_rect: None,
             menu_open: false,
+            menu_page: PinMenuPage::Root,
             menu_extra: Vec2::ZERO,
             menu_window: Vec2::ZERO,
             menu_restore: None,
@@ -1084,6 +1086,7 @@ impl Pin {
         if input.secondary {
             self.menu_open = !self.menu_open;
             if self.menu_open {
+                self.menu_page = PinMenuPage::Root;
                 // 菜单比贴图窗口大：先撑窗口，否则下半截会被窗口边界裁掉
                 if self.grow_for_menu(ctx, input.hover.unwrap_or(screen.center())) {
                     action = Some(PinAction::MenuResize {
@@ -1501,21 +1504,34 @@ impl Pin {
                         ui.set_width(rect.width() - f32::from(MENU_PADDING) * 2.0);
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                        menu_action_rows(ui, &theme, &mut outcome);
-                        menu_separator(ui, &theme);
-                        menu_transform_rows(ui, &theme, &mut outcome);
-                        menu_separator(ui, &theme);
-                        self.menu_opacity_row(ui, &theme, &mut outcome);
-                        self.menu_toggle_rows(ui, &theme, &mut outcome);
-                        menu_separator(ui, &theme);
-                        self.menu_info_row(ui, &theme);
-                        menu_separator(ui, &theme);
-                        menu_close_row(ui, &theme, &mut outcome);
+                        match self.menu_page {
+                            PinMenuPage::Root => {
+                                menu_action_rows(ui, &theme, &mut outcome);
+                                menu_separator(ui, &theme);
+                                menu_transform_entry_row(ui, &theme, &mut outcome);
+                                menu_separator(ui, &theme);
+                                self.menu_opacity_row(ui, &theme, &mut outcome);
+                                self.menu_toggle_rows(ui, &theme, &mut outcome);
+                                menu_separator(ui, &theme);
+                                self.menu_info_row(ui, &theme);
+                                menu_separator(ui, &theme);
+                                menu_close_row(ui, &theme, &mut outcome);
+                            }
+                            PinMenuPage::Transform => {
+                                menu_transform_rows(ui, &theme, &mut outcome);
+                                menu_separator(ui, &theme);
+                                menu_back_row(ui, &theme, &mut outcome);
+                            }
+                        }
                     });
             });
 
+        if let Some(page) = outcome.page {
+            self.menu_page = page;
+        }
         if outcome.close {
             self.menu_open = false;
+            self.menu_page = PinMenuPage::Root;
         }
         outcome.action
     }
@@ -1719,6 +1735,38 @@ fn menu_transform_rows(ui: &mut egui::Ui, theme: &Theme, outcome: &mut PinMenuOu
     }
 }
 
+/// 主菜单里的「图像处理…」入口：切到第二页，不关闭菜单、不改变窗口尺寸。
+fn menu_transform_entry_row(ui: &mut egui::Ui, theme: &Theme, outcome: &mut PinMenuOutcome) {
+    let (_, response) = menu_row(
+        ui,
+        theme,
+        PinMenuRow {
+            label: tr!("图像处理…"),
+            hint: Some("›"),
+            danger: false,
+        },
+    );
+    if response.clicked() {
+        outcome.page = Some(PinMenuPage::Transform);
+    }
+}
+
+/// 图像处理页的返回行。
+fn menu_back_row(ui: &mut egui::Ui, theme: &Theme, outcome: &mut PinMenuOutcome) {
+    let (_, response) = menu_row(
+        ui,
+        theme,
+        PinMenuRow {
+            label: tr!("返回"),
+            hint: Some("‹"),
+            danger: false,
+        },
+    );
+    if response.clicked() {
+        outcome.page = Some(PinMenuPage::Root);
+    }
+}
+
 /// 关闭贴图行（点击后关闭菜单）。
 fn menu_close_row(ui: &mut egui::Ui, theme: &Theme, outcome: &mut PinMenuOutcome) {
     let (_, response) = menu_row(
@@ -1764,6 +1812,15 @@ struct PinMenuToggle<'a> {
 struct PinMenuOutcome {
     action: Option<PinAction>,
     close: bool,
+    page: Option<PinMenuPage>,
+}
+
+/// 右键菜单分页：主菜单 + 图像处理页（避免把主菜单撑得比贴图窗口还高）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PinMenuPage {
+    #[default]
+    Root,
+    Transform,
 }
 
 /// 为「右键菜单整个可见」算出来的窗口摆放方案。
@@ -2261,7 +2318,7 @@ mod tests {
         let outer = Pos2::new(1656.0, 898.0);
         let original = Vec2::new(264.0, 144.0);
         // 比菜单还矮的屏幕：菜单自己就要 [`MENU_HEIGHT`] + 10 点，纵向一定塞不下。
-        let monitor = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 400.0));
+        let monitor = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 300.0));
         let local = Vec2::new(132.0, 72.0);
         let placement = menu_placement(local, outer, original, monitor);
 

@@ -22,6 +22,14 @@
 
 ## 最近几个版本
 
+### 0.1.90 贴图真实透明度（GL 配置透明）与二分页右键菜单
+
+- 参考 sniplite 源码（UpdateLayeredWindow/BLENDFUNCTION/四边独立 halo 子窗/原生 TrackPopupMenu）定位 Cuter 根因：
+  eframe/glow 只按 ROOT viewport 的 transparent 申请 alpha；根 builder 开启 with_transparent(true) 后实际 GL 配置 transparency:true。
+- release 隔离便携实例 10% opacity 实测：图片很淡且可透出桌面；阴影随 opacity 变淡；旧配置描边迁移+右键开关保留。
+- 右键菜单改为两页：主菜单 11 行、高350点，「图像处理…」进入旋转/翻转页可返回；668×415·106% 等常见贴图不再为菜单撑窗挪动。
+- 全量 502 passed / 11 ignored；clippy/fmt 通过。
+
 ### 0.1.89 贴图阴影/透明度/右键抖动与历史、颜色控件二轮修复
 
 - 贴图阴影只在内容外侧绘制并随 opacity 缩放：修复 10% 时整块阴影透出造成的“有灰色底、不透明”观感。
