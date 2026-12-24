@@ -519,6 +519,53 @@ impl SettingsRowText<'_> {
     }
 }
 
+/// 圆角颜色控件：外观跟随设计系统的圆角按钮，点击弹出 egui 原生取色器。
+fn rounded_color_swatch(ui: &mut egui::Ui, color: &mut egui::Color32) -> egui::Response {
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::Vec2::new(52.0, 28.0), egui::Sense::click());
+    let radius = egui::CornerRadius::same(8);
+    let visuals = ui.visuals();
+    let fill = if response.hovered() {
+        visuals.widgets.hovered.bg_fill
+    } else {
+        visuals.widgets.inactive.bg_fill
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(1.0, visuals.widgets.inactive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
+    let swatch = rect.shrink(5.0);
+    painter.rect_filled(swatch, egui::CornerRadius::same(5), *color);
+    painter.rect_stroke(
+        swatch,
+        egui::CornerRadius::same(5),
+        egui::Stroke::new(1.0, egui::Color32::from_black_alpha(22)),
+        egui::StrokeKind::Inside,
+    );
+    response = response.on_hover_text(tr!("点击选择颜色"));
+    let popup_id = ui.auto_id_with("rounded-color-popup");
+    let mut picked = false;
+    egui::Popup::menu(&response)
+        .id(popup_id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.spacing_mut().slider_width = 240.0;
+            picked = egui::color_picker::color_picker_color32(
+                ui,
+                color,
+                egui::color_picker::Alpha::Opaque,
+            );
+        });
+    if picked {
+        response.mark_changed();
+    }
+    response
+}
+
 fn settings_row(
     ui: &mut egui::Ui,
     theme: &Theme,
@@ -1750,6 +1797,7 @@ impl PinViewportContext {
             Some(PinAction::Ocr) => self.action_ocr(ctx),
             Some(PinAction::Transform(transform)) => self.action_transform(ctx, transform),
             Some(PinAction::Resize { size, at }) => self.action_resize(ctx, size, at),
+            Some(PinAction::MenuResize { size }) => self.action_menu_resize(ctx, size),
             Some(PinAction::SetOpacity(opacity)) => self.action_set_opacity(ctx, opacity),
             Some(PinAction::ToggleClickThrough(enabled)) => {
                 self.action_toggle_click_through(ctx, PinPrefPatch::ClickThrough(enabled));
@@ -1879,6 +1927,22 @@ impl PinViewportContext {
             {
                 // 菜单挪窗期间位置由贴图负责（pos_owned），不能用当前
                 // 外框覆盖它已经算好的菜单目标原点。
+                state.target_pos = outer.to_vec2();
+            }
+        });
+    }
+
+    /// 菜单撑窗：目标尺寸已经是 egui 点，直接写入 GeometryFix，不再除以 `ui_scale`。
+    fn action_menu_resize(&self, ctx: &Context, size: Vec2) {
+        let outer_now = ctx.input(|i| i.viewport().outer_rect.map(|rect| rect.min));
+        edit_geometry_fix(&self.fix, |state| {
+            sync_menu_shift(&self.pin, state);
+            state.settled = false;
+            state.attempts = 0;
+            state.target_size = size;
+            if !state.pos_owned
+                && let Some(outer) = outer_now
+            {
                 state.target_pos = outer.to_vec2();
             }
         });
@@ -3756,7 +3820,11 @@ impl CuterApp {
                     wake.wake(ui.ctx());
                 }
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme.surface))
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme.surface)
+                            .inner_margin(egui::Margin::symmetric(18, 16)),
+                    )
                     .show(ui, |ui| {
                         let mut guard = lock(&panel);
                         match guard.as_mut() {
@@ -6812,7 +6880,7 @@ impl CuterApp {
                     self.config.annotate.stroke_color[1],
                     self.config.annotate.stroke_color[2],
                 );
-                if ui.color_edit_button_srgba(&mut color).changed() {
+                if rounded_color_swatch(ui, &mut color).changed() {
                     let [r, g, b, _] = color.to_array();
                     self.config.annotate.stroke_color = [r, g, b];
                     changed = true;

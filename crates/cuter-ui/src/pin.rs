@@ -50,11 +50,10 @@ const MAX_SCALE: f32 = 16.0;
 /// "很宽的大边框"），而不是投影。层数同时加多、每层更淡，才是阴影的样子。
 pub const SHADOW_MARGIN: f32 = 7.0;
 
-/// 阴影分几层叠加（层数越多越柔和，代价只是多几笔矩形填充）。
-const SHADOW_LAYERS: i32 = 9;
-
-/// 每层叠加的不透明度（0~255）。九层累加后最内侧约 17%，最外侧只有 2%。
-const SHADOW_ALPHA: u8 = 5;
+/// 投影主体 alpha（0~255）；会再乘贴图当前 opacity。只画在内容外侧，绝不垫在图片下面。
+const SHADOW_ALPHA: f32 = 90.0;
+/// `RectShape::blur_width`：模糊半径的一半向外/内扩散，2×SHADOW_MARGIN 正好铺满留白。
+const SHADOW_BLUR: f32 = SHADOW_MARGIN * 2.0;
 
 /// 投影整体往下让一点，看起来像"浮在桌面上"而不是"描了一圈边"。
 const SHADOW_DROP: f32 = 1.5;
@@ -86,6 +85,11 @@ pub enum PinAction {
         size: Size,
         /// 缩放时窗口左上角的新位置（保持另一条边不动）。
         at: Option<egui::Pos2>,
+    },
+    /// 菜单撑窗：`size` 已经是 egui 点，宿主不要再按 `ui_scale` 换算。
+    MenuResize {
+        /// 目标内框尺寸（egui 点）。
+        size: Vec2,
     },
     /// 设置贴图不透明度（0–100 或 0–1 的界面值由调用方规范）。
     SetOpacity(f32),
@@ -336,11 +340,11 @@ fn ctrl_wheel_scroll(events: &[egui::Event]) -> f32 {
 const MENU_WIDTH: f32 = 200.0;
 /// 14 行（5 个图片动作 + 4 个图像处理 + 4 个开关/滑杆 + 信息 + 关闭）、
 /// 5 条分隔线、上下各 6 点内边距。
-const MENU_HEIGHT: f32 = 505.0;
+const MENU_HEIGHT: f32 = 437.0;
 /// 菜单与窗口边缘之间留的余量（免得菜单贴着边界被描边切掉一像素）。
 const MENU_PAD: f32 = 10.0;
-const MENU_ROW_HEIGHT: f32 = 32.0;
-const MENU_SEPARATOR_HEIGHT: f32 = 9.0;
+const MENU_ROW_HEIGHT: f32 = 28.0;
+const MENU_SEPARATOR_HEIGHT: f32 = 6.0;
 const MENU_PAD_X: f32 = 10.0;
 const MENU_PADDING: i8 = 6;
 const MENU_CORNER: u8 = 12;
@@ -1081,11 +1085,14 @@ impl Pin {
             self.menu_open = !self.menu_open;
             if self.menu_open {
                 // 菜单比贴图窗口大：先撑窗口，否则下半截会被窗口边界裁掉
-                self.grow_for_menu(ctx, input.hover.unwrap_or(screen.center()));
-                action = Some(PinAction::Resize {
-                    size: self.desired_window_size(),
-                    at: None,
-                });
+                if self.grow_for_menu(ctx, input.hover.unwrap_or(screen.center())) {
+                    action = Some(PinAction::MenuResize {
+                        size: Vec2::new(
+                            self.menu_window.x.max(self.menu_extra.x),
+                            self.menu_window.y.max(self.menu_extra.y),
+                        ),
+                    });
+                }
             }
         }
         if self.menu_open {
@@ -1222,21 +1229,29 @@ impl Pin {
         if !self.shadow {
             return;
         }
-        // 由外向内叠：最外圈只叠到一次，越靠近图片叠得越多，于是自然形成渐变。
-        // 图片随后会盖住中心区域，最终只留下四周的投影。
-        //
-        // 每层的圆角跟着图片走（图片圆角 + 外扩量）：圆角写死成 6 的时候，
-        // 图片圆角 20+ 的贴图四角会露出一圈"方"的灰边，看着像相框。
-        let radius = self.corner_radius() as f32;
-        let step = SHADOW_MARGIN / SHADOW_LAYERS as f32;
-        for layer in 0..SHADOW_LAYERS {
-            let grow = SHADOW_MARGIN - layer as f32 * step;
-            let corner = (radius + grow).round().clamp(0.0, 255.0) as u8;
-            painter.rect_filled(
-                content.expand(grow).translate(Vec2::new(0.0, SHADOW_DROP)),
-                CornerRadius::same(corner),
-                Color32::from_black_alpha(SHADOW_ALPHA),
-            );
+        // 关键：投影只允许画在内容矩形**之外**。旧实现把整块投影垫在图片下面；
+        // 贴图不透明时被图片盖住看不出来，一旦 opacity 降到 10% 就会从图片下面透出
+        // 一层灰黑底，看起来像「透明度无效、还是有背景色」。
+        // 这里用模糊矩形 + 四块只覆盖外圈的 clip，中心始终不落任何阴影像素。
+        let radius = self.corner_radius().min(u8::MAX as u32) as u8;
+        let shadow_rect = content.translate(Vec2::new(0.0, SHADOW_DROP));
+        let shape = egui::epaint::RectShape::filled(
+            shadow_rect,
+            CornerRadius::same(radius),
+            Color32::from_black_alpha((SHADOW_ALPHA * self.opacity).round() as u8),
+        )
+        .with_blur_width(SHADOW_BLUR);
+        let outer = content.expand(SHADOW_MARGIN + SHADOW_DROP);
+        let clips = [
+            Rect::from_min_max(outer.min, Pos2::new(outer.max.x, content.min.y)),
+            Rect::from_min_max(Pos2::new(outer.min.x, content.max.y), outer.max),
+            Rect::from_min_max(outer.min, Pos2::new(content.min.x, content.max.y)),
+            Rect::from_min_max(Pos2::new(content.max.x, content.min.y), outer.max),
+        ];
+        for clip in clips {
+            if clip.width() > 0.0 && clip.height() > 0.0 {
+                painter.with_clip_rect(clip).add(shape.clone());
+            }
         }
     }
 
@@ -1323,11 +1338,17 @@ impl Pin {
     /// 窗口会被贴图与宿主各挪一次，而 `at` 是「相对当前窗口」量的，窗口一挪它就跟着变。
     /// 每帧拿新的 `at` 当输入去算摆放，等于把已经挪过的位移又算一遍，窗口会一路
     /// 挪过头（实测挪了 2 倍，菜单只剩第一行）。
-    fn grow_for_menu(&mut self, ctx: &egui::Context, at: Pos2) {
+    fn grow_for_menu(&mut self, ctx: &egui::Context, at: Pos2) -> bool {
         if self.menu_restore.is_some() {
-            return; // 这一次菜单已经撑过了
+            return false; // 这一次菜单已经撑过了
         }
         let current = Vec2::new(self.window_size.x.max(1.0), self.window_size.y.max(1.0));
+        // 窗口本身已经装得下整张菜单时，直接在窗口内夹住绘制，不挪窗也不改尺寸：
+        // 移动/缩放贴图窗口会给用户「右键一按就抖一下」的观感。
+        if current.x >= MENU_WIDTH && current.y >= MENU_HEIGHT {
+            self.menu_anchor = Some(at);
+            return false;
+        }
         let outer_now = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
         let monitor_size = ctx.input(|i| i.viewport().monitor_size);
         if self.menu_at.is_none() {
@@ -1341,14 +1362,14 @@ impl Pin {
             at,
         };
         let (shift, need, anchor) = self.plan_menu_growth(ctx, growth);
-        // 记下撑大前的窗口尺寸：`content_rect` 要按它摆贴图，才不会把菜单撑出来那块
-        // 算进贴图里（贴图既不能挪位、也不能被拉长）。
-        self.menu_window = current;
         if need.x <= current.x && need.y <= current.y {
             // 装得下：窗口原地不动，菜单还画在点击点，`content_rect` 走原路。
             self.menu_anchor = Some(at.to_pos2());
-            return;
+            return false;
         }
+        // 记下撑大前的窗口尺寸：`content_rect` 要按它摆贴图，才不会把菜单撑出来那块
+        // 算进贴图里（贴图既不能挪位、也不能被拉长）。
+        self.menu_window = current;
         // 保存**完整目标**，不是 `need - current` 增量：常规模式没有
         // `base_window_size` 下限，`desired_window_size` 直接拿它与内容尺寸取大。
         // 保存增量会让结果永远小于真正需要的 `need`（菜单仍被窗口裁掉）。
@@ -1362,6 +1383,7 @@ impl Pin {
         // 固定窗口模式（`zoom_within_window`）直接返回 `base_window_size`；常规模式
         // 由 `desired_window_size` 把上面的完整 `menu_extra` 与内容尺寸取大。
         self.base_window_size = need;
+        true
     }
 
     /// 求解撑窗方案（挪窗量、目标尺寸、菜单窗口内落点），不改动窗口状态。
@@ -1421,7 +1443,8 @@ impl Pin {
         let Some(restore) = self.menu_restore.take() else {
             return;
         };
-        if let Some(origin) = self.menu_pos_restore.take() {
+        let restore_origin = self.menu_pos_restore.take();
+        if let Some(origin) = restore_origin {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(origin));
         }
         // 位置和尺寸要**同一帧**还原：先归零偏移，`content_rect` 当场按"还在原位"
@@ -1435,7 +1458,7 @@ impl Pin {
         self.menu_extra = Vec2::ZERO;
         *action = Some(PinAction::Resize {
             size: self.desired_window_size(),
-            at: None,
+            at: restore_origin,
         });
     }
 
@@ -2057,10 +2080,8 @@ mod tests {
     }
 
     fn pin_with(mutate: impl FnOnce(&mut PinConfig)) -> Pin {
-        let mut config = PinConfig {
-            shadow: false,
-            ..PinConfig::default()
-        };
+        let mut config = PinConfig::default();
+        config.shadow = false;
         mutate(&mut config);
         let window = Pin::initial_window_size(&frame(), &config);
         Pin::new(frame(), &config, Theme::dark(), window)
@@ -2151,11 +2172,9 @@ mod tests {
 
     #[test]
     fn initial_window_size_accounts_for_the_shadow() {
-        let config = PinConfig {
-            shadow: true,
-            initial_scale: 2.0,
-            ..PinConfig::default()
-        };
+        let mut config = PinConfig::default();
+        config.shadow = true;
+        config.initial_scale = 2.0;
         let size = Pin::initial_window_size(&frame(), &config);
         assert_eq!(
             size,
@@ -2686,6 +2705,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn menu_that_fits_current_window_does_not_move_or_resize_the_pin() {
+        let ctx = egui::Context::default();
+        let mut pinned = pin_with(|_| {});
+        let screen = Rect::from_min_size(
+            Pos2::new(10.0, 20.0),
+            Vec2::new(MENU_WIDTH + 40.0, MENU_HEIGHT + 20.0),
+        );
+        pinned.window_size = screen.size();
+        pinned.base_window_size = screen.size();
+        let raw = raw_pin_input(screen, screen, Vec2::new(1920.0, 1080.0), Vec::new(), 0.0);
+        let mut needs_resize = true;
+        run_ui_clean(&ctx, raw, |ui| {
+            needs_resize = pinned.grow_for_menu(ui.ctx(), Pos2::new(60.0, 200.0));
+        });
+        assert!(!needs_resize, "装得下时不应触发窗口移动/缩放，避免右键抖动");
+        assert_eq!(pinned.menu_extra, Vec2::ZERO);
+        assert_eq!(pinned.menu_shift, Vec2::ZERO);
+        assert!(pinned.menu_restore.is_none());
+        assert!(pinned.menu_anchor.is_some());
+    }
+
     /// 回归：菜单为贴边挪窗后，保存的必须是挪动前原点；关闭时把窗口还原到那里。
     #[test]
     fn menu_remembers_pre_move_origin_and_restores_it_on_close() {
@@ -2712,13 +2753,13 @@ mod tests {
             pinned.shrink_after_menu(ui.ctx(), &mut restored_action);
         });
 
-        assert!(matches!(
+        assert_eq!(
             restored_action,
             Some(PinAction::Resize {
                 size: Size { w: 100, h: 50 },
-                at: None,
+                at: Some(original_origin),
             })
-        ));
+        );
         assert_eq!(pinned.menu_shift, Vec2::ZERO);
         assert_eq!(pinned.menu_target_origin(), None);
         assert_eq!(pinned.desired_window_size(), Size::new(100, 50));

@@ -6005,3 +6005,31 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   CI run **51525009723**（06d748b）fmt/msrv/audit/deny/windows **全 success**。后续 `a49dfa0` 在 develop 增加右键描边开关（未另发版）。
 
 ---
+
+## 113. 0.1.89：贴图透明度/阴影/右键抖动与历史、颜色控件二轮修复（2026-12-24）
+
+- **用户复查 0.1.88 仍反馈**：①贴图仍有边框/有色画布；②右键抖动、有时只抖不出菜单；③10% 仍有底色、不近全透明；
+  ④历史窗口标题与内容大字挤、仍丑；⑤设置→标注的颜色色块还是矩形。
+- **透明度根因（关键）**：`paint_shadow` 把 9 层投影画在**整块图片下方**；不透明时被图片盖住，10% 时阴影从图片下面透出，
+  整块变成灰黑底。0.1.89 改为单次 `RectShape::with_blur_width` + 四个只覆盖内容外侧的 clip，中心不落阴影像素；
+  投影 alpha 还乘当前 opacity（10% 时投影也只有 10%）。`clear_color` 继续保持存在 pins 时透明。
+- **边框仍在**：0.1.88 只改默认值 + 中性色，用户旧配置 `border = true` 仍显示；0.1.89 新增 `PinConfig.border_style_rev`
+  （旧配置无标记时 `load_from` 一次性将 border=false；Default 新值=1），并带入 `a49dfa0` 的右键「显示 1 像素描边」开关。
+- **右键抖动根因**：①`grow_for_menu` 中 `menu_extra/need` 是 egui 点，却走 `PinAction::Resize` 被宿主当图片像素再除
+  `ui_scale`，125% 下目标窗口偏小、位置/尺寸被拉扯；②即使当前窗口已 ≥ 菜单宽高，旧逻辑仍计算 `at+menu+pad` 去撑窗/挪窗。
+  修复：新增 `PinAction::MenuResize { size: Vec2 }` + `action_menu_resize` 点单位直接入 GeometryFix；`grow_for_menu` 先在
+  current.x≥200 && current.y≥MENU_HEIGHT 时夹在窗口内绘制并返回 false（不挪不缩），仅真装不下才撑窗；且只有真正 growth
+  才写 `menu_window/menu_extra`（修复 fit 路径残留 stale `menu_window`）。菜单行高32→28、分隔9→6、MENU_HEIGHT=437；
+  新回归 `menu_that_fits_current_window_does_not_move_or_resize_the_pin`。小贴图仍可能在首次打开菜单时撑窗一次（非循环抖动）。
+- **历史 UI**：历史 CentralPanel 加 `inner_margin(18,16)`（之前误改 OCR 已还原）；删掉内容区重复的 18pt「截图历史」大字
+  （窗口标题已有），只留张数/容量胶囊+副标题状态+右侧动作；行卡片加 1px 中性描边，行 paddingY 9、ROW_HEIGHT 仍64
+  （9*2+44+2 描边）；保留同步删除/UiWake/二次清空。
+- **颜色圆角**：`annotate_color_row` 改用 `rounded_color_swatch`：外按钮52×28圆角8、内色块圆角5、悬停/描边/提示，
+  点击弹 egui 原生 color_picker_color32；新增 i18n「点击选择颜色」。
+- 验证：**502 passed / 0 failed / 11 ignored**（app97、core217、UI181、集成7、doctest1）；clippy -D warnings、fmt --check；
+  i18n keys490/entries507/MISSING0；docs24/HANDOFF113。release exe 9,136,128；zip 4,422,138
+  SHA `2AB5A2375CF7D41CACEDEA5747DCABE38394FCCE6C20681F09EB5D79E993B1C7`；setup 5,385,446
+  SHA `A6E12E3E9ED40401DF158DDC37605BC1D5CA70E7BA83BBBB56218629AE6273BF`（BUG-AUDIT 4.22）。
+  **以上视觉/抖动仍待用户实机确认，不以单测代替桌面验证。**
+
+---

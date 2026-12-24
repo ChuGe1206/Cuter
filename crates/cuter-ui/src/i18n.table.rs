@@ -370,6 +370,7 @@
     ("滚动截屏：框选要截取的区域，然后按回车开始（之后正常滚动即可）", "Scroll capture: drag the region to capture, press Enter to start, then scroll normally"),
     ("滚轮缩放贴图（中键恢复 100%）", "Wheel zooms the pin (middle click restores 100%)"),
     ("激光笔", "Laser pointer"),
+    ("点击选择颜色", "Click to choose a color"),
     ("点它就像点桌面；按住 Ctrl 才能拖动", "Clicks go through to the desktop; hold Ctrl to drag it"),
     ("热键「{}」格式错误：{}", "Hotkey “{}” has a bad format: {}"),
     ("热键「{}」注册失败（可能被其它程序占用）：{}", "Registering hotkey “{}” failed (another program may own it): {}"),

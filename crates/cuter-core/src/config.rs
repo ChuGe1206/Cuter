@@ -162,7 +162,13 @@ impl Config {
     /// 从指定 TOML 文件读取配置，不进行损坏回退（供测试/调用方自行处理错误）。
     pub fn load_from(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-        let cfg: Self = toml::from_str(&text)?;
+        let mut cfg: Self = toml::from_str(&text)?;
+        // 旧版本把「1px 描边」默认写成 true，且亮色主题下是一条醒目的边框。
+        // 第一次读到没有新标记的旧配置时把它关掉一次；之后用户可在右键菜单/设置里重新开启。
+        if !text.contains("border_style_rev") || cfg.pin.border_style_rev == 0 {
+            cfg.pin.border = false;
+            cfg.pin.border_style_rev = 1;
+        }
         Ok(cfg)
     }
 
@@ -1061,6 +1067,8 @@ pub struct PinConfig {
     pub always_on_top: bool,
     /// 显示 1px 描边，便于区分贴图与背景。
     pub border: bool,
+    /// 描边默认值迁移标记：旧配置没有该字段，首次读取时把历史默认描边关闭。
+    pub(crate) border_style_rev: u8,
     /// 是否绘制贴图阴影。
     pub shadow: bool,
     /// 图片本身也裁成圆角（阴影早就是圆角了，图片还是直角会露出来）。
@@ -1089,6 +1097,7 @@ impl Default for PinConfig {
             click_through: false,
             always_on_top: true,
             border: false,
+            border_style_rev: 1,
             shadow: true,
             rounded_corners: true,
             wheel_zoom: true,

@@ -37,9 +37,9 @@ use cuter_core::history::HistoryStore;
 /// 因此整行高度可计算，`show_rows` 的定高虚拟化不会与实际布局漂移。
 const ROW_THUMBNAIL_HEIGHT: f32 = 44.0;
 const ROW_PADDING_X: i8 = 12;
-const ROW_PADDING_Y: i8 = 10;
-/// 卡片本体高度：上下内边距 + 固定缩略图高度。
-const ROW_HEIGHT: f32 = ROW_THUMBNAIL_HEIGHT + ROW_PADDING_Y as f32 * 2.0;
+const ROW_PADDING_Y: i8 = 9;
+/// 卡片本体高度：上下内边距 + 固定缩略图高度 + 上下各 1px 描边。
+const ROW_HEIGHT: f32 = ROW_THUMBNAIL_HEIGHT + ROW_PADDING_Y as f32 * 2.0 + 2.0;
 /// 卡片与按钮圆角。
 const CARD_RADIUS: u8 = 10;
 const BUTTON_RADIUS: u8 = 7;
@@ -48,9 +48,6 @@ const THUMB_MAX_WIDTH: f32 = 104.0;
 const THUMB_RADIUS: u8 = 6;
 const THUMB_FALLBACK_WIDTH: f32 = 64.0;
 const THUMB_TEXT_GAP: f32 = 10.0;
-/// 顶栏标题字号与元素间距。
-const TITLE_SIZE: f32 = 18.0;
-const HEADER_GAP: f32 = 6.0;
 const HEADER_BOTTOM_GAP: f32 = 4.0;
 const HINT_BOTTOM_GAP: f32 = 8.0;
 /// 按钮高度、文字字号、按字符估算宽度的步长与左右内边距、最小宽度。
@@ -180,7 +177,7 @@ impl HistoryPanel {
         (store.len(), store.total_bytes(), store.entries().to_vec())
     }
 
-    /// 顶栏：标题 + 张数/占用胶囊 + 右侧状态与动作按钮（清空需二次确认）。
+    /// 顶栏：张数/占用胶囊 + 说明/状态 + 右侧动作（窗口标题栏已有标题，不再重复大字）。
     fn header(&mut self, ui: &mut egui::Ui, count: usize, total: u64) -> Option<HistoryAction> {
         let theme = self.theme;
         let status = self.status.clone();
@@ -188,13 +185,6 @@ impl HistoryPanel {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(tr!("截图历史"))
-                            .size(TITLE_SIZE)
-                            .strong()
-                            .color(theme.on_surface),
-                    );
-                    ui.add_space(HEADER_GAP);
                     chip(ui, &theme, &fill!(tr!("{} 张"), count));
                     chip(ui, &theme, &cuter_core::history::human_bytes(total));
                 });
@@ -399,6 +389,7 @@ fn row_card<R>(
 ) -> bool {
     let frame = egui::Frame::new()
         .fill(theme.surface_raised)
+        .stroke(egui::Stroke::new(1.0, theme.outline.gamma_multiply(0.7)))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(Margin::symmetric(ROW_PADDING_X, ROW_PADDING_Y));
     let response = frame
@@ -591,7 +582,7 @@ mod tests {
     #[test]
     fn history_row_height_is_fixed_thumbnail_plus_padding() {
         assert_eq!(ROW_HEIGHT, 64.0);
-        assert_eq!(ROW_HEIGHT, 44.0 + 10.0 * 2.0);
+        assert_eq!(ROW_HEIGHT, 44.0 + 9.0 * 2.0 + 2.0);
         assert!(
             ROW_HEIGHT >= 28.0 + ROW_PADDING_Y as f32 * 2.0,
             "按钮28点、文字两行都必须装得进固定行高"
