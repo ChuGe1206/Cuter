@@ -1580,7 +1580,9 @@ impl Overlay {
         let Some(pos) = self.cursor else {
             return;
         };
-        if self.toolbar_rect(screen).is_some_and(|r| r.contains(pos)) {
+        let over_toolbar = self.toolbar_rect(screen).is_some_and(|r| r.contains(pos));
+        let over_popup = self.toolbar.popup_rect.is_some_and(|r| r.contains(pos));
+        if over_toolbar || over_popup {
             ctx.set_cursor_icon(CursorIcon::Default);
             return;
         }
@@ -3276,6 +3278,48 @@ mod tests {
             dragging_icon,
             CursorIcon::Grabbing,
             "真正拖动选区时才显示移动光标"
+        );
+    }
+
+    #[test]
+    fn hovering_the_more_popup_uses_arrow_not_crosshair() {
+        let config = Config::default();
+        let mut overlay = overlay(&config);
+        overlay.selection = Some(Rect::new(50, 50, 200, 150));
+        overlay.settings.tool = ToolKind::Select;
+        overlay.toolbar.settings.tool = ToolKind::Select;
+        overlay.toolbar.show_more_popup = true;
+        overlay.cursor = Some(Pos2::new(100.0, 100.0));
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(test_screen()),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            let _ = overlay.ui(ui.ctx());
+        });
+        out.drop_without_applying_deltas();
+        let popup = overlay
+            .toolbar
+            .popup_rect
+            .expect("More 弹层打开后必须记录真实外框");
+        overlay.cursor = Some(popup.center());
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(test_screen()),
+            time: Some(1.05),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            overlay.update_cursor_icon(ui.ctx(), test_screen());
+        });
+        let icon = out.platform_output.cursor_icon;
+        out.drop_without_applying_deltas();
+        assert_eq!(
+            icon,
+            CursorIcon::Default,
+            "More 设置弹层内应为普通箭头，不能是截图十字线"
         );
     }
 

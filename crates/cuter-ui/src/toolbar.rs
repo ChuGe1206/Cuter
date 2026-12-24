@@ -122,6 +122,9 @@ pub struct ToolbarState {
     /// 上一帧实际弹出的类型编号与实测外框尺寸；下一帧据此重新夹取位置。
     pub(crate) popup_kind: u8,
     pub(crate) popup_measured_size: Vec2,
+    /// 本帧任一打开弹层的外框（屏幕/Local 坐标；遮罩 ppp=1 时与物理像素一致）。
+    /// 用于宿主把悬停在弹层上的鼠标从截图十字线改成普通箭头。
+    pub(crate) popup_rect: Option<Rect>,
     #[cfg(test)]
     pub(crate) last_layout: ToolbarLayoutSnapshot,
 }
@@ -144,6 +147,7 @@ impl Default for ToolbarState {
             show_more_popup: false,
             popup_kind: 0,
             popup_measured_size: Vec2::ZERO,
+            popup_rect: None,
             #[cfg(test)]
             last_layout: ToolbarLayoutSnapshot::default(),
         }
@@ -490,6 +494,7 @@ pub fn show(input: ToolbarInput<'_>, state: &mut ToolbarState) -> Option<Toolbar
         screen: input.screen,
     };
     let (popup_action, popup_rect) = show_popups(&frame, state, buttons);
+    state.popup_rect = popup_rect;
     if let Some(picked) = popup_action {
         action = Some(picked);
     }

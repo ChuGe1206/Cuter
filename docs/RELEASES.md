@@ -22,6 +22,11 @@
 
 ## 最近几个版本
 
+### 0.1.86 修复截图设置/More 弹层内鼠标显示十字线
+
+- ToolbarState 记录真实 popup 外框；overlay 光标对工具栏与 Color/Width/More 弹层统一 Default 箭头。
+- 新增 popup 光标回归测试；全量 489 passed / 0 failed / 11 ignored；clippy/fmt 通过。
+
 ### 0.1.85 规范存量收口：全 workspace 函数体 ≤50 行、bool 位置参数清零、unsafe SAFETY 补齐
 
 - app.rs 剩余 31 个超长函数→0（测试豁免）；desktop/main/icon/single_instance 拆完；ToggleState/WindowChrome/NotificationSlot 等替代 bool 适配。

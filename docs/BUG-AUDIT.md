@@ -563,6 +563,16 @@
   失焦自动关闭未用真实外部点击自动化。
 - **状态**：已修复（0.1.84）。
 
+### CUTER-046 · 截图设置/More 弹层内鼠标显示截图十字线而非普通箭头 · P2
+
+- **来源**：用户 0.1.86 前截图反馈“在截图设置这个小弹窗内，鼠标形状有问题”，截图显示 More 弹层上为十字准星。
+- **根因**：`Overlay::update_cursor_icon` 只排除 `toolbar_rect(screen)`，未排除工具条弹层；Color/Width/More 三个 Area
+  在工具条外，指针在选区内的弹层上仍落到 `ToolKind::Select => Crosshair`。
+- **修复**：`ToolbarState.popup_rect` 记录每帧 `show_popups` 返回的真实外框；overlay 对工具条本体或 popup 区域设置
+  `CursorIcon::Default`。覆盖取色、线宽/工具参数、More；不改点击/关闭/命中逻辑。
+- **回归**：新增单测 `hovering_the_more_popup_uses_arrow_not_crosshair`（真实渲染弹层并取 popup.center() 断言 Default）。
+- **状态**：已修复（0.1.86；待用户实机确认视觉）。
+
 ## 3. 全量问题台账（按模块）
 
 > 本表包含 P1-P3 的已确认问题；未列入的纯风格、不可达的极端位数溢出不作为本轮产品缺陷。
@@ -694,11 +704,11 @@
 | GATE-115 | P3 | `tools/probe/run_all.ps1`；`docs/MAINTAINER.md` 12、15、83、160-161 | 维护手册门禁步骤漏 docs references；-WithProbes 只跑 Quick 26/32，不是全部；Drag 实为等250ms→按下→200ms→重锚→120ms→12步，不是“MoveTo后150ms”；leak_probe 默认60轮不是120；Quick 实际包含 idle_trim_probe；全 SKIP 退出0标 RESULT PASS 但表格单列 SKIP | 更新操作文档数字，run_all 结论明确 SKIP 不算通过（探针脚本按用户规则不改行为但要清晰）；不要引用不存在临时探针数字当可复现 | 已修复 |
 | GATE-116 | P3 | `docs/config-audit.md` 112、`docs/MAINTAINER.md` 137 等 | 多处数字/证据过期：config-audit 说 Quick 20个实际26；文档引用的 target/tmp 一次性测量脚本已不存在；README 写8.6MB而当前zip/exe字节数略有变化；全量文档多处“已全绿”与实际门禁 fail-open 冲突 | 统一数字来源/日期/版本；本轮验证结果以新门禁日志和 docs/BUG-AUDIT.md 为准 | 已修复 |
 
-## 4. 修复验收记录（截至 0.1.84）
+## 4. 修复验收记录（截至 0.1.86）
 
 ### 4.1 台账结果
 
-截至 0.1.84 共 **142 项**：**已修复 132 项**、**待后续 10 项**，无部分修复项。
+截至 0.1.86 共 **143 项**：**已修复 133 项**、**待后续 10 项**，无部分修复项。
 0.1.71 第一轮已修复 73 项；0.1.72 第二轮累计到 99 项；0.1.73 第三轮再修复 8 项（含补齐两项部分修复）；
 0.1.74 根据用户 0.1.73 实机截图新增并修复 CUTER-021～025 五项界面/焦点回归；
 0.1.75 针对用户反馈“托盘 hover 仍延迟 2–3 秒”新增并修复 CUTER-026（首帧 velocity=0 + 子视口未点名重绘）；
@@ -1095,3 +1105,19 @@ doctest1）；clippy `-D warnings`、fmt `--check` 通过；release `--capture` 
 | 安装包 | `dist/cuter-0.1.85-x64-setup.exe` 5,380,927 字节（SHA-256 `DD7733535289B8FDDD05E0AC73B4C60CBF8FF9BBD0084A166B657603BD83214A`），FileVersion 0.1.85 |
 
 数值字面量常量化/绘图坐标常量仍可作为后续美化项；桌面探针未批量运行；日志仍 `log`（RE-001）。目标仅剩 DPI/DXGI 真机待办与最终确认。
+
+### 4.19 0.1.86：截图设置/More 弹层内鼠标光标修复
+
+- 见 CUTER-046、`CHANGELOG.md` 0.1.86、`HANDOFF.md` §110。
+- `ToolbarState.popup_rect` 记录真实弹层外框；`Overlay::update_cursor_icon` 对工具条本体与 popup 区域统一
+  `CursorIcon::Default`；新增 `hovering_the_more_popup_uses_arrow_not_crosshair` 单测。
+- 验证：**489 passed / 0 failed / 11 ignored**（UI 174）；clippy -D warnings、fmt --check 通过；
+  i18n 483/499/0；docs 24/HANDOFF 110。
+
+| 项目 | 结果 |
+|---|---|
+| release | `target/release/cuter.exe` 9,119,744 字节，FileVersion 0.1.86 |
+| 便携包 | `dist/cuter-0.1.86-portable-x64.zip` 4,411,996 字节（SHA-256 `4CF9B963BFD8B5C4B4440E47F96A6EFB858C77DDF83A8B9B4230719E1B4D4BAB`），自检 PASS，per-user log untouched=True |
+| 安装包 | `dist/cuter-0.1.86-x64-setup.exe` 5,380,383 字节（SHA-256 `3745DCC7B1C588176CC9D2DA2D6DB861FA5A7F1C4F668FC164ACBFF66526D84E`），FileVersion 0.1.86 |
+
+该修复为界面光标问题，真机视觉待用户用 0.1.86 确认；桌面探针未批量运行。

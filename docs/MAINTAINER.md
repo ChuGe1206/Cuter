@@ -18,7 +18,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\ci\check.ps1 -WithPr
 Quick 中）。任何步骤抛错、启动失败或返回非零都会使最终退出码非零；探针 SKIP 会单列，
 不算通过。`-SkipBuild` 可临时跳过 release 构建，`-WithProbes` 不等同于跑全量。
 
-**当前证据口径（0.1.85，2026-12-23）**：默认无头测试实跑 **488 passed / 0 failed / 11 ignored**，
+**当前证据口径（0.1.86，2026-12-24）**：默认无头测试实跑 **489 passed / 0 failed / 11 ignored**，
 clippy exit 0，release 与便携包构建成功；`-WithProbes` 的 32 条全量/26 条 Quick **未批量运行**，
 所以不能把本手册的命令清单当作“桌面探针已全绿”。逐项结果与未做边界见
 `docs/BUG-AUDIT.md` 的修复验收记录。

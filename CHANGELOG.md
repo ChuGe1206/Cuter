@@ -7,6 +7,19 @@
 
 ---
 
+## 0.1.86 · 2026-12-24
+
+### 修复截图“更多”设置弹层内鼠标仍显示截图十字线
+
+- 用户反馈截图设置小弹窗（工具栏 More 弹层）内鼠标形状不对，截图显示十字准星。
+- 根因：`Overlay::update_cursor_icon` 只用 `toolbar_rect(screen)` 排除工具条本体，未覆盖工具条上方/下方的
+  Color/Width/More 弹层；指针落在选区内的弹层上时仍走 `ToolKind::Select => Crosshair`。
+- 修复：`ToolbarState` 记录每帧 `show_popups` 返回的真实 `popup_rect`；overlay 光标逻辑对工具条本体或 popup
+  区域统一设置 `CursorIcon::Default`。弹层包括取色、线宽/工具参数、More（设置）三个入口。
+- 回归测试：新增 `hovering_the_more_popup_uses_arrow_not_crosshair`（真实跑 overlay.ui 生成弹层外框，再把光标放在
+  popup.center() 断言 platform_output.cursor_icon == Default）。全量 **489 passed / 0 failed / 11 ignored**（UI 174）。
+- clippy -D warnings、fmt --check 通过；0.1.86 release/zip/setup 见 BUG-AUDIT 4.19。
+
 ## 0.1.85 · 2026-12-23
 
 ### 代码规范存量收口：全 workspace 非测试函数 ≤50 行、bool 位置参数清零、unsafe SAFETY 补齐

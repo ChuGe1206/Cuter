@@ -5941,3 +5941,18 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   混合 DPI 多屏、CORE-028/029 特定 DXGI 驱动场景没有真机条件，本轮不盲改并维持审计台账“待后续”。
 
 ---
+
+## 110. 0.1.86：截图 More/设置弹层内鼠标仍为十字准星修复（2026-12-24）
+
+- 用户截图反馈：Overlay 的 More 设置弹层内鼠标形状不对（应为普通箭头，实际显示截图十字准星）。
+- 根因：`Overlay::update_cursor_icon` 只用 `toolbar_rect(screen)` 排除工具条本体；Color/Width/More 弹层在工具条之外
+  （上方/下方），落在选区内的弹层上时仍进入 `ToolKind::Select => CursorIcon::Crosshair`。
+- 修复：`ToolbarState` 新增 `popup_rect: Option<Rect>`，每帧把 `show_popups()` 返回的真实外框写入（同时保留
+  `popup_measured_size` 用于下一帧夹取）；overlay 光标逻辑对工具条本体或 `toolbar.popup_rect` 统一设置
+  `CursorIcon::Default`。覆盖取色、线宽/工具参数、More 三入口；不改点击/命中/关闭逻辑。
+- 回归：新增 `hovering_the_more_popup_uses_arrow_not_crosshair`：真实跑 `overlay.ui` 生成 More 外框，光标移到
+  `popup.center()` 后断言 `platform_output.cursor_icon == CursorIcon::Default`。
+- 验证：全量 **489 passed / 0 failed / 11 ignored**（UI 174）；clippy -D warnings、fmt --check 通过。
+  i18n keys 483 / entries 499 / MISSING 0；docs 24/HANDOFF 110。release/zip/setup 见 BUG-AUDIT 4.19。
+
+---
