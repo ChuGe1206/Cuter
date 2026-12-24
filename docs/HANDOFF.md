@@ -6077,3 +6077,25 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   setup 5,385,680 SHA `3D70EEA7D356440775F3214EE2D6B5122A4D0922946791F356E639165F139679`（BUG-AUDIT 4.24）。
 
 ---
+
+## 116. 0.1.92：贴图右键改原生独立 TrackPopupMenu（2026-12-24）
+
+- **用户复查0.1.91**：给了307×221·113%小贴图，右键后窗口仍被撑大（红框是原图大小）。说明“继续缩小窗口内菜单”路线错误：
+  只要贴图窗口比菜单矮就仍会 grow/move；菜单本不应画在贴图窗口内部。
+- **按 sniplite `pin_menu` 重做**：Windows右键在 `Pin::handle_pointer_buttons` 只返回 `PinAction::ShowMenu`（不再 menu_open/grow_for_menu）；
+  宿主 `PinViewportContext::action_show_menu` 调 `desktop::show_pin_menu`：
+  `CreatePopupMenu` + `AppendMenuW` + 子菜单 + `TrackPopupMenu(TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON)` 独立系统弹窗。
+  源码在 `crates/cuter-app/src/desktop.rs` 末尾；`PinMenuState/PinMenuCommand`。菜单含复制原始/显示大小、保存、OCR；
+  图像处理子菜单（左右旋转/水平/垂直翻转）；不透明度预设子菜单（100/90/75/50/25/10%，勾选当前值）；
+  鼠标穿透/始终置顶/显示1像素描边勾选项；尺寸缩放信息；关闭贴图。菜单动作由 `apply_pin_menu_command` 执行，
+  偏好仍入 PinPrefPatch 落盘；失败/非 Windows 才 `Pin::show_legacy_menu` 退回旧 egui 菜单（区分取消与不可用）。
+- **真实 release0.1.92 实测**：隔离便携实例307×221贴图，真实鼠标右键窗口中心；GetWindowRect
+  before=(1408,859,1715,1080) size=307×221 → after 完全一致；同时 EnumWindows 检测到系统菜单窗口 class `#32768` count=1。
+  之前 debug 实拍确认原生菜单在独立弹窗显示，未改变贴图窗口；810×393 同样在0.1.91/0.1.92实测窗口不变。
+- 保留：0.1.91 shadow默认false + rev2同时关border/shadow（窗口严格等于图片显示尺寸）；0.1.90根GL transparent:true
+  （10%实拍透出桌面）；旋转/翻转与复制显示大小。
+- 验证：502 passed / 0 failed / 11 ignored；clippy -D warnings、fmt --check；i18n keys492/entries509；
+  docs24/HANDOFF116。release exe 9,146,880；zip 4,427,733 SHA `29805C84F332FA166D2CA6E5F950D26EF197AD7590683BC2584AD5B730D3FEDB`；
+  setup 5,388,604 SHA `E4ADA3D29971D35F29D6E598D1A2B3ECC446323A8522884E8619E5337D2121DB`（BUG-AUDIT 4.25）。
+
+---

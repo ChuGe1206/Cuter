@@ -22,6 +22,13 @@
 
 ## 最近几个版本
 
+### 0.1.92 贴图右键改为原生独立 TrackPopupMenu，窗口永不为菜单改变
+
+- Windows右键走独立系统菜单（CreatePopupMenu/AppendMenuW/TrackPopupMenu），含图像处理/不透明度预设子菜单与勾选项；
+  不再调用 grow_for_menu/MenuResize，不移动/缩放/改变贴图窗口；原生不可用时才退回旧egui菜单。
+- release隔离便携实例307×221真实右键：before=after=(1408,859,1715,1080) 307×221，且检测到 #32768 原生菜单窗口。
+- 保留0.1.91 shadow/border默认关闭与迁移、0.1.90根GL透明；502 tests/clippy/fmt通过。
+
 ### 0.1.91 移除默认贴图投影留白，主菜单305点经真实右键不再撑窗
 
 - 默认 shadow=false；旧配置 rev<2 一次性关闭 border 与 shadow，窗口严格等于图片尺寸（可选圆角），没有画布/边框/阴影留白。

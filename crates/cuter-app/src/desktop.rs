@@ -2360,3 +2360,191 @@ mod tests {
         assert!(!entry_targets(r#""C:\Apps\Cuter\cuter-lite.exe""#, exe));
     }
 }
+
+/// 原生贴图右键菜单的状态快照。
+pub(crate) struct PinMenuState<'a> {
+    pub opacity_percent: u32,
+    pub click_through: bool,
+    pub always_on_top: bool,
+    pub border: bool,
+    pub info: &'a str,
+}
+
+/// 原生贴图右键菜单返回的命令。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PinMenuCommand {
+    CopyOriginal,
+    CopyDisplayed,
+    Save,
+    Ocr,
+    RotateCcw,
+    RotateCw,
+    FlipHorizontal,
+    FlipVertical,
+    Opacity(u32),
+    ToggleClickThrough,
+    ToggleAlwaysOnTop,
+    ToggleBorder,
+    Close,
+}
+
+const ID_PIN_COPY_ORIGINAL: usize = 1001;
+const ID_PIN_COPY_DISPLAYED: usize = 1002;
+const ID_PIN_SAVE: usize = 1003;
+const ID_PIN_OCR: usize = 1004;
+const ID_PIN_ROTATE_CCW: usize = 1011;
+const ID_PIN_ROTATE_CW: usize = 1012;
+const ID_PIN_FLIP_H: usize = 1013;
+const ID_PIN_FLIP_V: usize = 1014;
+const ID_PIN_OPACITY_BASE: usize = 2000;
+const ID_PIN_CLICK_THROUGH: usize = 3001;
+const ID_PIN_ALWAYS_ON_TOP: usize = 3002;
+const ID_PIN_BORDER: usize = 3003;
+const ID_PIN_CLOSE: usize = 4001;
+const PIN_OPACITY_PRESETS: [u32; 6] = [100, 90, 75, 50, 25, 10];
+
+/// 显示系统原生 TrackPopupMenu 右键菜单（独立系统弹窗，不改变贴图窗口）。
+///
+/// 返回 `Some(Some(cmd))` 选中命令、`Some(None)` 用户取消、`None` 原生菜单不可用（宿主可退回 egui 菜单）。
+#[cfg(windows)]
+pub(crate) fn show_pin_menu(state: &PinMenuState<'_>) -> Option<Option<PinMenuCommand>> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GA_ROOT, GetAncestor, GetCursorPos, HMENU,
+        MENU_ITEM_FLAGS, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+        SetForegroundWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        TPM_TOPALIGN, TrackPopupMenu, WindowFromPoint,
+    };
+    use windows::core::PCWSTR;
+
+    let append = |menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str| -> bool {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: wide 以 NUL 结尾，AppendMenuW 在调用期间复制菜单文本。
+        unsafe { AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr())) }.is_ok()
+    };
+    let menu = match unsafe { CreatePopupMenu() } {
+        Ok(menu) => menu,
+        Err(_) => return None,
+    };
+    let mut ok = append(
+        menu,
+        MF_STRING,
+        ID_PIN_COPY_ORIGINAL,
+        tr!("复制原始大小图像"),
+    ) && append(
+        menu,
+        MF_STRING,
+        ID_PIN_COPY_DISPLAYED,
+        tr!("复制当前显示大小图像"),
+    ) && append(menu, MF_STRING, ID_PIN_SAVE, tr!("保存为…"))
+        && append(menu, MF_STRING, ID_PIN_OCR, tr!("识别文字"))
+        && append(menu, MF_SEPARATOR, 0, "");
+    let transform = unsafe { CreatePopupMenu() }.unwrap_or_default();
+    ok &= append(transform, MF_STRING, ID_PIN_ROTATE_CCW, tr!("向左旋转"))
+        && append(transform, MF_STRING, ID_PIN_ROTATE_CW, tr!("向右旋转"))
+        && append(transform, MF_STRING, ID_PIN_FLIP_H, tr!("水平翻转"))
+        && append(transform, MF_STRING, ID_PIN_FLIP_V, tr!("垂直翻转"));
+    let mut wide = tr!("图像处理…")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    ok &=
+        unsafe { AppendMenuW(menu, MF_POPUP, transform.0 as usize, PCWSTR(wide.as_ptr())) }.is_ok();
+    ok &= append(menu, MF_SEPARATOR, 0, "");
+    let opacity = unsafe { CreatePopupMenu() }.unwrap_or_default();
+    for percent in PIN_OPACITY_PRESETS {
+        let flags = if percent == state.opacity_percent {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        ok &= append(
+            opacity,
+            flags,
+            ID_PIN_OPACITY_BASE + percent as usize,
+            &format!("{percent}%"),
+        );
+    }
+    wide = tr!("不透明度")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    ok &= unsafe { AppendMenuW(menu, MF_POPUP, opacity.0 as usize, PCWSTR(wide.as_ptr())) }.is_ok();
+    let toggle = |on: bool| if on { MF_CHECKED } else { MF_STRING };
+    ok &= append(
+        menu,
+        MF_STRING | toggle(state.click_through),
+        ID_PIN_CLICK_THROUGH,
+        tr!("鼠标穿透"),
+    ) && append(
+        menu,
+        MF_STRING | toggle(state.always_on_top),
+        ID_PIN_ALWAYS_ON_TOP,
+        tr!("始终置顶"),
+    ) && append(
+        menu,
+        MF_STRING | toggle(state.border),
+        ID_PIN_BORDER,
+        tr!("显示 1 像素描边"),
+    ) && append(menu, MF_SEPARATOR, 0, "")
+        && append(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, state.info)
+        && append(menu, MF_SEPARATOR, 0, "")
+        && append(menu, MF_STRING, ID_PIN_CLOSE, tr!("关闭贴图"));
+    if !ok {
+        // SAFETY: menu 由 CreatePopupMenu 创建，失败路径必须销毁避免 GDI 句柄泄漏。
+        let _ = unsafe { DestroyMenu(menu) };
+        return None;
+    }
+    let mut point = POINT::default();
+    // SAFETY: point 是有效的栈变量；GetCursorPos 只写坐标。
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        let _ = unsafe { DestroyMenu(menu) };
+        return None;
+    }
+    // SAFETY: 查询光标下窗口并取顶层宿主，仅用于菜单归属/前台。
+    let owner = unsafe {
+        let under = WindowFromPoint(point);
+        let root = GetAncestor(under, GA_ROOT);
+        let _ = SetForegroundWindow(root);
+        root
+    };
+    // SAFETY: TrackPopupMenu 在 owner 线程阻塞等待用户选择；menu/owner 均有效。
+    let picked = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_TOPALIGN | TPM_LEFTALIGN,
+            point.x,
+            point.y,
+            Some(0),
+            owner,
+            None,
+        )
+    };
+    let id = picked.0 as usize;
+    // SAFETY: 菜单已关闭，父菜单销毁会连带销毁子菜单。
+    let _ = unsafe { DestroyMenu(menu) };
+    let command = match id {
+        ID_PIN_COPY_ORIGINAL => PinMenuCommand::CopyOriginal,
+        ID_PIN_COPY_DISPLAYED => PinMenuCommand::CopyDisplayed,
+        ID_PIN_SAVE => PinMenuCommand::Save,
+        ID_PIN_OCR => PinMenuCommand::Ocr,
+        ID_PIN_ROTATE_CCW => PinMenuCommand::RotateCcw,
+        ID_PIN_ROTATE_CW => PinMenuCommand::RotateCw,
+        ID_PIN_FLIP_H => PinMenuCommand::FlipHorizontal,
+        ID_PIN_FLIP_V => PinMenuCommand::FlipVertical,
+        ID_PIN_CLICK_THROUGH => PinMenuCommand::ToggleClickThrough,
+        ID_PIN_ALWAYS_ON_TOP => PinMenuCommand::ToggleAlwaysOnTop,
+        ID_PIN_BORDER => PinMenuCommand::ToggleBorder,
+        ID_PIN_CLOSE => PinMenuCommand::Close,
+        other if other > ID_PIN_OPACITY_BASE && other <= ID_PIN_OPACITY_BASE + 100 => {
+            PinMenuCommand::Opacity((other - ID_PIN_OPACITY_BASE) as u32)
+        }
+        _ => return Some(None),
+    };
+    Some(Some(command))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn show_pin_menu(_state: &PinMenuState<'_>) -> Option<Option<PinMenuCommand>> {
+    None
+}

@@ -678,6 +678,17 @@
   实拍菜单完整在原窗口内，无扩大。小于305点的小图仍会用点单位撑窗一次。
 - **状态**：已修复（0.1.91；真实右键实测前后矩相等）。
 
+### CUTER-059 · 0.1.91 小贴图307×221右键仍撑大（菜单画在贴图窗口内的设计错误） · P1
+
+- **来源**：用户0.1.91截图：红框是原图307×221·113%大小，右键后下方出现菜单区域、窗口整体扩大。
+- **根因**：继续缩小窗口内菜单不能普适；贴图窗口高度小于菜单时 grow_for_menu 仍会撑窗/挪窗。sniplite 从不把菜单画在贴图窗口内。
+- **修复**：Windows右键改 `PinAction::ShowMenu` → `desktop::show_pin_menu` 原生 `CreatePopupMenu/AppendMenuW/TrackPopupMenu`；
+  含图像处理/不透明度预设子菜单、三个勾选项、信息、关闭；执行复制/保存/OCR/变换/开关；不再调用 grow_for_menu/MenuResize。
+  原生不可用/非Windows才退回旧egui菜单。
+- **真实验证**：release0.1.92隔离便携实例，真实RightClick 307×221贴图窗口中心：
+  GetWindowRect before=(1408,859,1715,1080) size307×221，after完全一致；EnumWindows检测 #32768 原生菜单窗口 count=1。
+- **状态**：已修复（0.1.92；release真实右键实测窗口不变且原生菜单出现，待用户本机确认）。
+
 ## 3. 全量问题台账（按模块）
 
 > 本表包含 P1-P3 的已确认问题；未列入的纯风格、不可达的极端位数溢出不作为本轮产品缺陷。
@@ -809,11 +820,11 @@
 | GATE-115 | P3 | `tools/probe/run_all.ps1`；`docs/MAINTAINER.md` 12、15、83、160-161 | 维护手册门禁步骤漏 docs references；-WithProbes 只跑 Quick 26/32，不是全部；Drag 实为等250ms→按下→200ms→重锚→120ms→12步，不是“MoveTo后150ms”；leak_probe 默认60轮不是120；Quick 实际包含 idle_trim_probe；全 SKIP 退出0标 RESULT PASS 但表格单列 SKIP | 更新操作文档数字，run_all 结论明确 SKIP 不算通过（探针脚本按用户规则不改行为但要清晰）；不要引用不存在临时探针数字当可复现 | 已修复 |
 | GATE-116 | P3 | `docs/config-audit.md` 112、`docs/MAINTAINER.md` 137 等 | 多处数字/证据过期：config-audit 说 Quick 20个实际26；文档引用的 target/tmp 一次性测量脚本已不存在；README 写8.6MB而当前zip/exe字节数略有变化；全量文档多处“已全绿”与实际门禁 fail-open 冲突 | 统一数字来源/日期/版本；本轮验证结果以新门禁日志和 docs/BUG-AUDIT.md 为准 | 已修复 |
 
-## 4. 修复验收记录（截至 0.1.91）
+## 4. 修复验收记录（截至 0.1.92）
 
 ### 4.1 台账结果
 
-截至 0.1.91 共 **155 项**：**已修复 145 项**、**待后续 10 项**，无部分修复项。
+截至 0.1.92 共 **156 项**：**已修复 146 项**、**待后续 10 项**，无部分修复项。
 0.1.71 第一轮已修复 73 项；0.1.72 第二轮累计到 99 项；0.1.73 第三轮再修复 8 项（含补齐两项部分修复）；
 0.1.74 根据用户 0.1.73 实机截图新增并修复 CUTER-021～025 五项界面/焦点回归；
 0.1.75 针对用户反馈“托盘 hover 仍延迟 2–3 秒”新增并修复 CUTER-026（首帧 velocity=0 + 子视口未点名重绘）；
@@ -1312,3 +1323,20 @@ CI run **51525009723**（06d748b）fmt/msrv/audit/deny/windows 全 success；后
 | 安装包 | `dist/cuter-0.1.91-x64-setup.exe` 5,385,680 字节（SHA-256 `3D70EEA7D356440775F3214EE2D6B5122A4D0922946791F356E639165F139679`），FileVersion 0.1.91 |
 
 真实右键实测仅针对810×393常见尺寸；高度小于305点的小贴图仍会撑窗一次。10%透明此前已由隔离release实拍验证；最终用户旧配置迁移/无画布/右键体验待用户本机确认。
+
+### 4.25 0.1.92：贴图右键改原生独立 TrackPopupMenu（sniplite 同款架构）
+
+- 见 CUTER-059、`CHANGELOG.md` 0.1.92、`HANDOFF.md` §116。
+- 0.1.91 对小贴图307×221仍把菜单画在窗口内→撑大；0.1.92 Windows右键 `PinAction::ShowMenu` → 宿主 `desktop::show_pin_menu`
+  原生 CreatePopupMenu/AppendMenuW/TrackPopupMenu 独立系统弹窗，含图像处理/不透明度预设子菜单与勾选项；不调用 grow_for_menu。
+- **release0.1.92真实实测**：隔离便携实例307×221贴图，真实RightClick窗口中心；窗口 before/after 均307×221 位于
+  (1408,859,1715,1080)；EnumWindows检测到原生菜单窗口class #32768 count=1。更早debug实拍确认原生菜单在独立弹窗显示。
+- 验证：502 passed/0 failed/11 ignored；clippy -D warnings、fmt --check；i18n keys492/entries509；docs24/HANDOFF116。
+
+| 项目 | 结果 |
+|---|---|
+| release | `target/release/cuter.exe` 9,146,880 字节，FileVersion 0.1.92 |
+| 便携包 | `dist/cuter-0.1.92-portable-x64.zip` 4,427,733 字节（SHA-256 `29805C84F332FA166D2CA6E5F950D26EF197AD7590683BC2584AD5B730D3FEDB`），自检 PASS，per-user log untouched=True |
+| 安装包 | `dist/cuter-0.1.92-x64-setup.exe` 5,388,604 字节（SHA-256 `E4ADA3D29971D35F29D6E598D1A2B3ECC446323A8522884E8619E5337D2121DB`），FileVersion 0.1.92 |
+
+用户旧配置迁移（shadow/border）与10%实际本机观感待确认；右键方案已与 sniplite 一致为原生独立菜单，release真实右键实测窗口矩形不变。

@@ -7,6 +7,29 @@
 
 ---
 
+## 0.1.92 · 2026-12-24
+
+### 贴图右键改为 sniplite 同款原生 TrackPopupMenu（独立系统弹窗，永不改贴图窗口）
+
+- **用户复查0.1.91**：小贴图307×221·113%右键后窗口仍被撑大——0.1.91只是把菜单缩到305点，只要图片窗口比菜单矮就仍会撑窗；
+  根因不是菜单高度，而是**把菜单画在贴图窗口内部**这一设计本身错误。
+- **按 sniplite `pin_menu` 方案重做**：
+  - Windows 右键不再设置 `menu_open`/不调用 `grow_for_menu`/不发送 `MenuResize`/不移动缩放贴图；
+  - 返回 `PinAction::ShowMenu`，宿主调用 `desktop::show_pin_menu`，用 `CreatePopupMenu`/`AppendMenuW`/
+    `TrackPopupMenu(TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON)` 弹独立系统菜单；
+  - 菜单：复制原始/当前显示大小图像、保存为…、识别文字；「图像处理」子菜单（左右旋转/水平/垂直翻转）；
+    「不透明度」子菜单（100/90/75/50/25/10% 预设，勾选当前值）；鼠标穿透/始终置顶/显示1像素描边勾选项；尺寸缩放信息；关闭贴图。
+  - `PinViewportContext` 直接执行原生菜单命令（复制/OCR/保存/变换/不透明度/开关），偏好仍进入 `PinPrefPatch` 落盘；
+  - 原生菜单不可用（非 Windows/API失败）才退回旧 egui 菜单 fallback；取消与不可用通过 `Option<Option<Command>>` 区分。
+  - 旧 egui 菜单代码保留为 fallback/测试覆盖，不再位于 Windows 正常右键路径。
+- **真实 release 0.1.92 实测**：隔离便携实例307×221贴图，真实鼠标右键窗口中心：
+  `before=(1408,859,1715,1080) size=307×221` → `after=(1408,859,1715,1080) size=307×221`，
+  同时检测到系统菜单窗口 `#32768`（native_menu_windows=1）；窗口既不移动也不改变尺寸，菜单显示在独立系统弹窗中。
+  （更早810×393实测也保持810×393；截图曾在 temp 验证原生菜单覆盖在原窗上。）
+- 保留：0.1.90 根 GL `.with_transparent(true)` 透明（10%实拍透桌面）；0.1.91 shadow/border 默认关闭与旧配置 rev2 迁移，
+  窗口严格等于图片大小；圆角、历史/圆角颜色等改动。
+- 验证：**502 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt --check；i18n keys492/entries509。release/zip/setup 见 BUG-AUDIT 4.25。
+
 ## 0.1.91 · 2026-12-24
 
 ### 贴图画布/阴影默认移除；右键菜单缩到305点并以真实窗口实测不再扩大

@@ -1790,6 +1790,7 @@ impl PinViewportContext {
     fn handle_action(&self, ctx: &Context, action: Option<PinAction>) {
         match action {
             Some(PinAction::Close) => self.action_close(ctx),
+            Some(PinAction::ShowMenu) => self.action_show_menu(ctx),
             Some(PinAction::Copy) => self.action_copy(ctx),
             Some(PinAction::CopyDisplayed) => self.action_copy_displayed(ctx),
             Some(PinAction::Save) => self.action_save(ctx),
@@ -1809,6 +1810,81 @@ impl PinViewportContext {
                 lock(&self.prefs).push(PinPrefPatch::Border(enabled));
             }
             None => {}
+        }
+    }
+
+    /// 打开原生 TrackPopupMenu 右键菜单并执行选择；全程不移动/缩放贴图窗口。
+    fn action_show_menu(&self, ctx: &Context) {
+        let (opacity, click_through, always_on_top, border, info) = {
+            let pin = lock(&self.pin);
+            let size = pin.image_size();
+            let info = format!("{} × {} · {:.0}%", size.w, size.h, pin.scale() * 100.0);
+            (
+                (pin.opacity() * 100.0).round() as u32,
+                pin.click_through(),
+                pin.always_on_top(),
+                pin.border(),
+                info,
+            )
+        };
+        let state = desktop::PinMenuState {
+            opacity_percent: opacity,
+            click_through,
+            always_on_top,
+            border,
+            info: &info,
+        };
+        match desktop::show_pin_menu(&state) {
+            Some(Some(command)) => {
+                self.apply_pin_menu_command(ctx, command);
+                ctx.request_repaint();
+            }
+            Some(None) => {}
+            None => {
+                // 原生菜单不可用（非 Windows 或 API 失败）：退回窗口内 egui 菜单。
+                let at = ctx
+                    .input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()))
+                    .unwrap_or_else(|| ctx.viewport_rect().center());
+                if let Some(PinAction::MenuResize { size }) =
+                    lock(&self.pin).show_legacy_menu(ctx, at)
+                {
+                    self.action_menu_resize(ctx, size);
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// 把原生菜单命令落到当前贴图与偏好队列。
+    fn apply_pin_menu_command(&self, ctx: &Context, command: desktop::PinMenuCommand) {
+        use desktop::PinMenuCommand as Cmd;
+        match command {
+            Cmd::CopyOriginal => self.action_copy(ctx),
+            Cmd::CopyDisplayed => self.action_copy_displayed(ctx),
+            Cmd::Save => self.action_save(ctx),
+            Cmd::Ocr => self.action_ocr(ctx),
+            Cmd::RotateCcw => self.action_transform(ctx, PinTransform::RotateCcw),
+            Cmd::RotateCw => self.action_transform(ctx, PinTransform::RotateCw),
+            Cmd::FlipHorizontal => self.action_transform(ctx, PinTransform::FlipHorizontal),
+            Cmd::FlipVertical => self.action_transform(ctx, PinTransform::FlipVertical),
+            Cmd::Opacity(percent) => {
+                let value = percent as f32 / 100.0;
+                lock(&self.pin).set_opacity(value);
+                self.action_set_opacity(ctx, value);
+            }
+            Cmd::ToggleClickThrough => {
+                let enabled = lock(&self.pin).toggle_click_through();
+                self.action_toggle_click_through(ctx, PinPrefPatch::ClickThrough(enabled));
+            }
+            Cmd::ToggleAlwaysOnTop => {
+                let enabled = lock(&self.pin).toggle_always_on_top();
+                self.action_set_always_on_top(ctx, PinPrefPatch::AlwaysOnTop(enabled));
+            }
+            Cmd::ToggleBorder => {
+                let enabled = lock(&self.pin).toggle_border();
+                lock(&self.prefs).push(PinPrefPatch::Border(enabled));
+            }
+            Cmd::Close => self.action_close(ctx),
         }
     }
 

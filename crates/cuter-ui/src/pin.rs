@@ -66,6 +66,8 @@ const DRAG_OUT_THRESHOLD: f32 = 5.0;
 pub enum PinAction {
     /// 关闭这张贴图。
     Close,
+    /// 打开由宿主呈现的原生右键菜单（不改变贴图窗口尺寸/位置）。
+    ShowMenu,
     /// 复制贴图图片到剪贴板。
     Copy,
     /// 复制按当前显示缩放重采样后的图片到剪贴板。
@@ -720,6 +722,59 @@ impl Pin {
         self.always_on_top
     }
 
+    /// 当前是否绘制 1 像素描边。
+    #[must_use]
+    pub fn border(&self) -> bool {
+        self.border
+    }
+
+    /// 当前显示缩放倍率。
+    #[must_use]
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// 切换始终置顶并返回新状态（原生菜单用）。
+    pub fn toggle_always_on_top(&mut self) -> bool {
+        self.always_on_top = !self.always_on_top;
+        self.always_on_top
+    }
+
+    /// 切换描边并返回新状态（原生菜单用）。
+    pub fn toggle_border(&mut self) -> bool {
+        self.border = !self.border;
+        self.border
+    }
+
+    /// 设置不透明度（夹在合法范围内；原生菜单预设值用）。
+    pub fn set_opacity(&mut self, opacity: f32) {
+        if opacity.is_finite() {
+            self.opacity = opacity.clamp(MIN_OPACITY, 1.0);
+        }
+    }
+
+    /// 切换鼠标穿透并返回新状态。
+    pub fn toggle_click_through(&mut self) -> bool {
+        self.click_through = !self.click_through;
+        self.click_through
+    }
+
+    /// 原生菜单不可用时退回窗口内 egui 菜单（跨平台回退）；返回需要宿主应用的撑窗动作。
+    pub fn show_legacy_menu(&mut self, ctx: &egui::Context, at: Pos2) -> Option<PinAction> {
+        self.menu_open = true;
+        self.menu_page = PinMenuPage::Root;
+        if self.grow_for_menu(ctx, at) {
+            Some(PinAction::MenuResize {
+                size: Vec2::new(
+                    self.menu_window.x.max(self.menu_extra.x),
+                    self.menu_window.y.max(self.menu_extra.y),
+                ),
+            })
+        } else {
+            None
+        }
+    }
+
     /// 拷贝当前图片（用于「复制」动作）。
     #[must_use]
     pub fn frame(&self) -> &Frame {
@@ -1084,19 +1139,9 @@ impl Pin {
         let mut action = None;
         // ---- 右键菜单 ----
         if input.secondary {
-            self.menu_open = !self.menu_open;
-            if self.menu_open {
-                self.menu_page = PinMenuPage::Root;
-                // 菜单比贴图窗口大：先撑窗口，否则下半截会被窗口边界裁掉
-                if self.grow_for_menu(ctx, input.hover.unwrap_or(screen.center())) {
-                    action = Some(PinAction::MenuResize {
-                        size: Vec2::new(
-                            self.menu_window.x.max(self.menu_extra.x),
-                            self.menu_window.y.max(self.menu_extra.y),
-                        ),
-                    });
-                }
-            }
+            // Windows 走宿主原生 TrackPopupMenu：菜单是独立系统弹窗，贴图窗口不移动、不缩放。
+            // 旧的窗口内 egui 菜单代码只在测试/非 Windows 回退路径构造 menu_open 时才会跑。
+            action = Some(PinAction::ShowMenu);
         }
         if self.menu_open {
             if let Some(a) = self.menu_ui(ctx, input.hover.unwrap_or(screen.center())) {
