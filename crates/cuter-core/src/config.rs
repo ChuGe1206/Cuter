@@ -43,6 +43,9 @@ pub struct Config {
 
 /// 便携模式的标记文件名。放在 exe 旁边即进入便携模式。
 pub const PORTABLE_MARKER: &str = "cuter.portable";
+/// 安装版标记：数据（配置、日志、历史、默认截图）统一放在 exe 所在目录。
+/// 与用户手动便携标记分开，只有这个标记会触发旧 AppData/Pictures 数据迁移。
+pub const INSTALLED_MARKER: &str = "cuter.installed";
 
 impl Config {
     /// 配置文件路径。
@@ -222,12 +225,134 @@ pub fn exe_dir() -> Option<PathBuf> {
         .and_then(|path| path.parent().map(Path::to_path_buf))
 }
 
-/// 目录里有便携标记文件时返回该目录。抽成纯函数是为了能无头测试。
+/// 目录里有便携或安装版数据标记时返回该目录。抽成纯函数是为了能无头测试。
 #[must_use]
 fn portable_root(dir: &Path) -> Option<PathBuf> {
-    dir.join(PORTABLE_MARKER)
-        .is_file()
+    (dir.join(PORTABLE_MARKER).is_file() || dir.join(INSTALLED_MARKER).is_file())
         .then(|| dir.to_path_buf())
+}
+
+/// 把旧安装分散在 AppData / LocalAppData / Pictures 的数据迁到安装目录。
+///
+/// 只在 exe 旁边存在 [`INSTALLED_MARKER`] 时执行；手动便携 zip 不迁移别人的数据。
+/// 必须在 `init_logging` 之前调用：旧日志文件要先搬走，新日志直接落到安装目录。
+/// 已存在的目标文件不覆盖；移动失败（例如旧进程占用）保留旧文件并返回报告，不阻塞启动。
+pub fn migrate_legacy_install_data() -> Vec<String> {
+    let Some(target) = exe_dir().filter(|dir| dir.join(INSTALLED_MARKER).is_file()) else {
+        return Vec::new();
+    };
+    let legacy_config = dirs::config_dir().map(|dir| dir.join("Cuter"));
+    let legacy_local = dirs::data_local_dir().map(|dir| dir.join("Cuter"));
+    let legacy_pictures = dirs::picture_dir().map(|dir| dir.join("Cuter"));
+    migrate_legacy_install_data_between(
+        &target,
+        legacy_config.as_deref(),
+        legacy_local.as_deref(),
+        legacy_pictures.as_deref(),
+    )
+}
+
+fn migrate_legacy_install_data_between(
+    target: &Path,
+    legacy_config: Option<&Path>,
+    legacy_local: Option<&Path>,
+    legacy_pictures: Option<&Path>,
+) -> Vec<String> {
+    let mut report = Vec::new();
+    if let Some(legacy) = legacy_config
+        && legacy != target
+    {
+        if legacy.join("config.toml").is_file() {
+            migrate_file(
+                &legacy.join("config.toml"),
+                &target.join("config.toml"),
+                &mut report,
+            );
+        }
+        if legacy.join("logs").is_dir() {
+            let _ = migrate_tree(&legacy.join("logs"), &target.join("logs"), &mut report);
+        }
+        remove_empty_dirs(legacy);
+    }
+    if let Some(legacy) = legacy_local
+        && legacy != target
+    {
+        let history = legacy.join("history");
+        if history.is_dir() {
+            let _ = migrate_tree(&history, &target.join("data").join("history"), &mut report);
+        }
+        remove_empty_dirs(&history);
+        remove_empty_dirs(legacy);
+    }
+    if let Some(legacy) = legacy_pictures
+        && legacy != target.join("Screenshots")
+    {
+        if legacy.is_dir() {
+            let _ = migrate_tree(legacy, &target.join("Screenshots"), &mut report);
+        }
+        remove_empty_dirs(legacy);
+    }
+    report
+}
+
+fn migrate_file(source: &Path, target: &Path, report: &mut Vec<String>) -> bool {
+    if !source.is_file() || target.exists() {
+        return false;
+    }
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    if let Err(err) = std::fs::create_dir_all(parent) {
+        report.push(format!("无法创建 {}：{err}", parent.display()));
+        return false;
+    }
+    let moved = std::fs::rename(source, target).or_else(|_| {
+        std::fs::copy(source, target)?;
+        std::fs::remove_file(source)
+    });
+    match moved {
+        Ok(()) => {
+            report.push(format!("已迁入 {}", target.display()));
+            true
+        }
+        Err(err) => {
+            report.push(format!(
+                "迁移 {} 失败（保留旧文件）：{err}",
+                source.display()
+            ));
+            false
+        }
+    }
+}
+
+fn migrate_tree(source: &Path, target: &Path, report: &mut Vec<String>) -> std::io::Result<()> {
+    if let Err(err) = std::fs::create_dir_all(target) {
+        report.push(format!("无法创建 {}：{err}", target.display()));
+        return Err(err);
+    }
+    for entry in std::fs::read_dir(source)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            let _ = migrate_tree(&from, &to, report);
+        } else if kind.is_file() {
+            let _ = migrate_file(&from, &to, report);
+        }
+    }
+    remove_empty_dirs(source);
+    Ok(())
+}
+
+fn remove_empty_dirs(dir: &Path) {
+    if dir.is_dir() && std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none()) {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 /// 清理失败路径留下的临时/备份文件；删不掉只记 debug，不覆盖原始错误。
@@ -1908,6 +2033,89 @@ min_score = -inf
             "默认目录应当是可预期的：{}",
             dir.display()
         );
+    }
+
+    #[test]
+    fn installed_directory_migration_moves_legacy_config_logs_history_and_screenshots() {
+        let root = std::env::temp_dir().join(format!(
+            "cuter-install-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let target = root.join("install");
+        let legacy_config = root.join("roaming").join("Cuter");
+        let legacy_local = root.join("local").join("Cuter");
+        let legacy_pictures = root.join("pictures").join("Cuter");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(legacy_config.join("logs")).unwrap();
+        std::fs::create_dir_all(legacy_local.join("history").join("images")).unwrap();
+        std::fs::create_dir_all(&legacy_pictures).unwrap();
+        std::fs::write(target.join(INSTALLED_MARKER), b"").unwrap();
+        std::fs::write(legacy_config.join("config.toml"), "old-config").unwrap();
+        std::fs::write(legacy_config.join("logs").join("cuter.log"), "old-log").unwrap();
+        std::fs::write(legacy_local.join("history").join("index.toml"), "old-index").unwrap();
+        std::fs::write(
+            legacy_local.join("history").join("images").join("1.png"),
+            vec![1u8; 8],
+        )
+        .unwrap();
+        std::fs::write(legacy_pictures.join("shot.png"), vec![2u8; 8]).unwrap();
+        assert_eq!(portable_root(&target).as_deref(), Some(target.as_path()));
+
+        let report = migrate_legacy_install_data_between(
+            &target,
+            Some(&legacy_config),
+            Some(&legacy_local),
+            Some(&legacy_pictures),
+        );
+
+        assert!(!report.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(target.join("config.toml")).unwrap(),
+            "old-config"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("logs").join("cuter.log")).unwrap(),
+            "old-log"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("data").join("history").join("index.toml"))
+                .unwrap(),
+            "old-index"
+        );
+        assert_eq!(
+            std::fs::read(
+                target
+                    .join("data")
+                    .join("history")
+                    .join("images")
+                    .join("1.png")
+            )
+            .unwrap(),
+            vec![1u8; 8]
+        );
+        assert_eq!(
+            std::fs::read(target.join("Screenshots").join("shot.png")).unwrap(),
+            vec![2u8; 8]
+        );
+        assert!(!legacy_config.join("config.toml").exists());
+        assert!(!legacy_config.join("logs").join("cuter.log").exists());
+        assert!(!legacy_local.join("history").exists());
+        assert!(!legacy_pictures.exists());
+
+        // 已存在的目标不覆盖，重复迁移是安全的。
+        std::fs::create_dir_all(&legacy_config).unwrap();
+        std::fs::write(legacy_config.join("config.toml"), "newer-legacy").unwrap();
+        let second = migrate_legacy_install_data_between(&target, Some(&legacy_config), None, None);
+        assert!(second.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(target.join("config.toml")).unwrap(),
+            "old-config"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 历史的旋钮：默认开着、上限被夹住、`limit = 0` 就是关闭。

@@ -22,6 +22,13 @@
 
 ## 最近几个版本
 
+### 0.1.96 GL上下文panic自动恢复托盘；安装版数据统一迁移到安装目录并可卸载清空
+
+- release改panic=unwind；main捕获winit重新抛出的panic并自动拉起--tray新实例（防循环env），不再0xc0000409硬崩无托盘；底层WGL错误仍记录/提示。
+- 安装版双标记使config/logs/data-history/Screenshots统一到安装目录；首启动迁移旧AppData/LocalHistory/Pictures；Inno卸载清理全部安装目录数据。
+- 本机已升级到D:\Program Files\Cuter 0.1.96（pid19124），15张历史/配置/日志/截图恢复统一目录，7热键及托盘正常；scratch卸载实测目录完全删除。
+- 505 passed/11 ignored；clippy/fmt通过；静态CRT导入表保持干净；便携自检PASS。
+
 ### 0.1.95 发布 exe 静态链接 MSVC CRT：用户无需 VC++ Redistributable/Rust/VS/SDK
 
 - 旧 release dumpbin 显示 VCRUNTIME140.dll + api-ms-win-crt-* 动态导入；新增 .cargo/config.toml 启用 +crt-static。

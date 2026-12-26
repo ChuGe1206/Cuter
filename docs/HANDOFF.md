@@ -6154,3 +6154,31 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   clippy -D warnings（静态 CRT）通过；便携包自检 PASS、per-user log untouched=True；打包脚本动态CRT门禁通过。
 
 ---
+
+## 120. 0.1.96：GL上下文panic自动恢复托盘 + 安装版数据统一/迁移/卸载清理（2026-12-26）
+
+- **本地故障排查**：安装 D:\Program Files\Cuter\cuter.exe 0.1.95；日志 `%APPDATA%\Cuter\logs\cuter.log`。
+  16:56:38本地（08:56:38Z）pid920 panic at eframe glow_integration.rs:1037 `make_current(...).unwrap()`，WGL err raw_code0；
+  16:56:47 Windows Application Error BEX64 0xc0000409 pid920。之后pid17788启动时热键7个/托盘成功，但后来热键窗口消失；
+  外部RegisterHotKey探测可成功（旧进程不再持有热键），进程存活但窗口隐藏；已结束旧进程并重启 pid23792，Alt+C 实测遮罩出现，Esc取消。
+- **panic恢复**：Cargo profile.release/release-small panic=unwind；logging PANIC_OCCURRED/had_panic；main catch_unwind包dispatch；
+  winit 0.30.13 runner catch_unwind 后在 event_loop resume_unwind，main捕获后spawn current_exe --tray + env CUTER_PANIC_RESTARTED=1。
+  Panic hook先记录ERROR并提示；用户点掉后自动恢复托盘/热键。**没有消除eframe/glutin的WGL make_current底层故障，只消除0xc0000409硬崩并自动恢复**。
+  自动恢复路径未在真实WGL故障上再触发；依赖winit源码的catch/resume路径、编译及清理逻辑。
+- **安装目录数据统一**：config.rs 加 INSTALLED_MARKER="cuter.installed"；portable_root 接受 portable/installed 任一标记。
+  migrate_legacy_install_data 在 main 的 init_logging 之前运行，仅 installed 标记触发；迁 config.toml、logs、LocalAppData history→data/history、
+  Pictures\Cuter→Screenshots；不覆盖已存在目标，失败保留旧文件；跨盘rename失败copy+remove；空目录清理；新增单测。
+  安装版数据位置：D:\Program Files\Cuter\config.toml、logs\cuter.log、data\history、Screenshots。
+- **Inno**：build_installer payload写cuter.portable+cuter.installed；cuter.iss [Files]含两标记；[Dirs] {app} users-modify；
+  [UninstallDelete] config.toml/config.toml.*/两markers/logs/data/Screenshots/{app}空目录；卸载确认文案改为删除安装目录数据；
+  build_installer生成的README说明安装版布局、自动迁移、卸载清理和自定义外部目录例外。
+- **本机升级实测**：先备份到 `%TEMP%\Cuter-legacy-data-backup-20261226-221349`；安装0.1.96到 D:\Program Files\Cuter，
+  恢复备份到统一布局（安装路径引号事故中间卸载后已用备份完整恢复，15张历史原图，config hash一致）；启动 pid19124 version0.1.96，
+  日志落到安装目录，热键7个/tray mint/通知成功，hotkey probe err1409证明持有；`%APPDATA%\Cuter`、`%LOCALAPPDATA%\Cuter\history`、`%Pictures%\Cuter` 均不存在。
+  scratch目录静默安装→创建 dummy config/logs/data/Screenshots→真实unins000.exe /VERYSILENT：exit0，scratch目录完全消失。
+- 验证：**505 passed / 0 failed / 11 ignored**（app97/core218/UI183/集成7/doctest1）；clippy -D warnings；fmt；
+  dumpbin仍无VCRUNTIME/MSVCP/UCRT；便携自检PASS。release exe 11,287,040；zip 5,061,671 SHA
+  `A83EAB5A3CFC22E8D638FFBDCFE435AE28B5A98907DF52A6842312936BBF395A`；setup 5,790,972 SHA
+  `B3C96154B8AB8F283D49545D6E816F98AB13E91C0DDDD4F90084021496ED9E1F`（BUG-AUDIT 4.29）。
+
+---

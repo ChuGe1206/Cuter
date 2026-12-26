@@ -734,6 +734,23 @@
   无 VCRUNTIME/MSVCP/UCRT API-set 动态导入；安装包与便携 zip 均带同一静态 CRT exe。打包脚本增加扫描动态 CRT 导入门禁；README 区分构建/运行要求。
 - **状态**：已修复（0.1.95；dumpbin与静态构建/测试/便携自检验证；未在全新无运行库VM实装）。
 
+### CUTER-065 · eframe/glow WGL make_current 失败触发 0xc0000409 硬崩，托盘热键全失 · P0
+
+- **来源**：本地0.1.95在16:56:38 panic（glow_integration.rs:1037 make_current unwrap，操作成功完成 os error0），16:56:47事件日志BEX64 0xc0000409 pid920；之后旧pid17788托盘/热键丢失但仍存活。
+- **修复**：profile.release/release-small改panic=unwind；panic hook置位；main catch_unwind包dispatch，捕获winit重新抛出的panic后自动spawn
+  `--tray`干净实例（CUTER_PANIC_RESTARTED=1防循环）。不再硬崩无托盘；底层WGL失败仍写日志/提示后自动恢复。
+- **验证**：505 tests/clippy通过；winit runner catch/resume源码已核对；未在真实WGL故障上复现自动重启（避免人为破坏桌面）。
+- **状态**：已处理（0.1.96；崩溃降级+自动恢复，非根除eframe/WGL失败）。
+
+### CUTER-066 · 安装版配置/日志/历史/截图分散在 AppData/LocalAppData/Pictures，卸载无法统一清理 · P1
+
+- **来源**：用户安装在 D 盘，但数据到处放，难找且卸载不干净；要求统一到安装位置。
+- **修复**：安装版双标记cuter.portable+cuter.installed→config/logs/data-history/Screenshots均在安装目录；启动最早期从旧三处迁移
+  （不覆盖目标/失败保留/单测）；Inno卸载清理config及备份/标记/logs/data/Screenshots/空安装目录；README/确认页同步。
+- **本机实测**：升级到D:\Program Files\Cuter 0.1.96 pid19124，15张历史+config+logs+Screenshots统一；旧三处消失；热键7/tray正常；
+  scratch真实unins000.exe /VERYSILENT exit0且目录完全删除。
+- **状态**：已修复（0.1.96；本机升级+scratch卸载实测）。
+
 ## 3. 全量问题台账（按模块）
 
 > 本表包含 P1-P3 的已确认问题；未列入的纯风格、不可达的极端位数溢出不作为本轮产品缺陷。
@@ -865,11 +882,11 @@
 | GATE-115 | P3 | `tools/probe/run_all.ps1`；`docs/MAINTAINER.md` 12、15、83、160-161 | 维护手册门禁步骤漏 docs references；-WithProbes 只跑 Quick 26/32，不是全部；Drag 实为等250ms→按下→200ms→重锚→120ms→12步，不是“MoveTo后150ms”；leak_probe 默认60轮不是120；Quick 实际包含 idle_trim_probe；全 SKIP 退出0标 RESULT PASS 但表格单列 SKIP | 更新操作文档数字，run_all 结论明确 SKIP 不算通过（探针脚本按用户规则不改行为但要清晰）；不要引用不存在临时探针数字当可复现 | 已修复 |
 | GATE-116 | P3 | `docs/config-audit.md` 112、`docs/MAINTAINER.md` 137 等 | 多处数字/证据过期：config-audit 说 Quick 20个实际26；文档引用的 target/tmp 一次性测量脚本已不存在；README 写8.6MB而当前zip/exe字节数略有变化；全量文档多处“已全绿”与实际门禁 fail-open 冲突 | 统一数字来源/日期/版本；本轮验证结果以新门禁日志和 docs/BUG-AUDIT.md 为准 | 已修复 |
 
-## 4. 修复验收记录（截至 0.1.95）
+## 4. 修复验收记录（截至 0.1.96）
 
 ### 4.1 台账结果
 
-截至 0.1.95 共 **161 项**：**已修复 151 项**、**待后续 10 项**，无部分修复项。
+截至 0.1.96 共 **163 项**：**已修复 153 项**、**待后续 10 项**，无部分修复项。
 0.1.71 第一轮已修复 73 项；0.1.72 第二轮累计到 99 项；0.1.73 第三轮再修复 8 项（含补齐两项部分修复）；
 0.1.74 根据用户 0.1.73 实机截图新增并修复 CUTER-021～025 五项界面/焦点回归；
 0.1.75 针对用户反馈“托盘 hover 仍延迟 2–3 秒”新增并修复 CUTER-026（首帧 velocity=0 + 子视口未点名重绘）；
@@ -1430,3 +1447,21 @@ OCR长文本单气泡与鼠标重选体验待用户实机确认；鼠标重选�
 | release | `target/release/cuter.exe` 9,327,616 字节，FileVersion 0.1.95，静态 CRT |
 | 便携包 | `dist/cuter-0.1.95-portable-x64.zip` 4,523,154 字节（SHA-256 `1A05515FBBD9CF43569694C7B45ADF485D040D024FED80A04E29C52E46D111E6`），自检 PASS |
 | 安装包 | `dist/cuter-0.1.95-x64-setup.exe` 5,463,900 字节（SHA-256 `D9C2FCBCB5D792A487EDB5F9E81494EA080B1510EED48EA0C6EA46FE0C4928B6`），FileVersion 0.1.95 |
+
+### 4.29 0.1.96：WGL上下文panic自动恢复托盘；安装版数据统一到安装目录并清理卸载
+
+- 见 CUTER-065/066、`CHANGELOG.md` 0.1.96、`HANDOFF.md` §120。
+- panic恢复：release panic=unwind，main捕获winit重新抛出panic后自动spawn --tray（防循环env）。底层WGL故障仍记录/提示；自动重启未真实复现。
+- 数据统一：安装版双标记→config/logs/data-history/Screenshots在安装目录；启动最早期迁移旧AppData/LocalHistory/Pictures；Inno卸载清理。
+- 本机实测升级D:\Program Files\Cuter 0.1.96 pid19124；备份恢复15张历史原图+config+logs+Screenshots到统一目录；热键7/tray正常；
+  旧三处数据目录不存在；scratch实装→真实unins000.exe /VERYSILENT→exit0、目录完全删除。
+- 验证：**505 passed / 0 failed / 11 ignored**（app97/core218/UI183/集成7/doctest1）；clippy -D warnings；fmt；
+  dumpbin仅Windows系统DLL；便携自检PASS。README/包内README同步安装版布局与卸载语义。
+
+| 项目 | 结果 |
+|---|---|
+| release | `target/release/cuter.exe` 11,287,040 字节，FileVersion 0.1.96，静态 CRT + panic=unwind |
+| 便携包 | `dist/cuter-0.1.96-portable-x64.zip` 5,061,671 字节（SHA-256 `A83EAB5A3CFC22E8D638FFBDCFE435AE28B5A98907DF52A6842312936BBF395A`），自检 PASS |
+| 安装包 | `dist/cuter-0.1.96-x64-setup.exe` 5,790,972 字节（SHA-256 `B3C96154B8AB8F283D49545D6E816F98AB13E91C0DDDD4F90084021496ED9E1F`），FileVersion 0.1.96 |
+
+本机已升级到统一目录布局；底部WGL错误由自动恢复处理而非根除。文档引用检查脚本本轮运行异常耗时未完成最终全量检查。

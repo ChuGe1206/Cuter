@@ -57,6 +57,8 @@ $payload = Join-Path $dist 'installer-payload'
 Remove-Item $payload -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $payload | Out-Null
 Copy-Item $exe (Join-Path $payload 'cuter.exe') -Force
+New-Item -ItemType File -Force -Path (Join-Path $payload 'cuter.portable') | Out-Null
+New-Item -ItemType File -Force -Path (Join-Path $payload 'cuter.installed') | Out-Null
 
 $version = (Get-Item $exe).VersionInfo.FileVersion
 if (-not $version) { throw 'the exe has no version resource - check crates/cuter-app/build.rs' }
@@ -71,12 +73,18 @@ How to use
   The program stays in the notification area; right-click the tray icon for the menu.
 
 Where things live
-  program      %LOCALAPPDATA%\Programs\Cuter
-  settings     %APPDATA%\Cuter\config.toml
-  logs         %APPDATA%\Cuter\logs\cuter.log   (rotated: 3 files, 2 MB each)
-  screenshots  %USERPROFILE%\Pictures\Cuter     (changeable in Settings)
+  Everything lives in the installation folder chosen in the installer:
+  cuter.exe, cuter.portable, cuter.installed
+  config.toml                 your settings
+  logs\cuter.log              log file (rotated, 3 files, 2 MB each)
+  data\history\               screenshot history
+  Screenshots\                default save folder (changeable in Settings)
 
-Uninstalling keeps your settings, logs and screenshots.
+On upgrade, old data in %APPDATA%\Cuter, %LOCALAPPDATA%\Cuter\history and
+%USERPROFILE%\Pictures\Cuter is automatically moved into this folder.
+Uninstalling removes the program and the data in this folder (settings, logs,
+history and default screenshots). Files saved to a custom folder outside it
+are left alone.
   Settings - General has a "start with Windows" switch; the installer can set it too.
   Use "Settings - Diagnostics" to open the config or log folder.
 

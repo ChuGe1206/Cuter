@@ -97,7 +97,7 @@ cuter --tray                     # 启动并驻留托盘
 | 形式 | 文件 | 说明 |
 |---|---|---|
 | 便携版 | `cuter-<版本>-portable-x64.zip` | 解压即用，配置、日志、截图历史都在 exe 旁边，不写系统目录 |
-| 安装版 | `cuter-<版本>-x64-setup.exe` | 装到 `%LOCALAPPDATA%\Programs\Cuter`，不需要管理员权限，卸载时保留配置与历史 |
+| 安装版 | `cuter-<版本>-x64-setup.exe` | 默认装到 `%LOCALAPPDATA%\Programs\Cuter`（可改到 D 盘等），配置、日志、历史、默认截图都在安装目录；卸载连同这些数据一起清理 |
 
 程序未做代码签名，首次运行 Windows 会提示「未知发布者」。介意的话使用便携版，并把解压目录加入 Defender 排除项。
 
@@ -126,9 +126,11 @@ cuter --tray                     # 启动并驻留托盘
 | 模式 | 配置文件 | 日志 | 截图历史 |
 |---|---|---|---|
 | 便携版 | `config.toml`（exe 旁边） | `logs\cuter.log` | `data\history\` |
-| 安装版 | `%APPDATA%\Cuter\config.toml` | `%APPDATA%\Cuter\logs\cuter.log` | `%LOCALAPPDATA%\Cuter\history\` |
+| 安装版 | `<安装目录>\config.toml` | `<安装目录>\logs\cuter.log` | `<安装目录>\data\history\` |
 
 便携模式通过 exe 旁边的空文件 `cuter.portable` 触发。配置文件损坏时程序会备份原文件（带时间戳）并回退默认值，状态栏会提示备份位置。
+
+安装版（0.1.96 起）在安装目录同时放 `cuter.portable` 与 `cuter.installed` 标记：配置、日志、历史和默认截图（`<安装目录>\Screenshots`）统一放在安装目录。升级首次启动会自动把旧版分散在 `%APPDATA%\Cuter`、`%LOCALAPPDATA%\Cuter\history`、`%USERPROFILE%\Pictures\Cuter` 的数据迁入；卸载会删除安装目录里的程序与这些数据（保存到其他自定义目录的图片除外）。
 
 设置 → 诊断可以查看捕获后端、启动耗时、显示器信息，并提供打开配置目录与日志目录的入口。
 
@@ -175,7 +177,7 @@ cargo run -p cuter-app --example dump_icon -- crates/cuter-app/assets/cuter.ico
 截图类软件的很多行为单元测试证明不了：像素内容是否正确、遮罩里会不会混进自己的窗口、托盘按 `Esc` 是否关闭、贴图拖进资源管理器对方能否收到。因此项目提供一组真实操作桌面的探针：开窗口、发按键、抓屏幕，对着像素和日志断言。
 
 ```shell
-cargo test --workspace                             # 504 个默认测试通过（另有 11 个 ignored，需要桌面、外网或模态框）
+cargo test --workspace                             # 505 个默认测试通过（另有 11 个 ignored，需要桌面、外网或模态框）
 powershell -File .\tools\probe\run_all.ps1         # 32 个桌面探针，约 25 分钟
 powershell -File .\tools\probe\run_all.ps1 -Quick  # 26 个快速探针，约 5 分钟
 powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单测 + i18n + 文档引用 + release 构建
@@ -183,16 +185,16 @@ powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单
 
 探针退出码：`0` 通过，`1` 失败，`2` 环境不允许运行（例如键盘被其他程序占用）。跳过不等于通过，`run_all.ps1` 会单独列出。
 
-### 0.1.95 验收快照（2026-12-24）
+### 0.1.96 验收快照（2026-12-26）
 
-- `cargo test --workspace`：**504 passed / 0 failed / 11 ignored**（Windows x64 MSVC 目标；
+- `cargo test --workspace`：**505 passed / 0 failed / 11 ignored**（Windows x64 MSVC 目标；
   ignored 是需要交互桌面、模态另存为对话框、外网或真实 Paddle 服务的既有测试，**不算通过**）。
 - `cargo clippy --workspace --all-targets -- -D warnings`：exit 0；`cargo build --release` 成功，
-  `target/release/cuter.exe` 为 **9,327,616 字节**，FileVersion **0.1.95**（静态 CRT）。
-  同版便携包 `dist/cuter-0.1.95-portable-x64.zip` 为 **4,523,154 字节**，
-  其解压自运行/日志隔离自检 PASS；安装包 `dist/cuter-0.1.95-x64-setup.exe` 约 5.21 MB，**没有**把安装包探针算作已跑。
-- `dumpbin /dependents` 确认 0.1.95 只导入 Windows 系统 DLL，不再依赖 VCRUNTIME140/MSVCP140/UCRT API-set 动态运行库。
-- i18n 为 keys 491 / entries 508 / MISSING 0；文档引用检查 24 个 Markdown 文件、HANDOFF 119 个
+  `target/release/cuter.exe` 为 **11,287,040 字节**，FileVersion **0.1.96**（静态 CRT、panic=unwind）。
+  同版便携包 `dist/cuter-0.1.96-portable-x64.zip` 为 **5,061,671 字节**，
+  其解压自运行/日志隔离自检 PASS；安装包 `dist/cuter-0.1.96-x64-setup.exe` 为 **5,790,972 字节**，**没有**把安装包探针算作已跑。
+- `dumpbin /dependents` 确认 0.1.96 仍只导入 Windows 系统 DLL，无 VCRUNTIME140/MSVCP140/UCRT API-set 动态运行库。
+- i18n 为 keys 491 / entries 508 / MISSING 0；HANDOFF 120 个（本轮文档检查脚本耗时异常，未完成最终全量引用检查）
   唯一小节；配置审计 exit 0；34 个探针脚本纯 ASCII 无 BOM。
 - **32 个探针 / Quick 26 个是当前套件的发现数量**，不是“全部通过”的数字。本次验证只跑无头
   单测、clippy、构建及便携包自检，**未批量运行桌面探针**，也未执行 11 个 ignored 测试；
@@ -202,7 +204,7 @@ powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单
 ## 性能
 
 以下数字是 **0.1.54 发出包在开发机（1080p、125% 缩放、单显示器）上的重测记录，0.1.55
-写回本表**（见 `docs/HANDOFF.md` 第 76 节），**不是 0.1.70 至 0.1.95 的重新实测，也不是后续版本的
+写回本表**（见 `docs/HANDOFF.md` 第 76 节），**不是 0.1.70 至 0.1.96 的重新实测，也不是后续版本的
 性能保证**。0.1.56 起增加了闲置工作集回收，0.1.62 调整了待命心跳，0.1.66 起字体装有后
 不再卸载，因此内存、空闲占用和启动耗时都可能与下表不同；复测请对当前包重新运行下面两条
 命令并记录版本、后端与采样次数。
@@ -219,7 +221,7 @@ powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单
 “8.6 MB”也是上述 0.1.54 包的旧值，后续包请以 `dist\` 实际产物为准。换机器会有差异，也会
 随版本变化。复现命令见 `tools/probe/perf_probe.ps1` 与 `tools/probe/latency_probe.ps1`。
 
-0.1.95 只核实了**构建产物大小与版本资源**（见上面的验收快照），**没有重测**表里的冷启动、`--full` 延迟或待命内存；不要把这些体积数字当作
+0.1.96 只核实了**构建产物大小与版本资源**（见上面的验收快照），**没有重测**表里的冷启动、`--full` 延迟或待命内存；不要把这些体积数字当作
 性能复测，等待真机测量的项目仍保持“历史记录”口径。
 
 ## 已知限制

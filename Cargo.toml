@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.95"
+version = "0.1.96"
 edition = "2024"
 rust-version = "1.95"
 license-file = "LICENSE"
@@ -123,7 +123,7 @@ version = "0.3"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+  panic = "unwind"
 strip = "symbols"
 incremental = false
 overflow-checks = false
@@ -132,7 +132,7 @@ overflow-checks = false
 [profile.release-small]
 inherits = "release"
 opt-level = "s"
-panic = "abort"
+  panic = "unwind"
 
 # 依赖永远按最高优化编译，保证 egui / image 等第三方代码不拖慢速度
 [profile.dev.package."*"]

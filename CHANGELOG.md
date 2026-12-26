@@ -7,6 +7,36 @@
 
 ---
 
+## 0.1.96 · 2026-12-26
+
+### GL 上下文失败不再 0xc0000409 硬崩：panic=unwind + 捕获后自动重启托盘
+
+- 本地0.1.95在16:56:38发生 eframe/glow `glow_integration.rs:1037` 的 `make_current(...).unwrap()` panic（WGL错误码0 "操作成功完成"），
+  因为 release `panic="abort"` 触发 `0xc0000409` BEX64（事件日志pid920），托盘与热键随进程消失。这是 eframe WGL 切换上下文的底层故障，
+  不能靠业务代码让 `wglMakeCurrent` 永不失败；本轮改为把故障从“直接硬崩”变成“有日志、可恢复”。
+- release / release-small 改 `panic="unwind"`；panic hook 记录 `PANIC_OCCURRED`；main 用 `catch_unwind` 包住 dispatch。
+  winit 会把事件回调 panic 重新抛给 main，被捕获后记录“界面线程因内部错误退出；准备自动重启托盘进程”，自动spawn
+  `cuter.exe --tray`（带 `CUTER_PANIC_RESTARTED=1` 防止循环），旧 process 退出时单实例守卫已释放。
+- 说明：仍会先弹出 panic 提示框并写 ERROR 日志；用户点掉后自动回到托盘，Alt+C 重新可用。没有声称消除 eframe/WGL 底层错误。
+
+### 安装版数据统一到安装目录；升级迁移；卸载清干净
+
+- 安装版负载新增 `cuter.portable` 与 `cuter.installed` 标记（`INSTALLED_MARKER`）。`portable_root` 识别二者，
+  因此安装版（包括装到 D:\Program Files\Cuter）配置=安装目录\config.toml、日志=安装目录\logs、历史=安装目录\data\history、
+  默认截图=安装目录\Screenshots。只有 `cuter.installed` 存在才迁移旧数据，手动便携 zip 不受影响。
+- 启动最早期（init_logging之前）调用 `migrate_legacy_install_data`：将旧 `%APPDATA%\Cuter\config.toml+logs`、
+  `%LOCALAPPDATA%\Cuter\history`、`%USERPROFILE%\Pictures\Cuter` 迁入安装目录；不覆盖已存在目标，失败保留旧文件不阻塞。
+  新增迁移单测（配置/日志/历史/截图、源目录清空、重复迁移不覆盖）。
+- Inno：payload写入两标记并[Files]安装；[Dirs] `{app}` users-modify（管理员安装允许普通用户写数据）；
+  [UninstallDelete] 清理 config.toml/备份/两标记/logs/data/Screenshots 与空安装目录；确认文案与 README 改为“卸载删除安装目录里的数据”。
+- 本机实测升级：已备份旧数据到 `%TEMP%\Cuter-legacy-data-backup-20261226-221349`；升级安装到 D:\Program Files\Cuter，
+  手工恢复备份后统一目录含15张历史原图+缩略图、config、日志、Screenshots；启动0.1.96 pid19124，7热键/tray/日志全部落到安装目录；
+  旧 `%APPDATA%\Cuter`、`%LOCALAPPDATA%\Cuter\history`、`%Pictures%\Cuter` 已不存在。
+  临时目录 scratch 实装后用真实unins000.exe /VERYSILENT卸载：exit0，目录完全删除（markers/config/logs/data/Screenshots全部清理）。
+- 验证：**505 passed / 0 failed / 11 ignored**（app97、core218、UI183、集成7、doctest1）；clippy -D warnings通过；
+  dumpbin无VCRUNTIME/MSVCP/UCRT动态依赖；便携自检PASS。release exe 11,287,040；zip 5,061,671；setup 5,790,972（SHA见BUG-AUDIT 4.29）。
+  panic自动重启路径未在真实WGL故障上复现，仅由winit panic传播/catch编译与代码路径保证；如实记录。
+
 ## 0.1.95 · 2026-12-24
 
 ### 修复发布 exe 依赖 VC++ 运行库：静态链接 MSVC CRT，干净 Windows 无需 Rust/VS/SDK

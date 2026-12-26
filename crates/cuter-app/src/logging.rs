@@ -37,6 +37,7 @@ const KEEP_FILES: u32 = 3;
 static LOG_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
 /// 是否允许在 panic 时弹窗（只在 GUI 路径下打开；CLI 路径靠 stderr）。
 static PANIC_DIALOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PANIC_OCCURRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 日志目录：`%APPDATA%\Cuter\logs`。
 #[must_use]
@@ -100,6 +101,7 @@ pub fn enable_panic_dialog() {
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        PANIC_OCCURRED.store(true, std::sync::atomic::Ordering::Relaxed);
         let where_ = info
             .location()
             .map(|l| format!("{}:{}", l.file(), l.line()))
@@ -124,6 +126,12 @@ pub fn install_panic_hook() {
         }
         previous(info);
     }));
+}
+
+/// 本进程是否记录过 panic。主线程被 winit 重新抛出的 panic 捕获后，据此自动拉起托盘实例。
+#[must_use]
+pub fn had_panic() -> bool {
+    PANIC_OCCURRED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 日志文件路径（`init` 之后可用）。

@@ -894,7 +894,12 @@ fn main() -> ExitCode {
     // 必须排在 `setup_console_utf8` 之前——控制台一旦被释放，改代码页就没有意义了。
     detach_orphan_console();
     setup_console_utf8();
+    // 安装版的数据全部跟着 exe 走：在日志系统打开旧日志之前先把旧 AppData/Pictures 数据搬进来。
+    let migration = cuter_core::config::migrate_legacy_install_data();
     init_logging();
+    for item in &migration {
+        log::info!("安装目录数据迁移：{item}");
+    }
 
     let cli = match parse_args(std::env::args().skip(1)) {
         Ok(cli) => cli,
@@ -923,7 +928,29 @@ fn main() -> ExitCode {
         panic!("Cuter 自检：这是一次故意的 panic（用 --self-test-panic 触发）");
     }
 
-    dispatch(cli)
+    // release 使用 panic=unwind：eframe/glow 的 WGL make_current 失败会从 winit 重新抛出 panic。
+    // 捕获它并自动拉起一个干净托盘实例，避免 0xc0000409 硬崩后什么都不剩（或留下半死进程）。
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(cli))) {
+        Ok(code) => code,
+        Err(_) => {
+            log::error!("界面线程因内部错误退出；准备自动重启托盘进程");
+            log::logger().flush();
+            if logging::had_panic()
+                && std::env::var_os("CUTER_PANIC_RESTARTED").is_none()
+                && let Ok(exe) = std::env::current_exe()
+            {
+                match std::process::Command::new(exe)
+                    .arg("--tray")
+                    .env("CUTER_PANIC_RESTARTED", "1")
+                    .spawn()
+                {
+                    Ok(child) => log::info!("已自动重启托盘进程 pid={}", child.id()),
+                    Err(err) => log::error!("自动重启失败：{err}"),
+                }
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// 按命令行参数选择无界面运维操作、无界面捕获或 GUI 启动。

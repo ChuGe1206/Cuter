@@ -10,11 +10,12 @@
 ;
 ; * **按用户安装**（`{localappdata}\Programs\Cuter`，`PrivilegesRequired=lowest`）：
 ;   截图工具没有理由要管理员权限；需要装到 Program Files 的用户可以在向导里选。
-; * **不带 `cuter.portable` 标记**：安装版就该用 `%APPDATA%\Cuter`，便携标记只属于 zip 版。
+; * **安装版也把数据收在安装目录**：负载写入 `cuter.portable` 与 `cuter.installed` 标记，
+;   配置/日志/历史/默认截图统一在 {app}；首次启动自动把旧 AppData/Pictures 数据迁入。
 ; * **自启不是直接写注册表**，而是调用程序自己的 `--enable-autostart`：
 ;   自启是"配置 + 注册表"两处状态，必须由同一个作用点写，否则第一次启动就会被对账改回去。
-; * **卸载保留用户配置**（配置文件根本不在安装目录里，Inno 也不会去动 `%APPDATA%`），
-;   并在确认页把这件事说清楚。
+; * **卸载清理安装目录里的数据**（config/logs/data/Screenshots），并在确认页说明；
+;   用户自定义到外部目录的保存路径不擅自删除。
 
 #ifndef PayloadDir
   #error 请通过 /DPayloadDir=<目录> 指定负载目录（用 tools\package\build_installer.ps1）
@@ -88,6 +89,12 @@ Name: "autostart"; Description: "{cm:AutoStartTask}"; GroupDescription: "{cm:Add
 [Files]
 Source: "{#PayloadDir}\cuter.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
+Source: "{#PayloadDir}\cuter.portable"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PayloadDir}\cuter.installed"; DestDir: "{app}"; Flags: ignoreversion
+
+[Dirs]
+; 管理员安装到受保护的 Program Files 时，也让普通用户能写同目录的数据。
+Name: "{app}"; Permissions: users-modify
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
@@ -107,10 +114,17 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait po
 Filename: "{app}\{#AppExeName}"; Parameters: "--disable-autostart"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "DisableAutostart"
 
 [UninstallDelete]
-; 只删安装目录里我们自己生成的东西；用户配置在 %APPDATA% 里，不碰。
+; 安装版数据统一在 {app}；卸载时连同设置、日志、历史、默认截图一起清理。
+Type: files; Name: "{app}\config.toml"
+Type: files; Name: "{app}\config.toml.*"
+Type: files; Name: "{app}\cuter.portable"
+Type: files; Name: "{app}\cuter.installed"
 Type: filesandordirs; Name: "{app}\logs"
+Type: filesandordirs; Name: "{app}\data"
+Type: filesandordirs; Name: "{app}\Screenshots"
+Type: dirifempty; Name: "{app}"
 
 [Messages]
-chinese.ConfirmUninstall=确定要卸载 %1 吗？%n%n程序文件会被删除；你的设置、日志与截图会保留在 %APPDATA%\Cuter。
-chinese.FinishedLabel=%n%n{cm:InstalledAs}%n%n%1%n%n{cm:KeepSettingsHint}
+chinese.ConfirmUninstall=确定要卸载 %1 吗？%n%n程序以及安装目录里的设置、日志、历史和默认截图都会被删除。保存到其他自定义目录的图片不会删除。
+chinese.FinishedLabel=%n%n{cm:InstalledAs}%n%n%1%n%n程序与安装目录里的数据已卸载。
 chinese.FinishedLabelNoIcons=%n%n{cm:InstalledAs}%n%n%1%n%n{cm:KeepSettingsHint}
