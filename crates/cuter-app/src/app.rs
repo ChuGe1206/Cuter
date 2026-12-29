@@ -9163,9 +9163,10 @@ impl CuterApp {
 
     /// 按"是否还有事在做"安排下一帧心跳，并处理退出命令。
     ///
-    /// 待命时也必须保留一个慢心跳：eframe 对不可见窗口的重绘靠"有 pending 请求"
-    /// 排队，完全停掉会让热键唤醒也换不来一次 pass，贴图/滚动面板就不会落地。
-    /// 空转时从 1 s 起步逐帧翻倍、4 s 封顶；有活时用快速档，避免常驻空转烧 GPU。
+    /// 纯托盘待命时**不排任何定时帧**：热键/托盘事件通过 `UiWake::wake` 的
+    /// `request_repaint + PostMessage(WM_PAINT)` 主动叫醒事件循环，不需要每秒空转一次
+    /// GPU。这参考 sniplite：只为正在进行的任务设置定时器，空闲时完全事件驱动。
+    /// 有贴图/OCR/历史/滚动面板或待处理命令时仍保留 120ms 心跳，保证延迟视口与动画落地。
     fn logic_request_next_frame(&mut self, ctx: &Context) {
         let keep_awake = self
             .keep_awake_until
@@ -9175,16 +9176,24 @@ impl CuterApp {
             // 命令刚处理完：用 post WM_PAINT 这条路把接下来几帧**顶上去**。
             self.wake.wake(ctx);
         }
-        let heartbeat = if busy {
+        if busy {
             self.idle_ticks = 0;
-            120
+            ctx.request_repaint_after(Duration::from_millis(120));
         } else {
-            // 待命：从 1 s 起步，每空转一帧翻一倍，到 4 s 封顶。
-            let step = self.idle_ticks.min(2);
-            self.idle_ticks = self.idle_ticks.saturating_add(1);
-            1000u64 << step
-        };
-        ctx.request_repaint_after(Duration::from_millis(heartbeat));
+            // 纯托盘待命：只等真实事件（托盘/热键/单实例/WM_PAINT）。没有定时器、没有重绘、
+            // 没有 GPU 提交；下一条事件由 UiWake::wake 或系统消息主动叫醒。
+            log::debug!("纯托盘待命帧（无定时心跳，ws_trimmed={}）", self.ws_trimmed);
+            self.idle_ticks = 0;
+            // 唯一例外：闲置满30秒时安排一次性的工作集收紧，把字体/启动痕迹还给系统；
+            // 收紧后 ws_trimmed=true，以后不再排任何定时帧。
+            if !self.ws_trimmed {
+                let since = *self.ws_idle_since.get_or_insert_with(Instant::now);
+                let remaining = Duration::from_secs(30)
+                    .saturating_sub(since.elapsed())
+                    .max(Duration::from_millis(500));
+                ctx.request_repaint_after(remaining);
+            }
+        }
 
         if self.quit {
             ctx.send_viewport_cmd(ViewportCommand::Close);

@@ -22,6 +22,13 @@
 
 ## 最近几个版本
 
+### 0.1.98 事件驱动待命：纯托盘空闲停止定时重绘/GPU；对照sniplite
+
+- 去掉1s→2s→4s空闲心跳与120ms待命心跳；纯托盘只等托盘/热键WM_PAINT事件，30秒一次性trim后不再排帧。
+- helper trim后WS0.89MB、低优先级、父进程轮询2s；本机release升级0.1.98：主WS4.4–4.6MB+helper0.89MB；GPU计数器8秒全0.00；热键唤醒实测正常。
+- sniplite原生Win32按需timer/PAINT；Cuter的eframe/静态CRT基线仍高于Snipaste2.6MB，带贴图/面板仍120ms活动心跳；未宣称持平。
+- 505 tests/clippy/fmt通过；便携自检PASS。
+
 ### 0.1.97 休眠唤醒保护：休眠前退出旧OpenGL进程，唤醒后守护进程重建托盘
 
 - 0.1.96日志证实休眠时WGL make_current panic，错误框阻塞到用户点确定才自动重启；0.1.97新增--power-helper电源守护：

@@ -7,6 +7,26 @@
 
 ---
 
+## 0.1.98 · 2026-12-29
+
+### 参考 sniplite 的事件驱动待命：纯托盘空闲不再定时重绘/占 GPU；电源守护收紧内存
+
+- **对比 sniplite 源码**：`win_main.c` 只为具体任务创建/销毁 timers（热键焦点、贴图排序、短时更新检查等），纯托盘驻留没有周期性
+  GL 重绘；截图编辑器/贴图用原生 Win32 窗口、按需 WM_PAINT/定时器（仅滚动/直播进行时），空闲时不提交 GPU。Cuter 的 eframe heartbeat
+  则无论有无任务都排队：busy 时120ms、空闲1s→2s→4s封顶，所以任务管理器CPU/GPU每1–2秒出现0.1%抖动。
+- **0.1.98修复** `logic_request_next_frame`：`is_logic_busy()` 为 true 才排120ms心跳；纯托盘待命**完全不排帧**，只靠
+  托盘/热键/单实例的 `UiWake::wake`（request_repaint + PostMessage WM_PAINT）事件唤醒。唯一例外：首次闲置满30秒排一次性的工作集收紧帧；
+  `ws_trimmed=true` 后不再排任何定时帧。保留调试日志“纯托盘待命帧（无定时心跳）”便于验证。
+- **电源守护优化**：helper 注册后调用 `trim_working_set` 把工作集收紧（实测 WS≈0.89MB，私有约1.68MB），SetPriorityClass BELOW_NORMAL；
+  父退出轮询500ms→2000ms减少唤醒。主进程保留0.1.97的休眠前退出/唤醒重建。
+- **实测**（debug+release）：
+  - 待命日志：trim后只剩一行待命帧，之后不再出现任何 update 帧；热键 Alt+C 在trim后仍成功弹出遮罩，Esc取消正常。
+  - GPU计数器 `\GPU Engine(*)\Utilization Percentage` 对主进程+helper连续8秒采样：**全部0.00**，非零采样数0。
+  - 本机 release 升级0.1.98后：主进程 WS≈4.4–4.6MB、helper WS≈0.89MB（升级前主进程任务管理器约11.7MB+helper0.9MB；收紧前主进程59MB→收紧后约4.4MB）。
+    未达 Snipaste 2.6MB：eframe/egui+静态CRT的常驻代码/堆基线高于原生 Win32 C++，且仍有约1MB独立电源守护；如实说明，不冒充持平。
+  - 限制：贴图/OCR/历史/滚动面板打开时 `is_logic_busy` 仍走120ms活动心跳（延迟视口要持续声明），不是空闲托盘场景；要做到带贴图也零GPU需把渲染改成 sniplite 式原生分层窗口，是更大架构改造。
+- 验证：**505 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt通过；便携自检PASS；release exe11,320,832；zip5,070,825；setup5,796,895。
+
 ## 0.1.97 · 2026-12-29
 
 ### 针对“长时间未动自动休眠→唤醒报错”的根因处理：休眠前退出旧 GL 进程，唤醒后重建

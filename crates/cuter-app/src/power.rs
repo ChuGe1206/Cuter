@@ -156,6 +156,15 @@ pub fn run_power_helper() -> ExitCode {
             }
             return ExitCode::from(1);
         }
+        // 守护进程长期后台驻留：收紧一次工作集并降低调度优先级，减少常驻内存与 CPU 抢占用。
+        let _ = crate::desktop::trim_working_set();
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Threading::{
+                BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+            };
+            let _ = unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
+        }
         log::info!("电源守护进程就绪，监视父进程 pid={parent_pid:?}");
         let mut suspended = false;
         let test_ms = std::env::var("CUTER_TEST_POWER_SUSPEND_AFTER_MS")
@@ -177,7 +186,7 @@ pub fn run_power_helper() -> ExitCode {
             match rx.recv_timeout(if test_ms.is_some() {
                 Duration::from_millis(50)
             } else {
-                Duration::from_millis(500)
+                Duration::from_millis(2000)
             }) {
                 Ok(PBT_APMSUSPEND) => {
                     suspended = true;

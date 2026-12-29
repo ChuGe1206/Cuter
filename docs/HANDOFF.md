@@ -6209,3 +6209,19 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   setup5,796,416 SHA `0FE006BBEBA8F956AFE9892C4C36B55C94BCD058D58E620155BBC27DBC092F07`（BUG-AUDIT 4.30）。
 
 ---
+
+## 122. 0.1.98：对照sniplite改事件驱动待命，纯托盘停掉GPU心跳（2026-12-29）
+
+- 用户任务管理器截图：Cuter主11.7MB+helper0.9MB，GPU 0.1%每1–2秒一次；Snipaste 2.6MB。读 sniplite win_main.c/toolbars：
+  原生Win32按需SetTimer/KillTimer（活动焦点、贴图排序、滚动/短时更新），纯托盘没有周期GL帧；Cuter eframe heartbeat相反。
+- Cuter `logic_request_next_frame`：原来busy时120ms，否则 idle_ticks 1s→2s→4s 永久心跳；改为 busy才排120ms；纯托盘待命不排帧，
+  靠 UiWake（request_repaint+PostMessage WM_PAINT）事件唤醒；只首次闲置满30s排一次性trim帧，ws_trimmed后无定时器。保留debug日志“纯托盘待命帧”。
+- helper：注册后trim_working_set，SetPriorityClass BELOW_NORMAL，父退出轮询500→2000ms。0.1.97休眠前退出/唤醒重建保留。
+- 实测：debug trim后无update帧；GPU计数器 `\GPU Engine(*)\Utilization Percentage` 主进程+helper连续8s采样全部0.00；trim后Alt+C热键仍弹出遮罩、Esc取消正常。
+  release升级D:\Program Files\Cuter 0.1.98：主WS4.4–4.6MB、helper0.89MB；日志30s trim“收紧前59MB”；升级前任务管理器主11.7+helper0.9。
+  未达Snipaste2.6MB（eframe/egui+静态CRT基线）；带贴图/OCR/历史/滚动面板仍120ms活动心跳，完全零GPU需原生分层窗口重写，未做。
+- 验证：505 passed/0 failed/11 ignored；clippy -D warnings、fmt通过；便携自检PASS；release exe11,320,832；zip5,070,825 SHA
+  `C7989E2624023B8946A4B4B0BD2DF82C7F1F2284520E80F3DF3CE38708C18C19`；setup5,796,895 SHA
+  `85E072F6DA23148FDA33F6A4DEBC2CA630C92CA00716D12B3DB94BDFE1F48154`（BUG-AUDIT 4.31）。
+
+---
