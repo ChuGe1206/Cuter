@@ -7,6 +7,30 @@
 
 ---
 
+## 0.1.97 · 2026-12-29
+
+### 针对“长时间未动自动休眠→唤醒报错”的根因处理：休眠前退出旧 GL 进程，唤醒后重建
+
+- **用户新触发条件 + 0.1.96 日志证据**：用户截图仍为同一个 eframe/glow `glow_integration.rs:1037 make_current(...).unwrap()`；
+  安装目录日志显示 2026-12-28T17:53:46Z（本地12-29 01:53）pid31336 已 panic，但 0.1.96 的 panic 对话框阻塞到本地11:15用户点确定后
+  才执行自动重启（03:15:08Z 记录“准备自动重启”、新pid31768）。也就是说0.1.96只是把“硬崩无托盘”变为“点掉错误后恢复”，
+  并没有阻止休眠唤醒触发 WGL 失败，用户仍会看到错误框。查 eframe 最新0.38.1 的 `change_gl_context` 仍对 make_current unwrap，升级框架不能解决。
+- **0.1.97 电源守护方案**（`crates/cuter-app/src/power.rs`，windows feature `Win32_System_Power`）：
+  - GUI单实例启动时预先拉起轻量 `cuter.exe --power-helper`（不走 eframe/GL，不建窗口，只注册电源通知并监视父进程）；
+  - 主进程 power-guard线程用 `PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK)` 接收电源事件；
+    收到 `PBT_APMSUSPEND`（4）后记录日志并**立即退出旧 OpenGL 进程**，不让失效的 WGL 上下文在休眠唤醒后继续 make_current；
+  - 守护进程收到休眠后保留；收到 `PBT_APMRESUMEAUTOMATIC`/`PBT_APMRESUMESUSPEND` 后,等待旧父进程退出最多2秒，再启动全新的 `--tray` 实例；
+    新实例启动自己的守护进程。旧实例正常退出时守护进程会在500ms轮询中发现父句柄有信号并自行退出，不留孤儿进程。
+  - 0.1.96 的 panic=unwind 捕获+点击后自动重启仍保留，作为非休眠因素导致 WGL 失败时的二级兜底（其他故障仍可能先提示后恢复）。
+- **实测**：
+  - 生命周期实测：debug实例 `--tray` 启动后确认父pid21008与子 `--power-helper` pid10280；强制结束父进程2秒后 `cuter_remaining=0`（守护自动退出）。
+  - 模拟休眠唤醒（隐藏环境 `CUTER_TEST_POWER_SUSPEND_AFTER_MS=1500` 仅测试用）：旧pid29072在电源事件后退出，守护pid32932拉起新pid29764，
+    新实例重新启动守护pid29312并注册7个热键，全程无 panic/ERROR；测试实例已清理。真实物理休眠未主动触发（避免中断桌面），需用户下一轮实际休眠唤醒确认。
+  - 本机已升级D:\Program Files\Cuter为0.1.97，pid13084 + 子守护pid30644运行中；日志确认“电源守护进程就绪”“已注册热键7个/tray mint”；
+    热键探测err1409；历史28张原图、配置、日志、Screenshots仍全在安装目录。
+- 验证：**505 passed / 0 failed / 11 ignored**（app97、core218、UI183、集成7、doctest1）；clippy -D warnings、fmt通过；便携自检PASS；
+  release/zip/setup 见 BUG-AUDIT 4.30。
+
 ## 0.1.96 · 2026-12-26
 
 ### GL 上下文失败不再 0xc0000409 硬崩：panic=unwind + 捕获后自动重启托盘

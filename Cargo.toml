@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.96"
+version = "0.1.97"
 edition = "2024"
 rust-version = "1.95"
 license-file = "LICENSE"
@@ -85,7 +85,9 @@ features = [
     # --- 贴图拖出到别的程序（OLE 拖放：`app/desktop.rs::drag_files`） ---
     # `DoDragDrop` / `IDropSource` / `OleInitialize` 在 Win32_System_Ole 下；
     # `IDataObject` 与 `SHCreateDataObject` 分别来自 Com 与 UI_Shell（已在上面）。
-    "Win32_System_Ole",
+  "Win32_System_Ole",
+  # 电源休眠/唤醒通知：休眠前退出旧 OpenGL 进程，唤醒后由守护进程拉起干净实例。
+  "Win32_System_Power",
     # 控件级吸附：IUIAutomation::ElementFromPoint（Win32_UI_Accessibility）
     "Win32_UI_Accessibility",
     # 跟随系统界面语言：GetUserDefaultLocaleName（Win32_Globalization）

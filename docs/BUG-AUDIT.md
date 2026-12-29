@@ -751,6 +751,18 @@
   scratch真实unins000.exe /VERYSILENT exit0且目录完全删除。
 - **状态**：已修复（0.1.96；本机升级+scratch卸载实测）。
 
+### CUTER-067 · 长时间未动自动休眠唤醒仍弹 eframe/glow WGL panic 错误框 · P0
+
+- **来源**：用户0.1.96截图仍是 `glow_integration.rs:1037 make_current().unwrap()`，补充触发条件为长时间未动自动休眠→唤醒。
+- **根因/证据**：安装目录日志 pid31336 于2026-12-28T17:53:46Z panic，0.1.96的错误框阻塞到11:15用户点确定才自动重启；
+  捕获panic只能事后恢复，不能阻止Windows休眠/GPU重置使WGL上下文失效。eframe0.38.1仍unwrap，升级无效。
+- **修复**：新增--power-helper电源守护；主进程用PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK)监听；
+  PBT_APMSUSPEND时立即退出旧GL进程；helper保留到resume后拉起全新--tray并重新注册热键/托盘；父进程正常退出时helper自动退出。
+  panic=unwind自动重启保留为其他WGL故障二级兜底。
+- **验证**：模拟suspend→resume完整生命周期通过（旧pid退出、helper启动新pid、新helper就绪、7热键、无panic/ERROR）；
+  本机已升级0.1.97 pid13084 + helper30644运行、历史28张保留、热键err1409；真实物理休眠唤醒待用户确认。
+- **状态**：已修复（0.1.97；模拟电源事件实测+本机部署）。
+
 ## 3. 全量问题台账（按模块）
 
 > 本表包含 P1-P3 的已确认问题；未列入的纯风格、不可达的极端位数溢出不作为本轮产品缺陷。
@@ -882,11 +894,11 @@
 | GATE-115 | P3 | `tools/probe/run_all.ps1`；`docs/MAINTAINER.md` 12、15、83、160-161 | 维护手册门禁步骤漏 docs references；-WithProbes 只跑 Quick 26/32，不是全部；Drag 实为等250ms→按下→200ms→重锚→120ms→12步，不是“MoveTo后150ms”；leak_probe 默认60轮不是120；Quick 实际包含 idle_trim_probe；全 SKIP 退出0标 RESULT PASS 但表格单列 SKIP | 更新操作文档数字，run_all 结论明确 SKIP 不算通过（探针脚本按用户规则不改行为但要清晰）；不要引用不存在临时探针数字当可复现 | 已修复 |
 | GATE-116 | P3 | `docs/config-audit.md` 112、`docs/MAINTAINER.md` 137 等 | 多处数字/证据过期：config-audit 说 Quick 20个实际26；文档引用的 target/tmp 一次性测量脚本已不存在；README 写8.6MB而当前zip/exe字节数略有变化；全量文档多处“已全绿”与实际门禁 fail-open 冲突 | 统一数字来源/日期/版本；本轮验证结果以新门禁日志和 docs/BUG-AUDIT.md 为准 | 已修复 |
 
-## 4. 修复验收记录（截至 0.1.96）
+## 4. 修复验收记录（截至 0.1.97）
 
 ### 4.1 台账结果
 
-截至 0.1.96 共 **163 项**：**已修复 153 项**、**待后续 10 项**，无部分修复项。
+截至 0.1.97 共 **164 项**：**已修复 154 项**、**待后续 10 项**，无部分修复项。
 0.1.71 第一轮已修复 73 项；0.1.72 第二轮累计到 99 项；0.1.73 第三轮再修复 8 项（含补齐两项部分修复）；
 0.1.74 根据用户 0.1.73 实机截图新增并修复 CUTER-021～025 五项界面/焦点回归；
 0.1.75 针对用户反馈“托盘 hover 仍延迟 2–3 秒”新增并修复 CUTER-026（首帧 velocity=0 + 子视口未点名重绘）；
@@ -1465,3 +1477,21 @@ OCR长文本单气泡与鼠标重选体验待用户实机确认；鼠标重选�
 | 安装包 | `dist/cuter-0.1.96-x64-setup.exe` 5,790,972 字节（SHA-256 `B3C96154B8AB8F283D49545D6E816F98AB13E91C0DDDD4F90084021496ED9E1F`），FileVersion 0.1.96 |
 
 本机已升级到统一目录布局；底部WGL错误由自动恢复处理而非根除。文档引用检查脚本本轮运行异常耗时未完成最终全量检查。
+
+### 4.30 0.1.97：休眠前退出旧OpenGL进程，唤醒后电源守护重建
+
+- 见 CUTER-067、`CHANGELOG.md` 0.1.97、`HANDOFF.md` §121。
+- 0.1.96日志证实：pid31336 在2026-12-28T17:53:46Z（本地12-29 01:53）休眠期间panic，错误框阻塞到11:15点击才自动重启。
+- 0.1.97 power.rs：`PowerRegisterSuspendResumeNotification`(DEVICE_NOTIFY_CALLBACK)；主进程PBT_APMSUSPEND立即exit(0)；
+  `--power-helper` 守护保留到PBT_APMRESUME后拉起全新--tray，重新注册热键/托盘；父正常退出helper退出。
+- 实测：helper生命周期（杀父后剩余cuter=0）；隐藏env模拟suspend→resume：旧pid29072退出→helper32932→新pid29764+新helper29312+7热键，全程无panic/ERROR；
+  真实物理休眠未主动触发，待用户确认。本机升级0.1.97：pid13084+helper30644，history28张保留，hotkey err1409，日志在安装目录。
+- 验证：**505 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt通过；便携自检PASS。
+
+| 项目 | 结果 |
+|---|---|
+| release | `target/release/cuter.exe` 11,320,320 字节，FileVersion 0.1.97 |
+| 便携包 | `dist/cuter-0.1.97-portable-x64.zip` 5,070,833 字节（SHA-256 `608F286BCB6EE102440765BBA76B81600B9D2B18DA2D7FED05FE9F53F5D65E39`），自检 PASS |
+| 安装包 | `dist/cuter-0.1.97-x64-setup.exe` 5,796,416 字节（SHA-256 `0FE006BBEBA8F956AFE9892C4C36B55C94BCD058D58E620155BBC27DBC092F07`），FileVersion 0.1.97 |
+
+真实物理休眠唤醒未自动触发测试；模拟电源通知和进程重建已实测。

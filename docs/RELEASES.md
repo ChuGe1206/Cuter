@@ -22,6 +22,13 @@
 
 ## 最近几个版本
 
+### 0.1.97 休眠唤醒保护：休眠前退出旧OpenGL进程，唤醒后守护进程重建托盘
+
+- 0.1.96日志证实休眠时WGL make_current panic，错误框阻塞到用户点确定才自动重启；0.1.97新增--power-helper电源守护：
+  PBT_APMSUSPEND时旧渲染进程立即退出，PBT_APMRESUME后守护启动全新--tray实例并重新注册热键/托盘。
+- 模拟休眠→唤醒生命周期实测通过（旧进程退出、新进程启动、新守护就绪、7热键，无panic/ERROR）；父进程正常退出时守护自动退出。
+- 本机已升级D:\Program Files\Cuter 0.1.97 pid13084 + helper30644，历史28张/配置/日志保持；505 tests/clippy/fmt通过。
+
 ### 0.1.96 GL上下文panic自动恢复托盘；安装版数据统一迁移到安装目录并可卸载清空
 
 - release改panic=unwind；main捕获winit重新抛出的panic并自动拉起--tray新实例（防循环env），不再0xc0000409硬崩无托盘；底层WGL错误仍记录/提示。

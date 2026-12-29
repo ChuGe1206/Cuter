@@ -22,6 +22,7 @@ mod desktop;
 mod icon;
 mod logging;
 mod overlay_host;
+mod power;
 mod save_dialog;
 mod single_instance;
 
@@ -81,6 +82,8 @@ struct Cli {
     clear_pin_click_through: bool,
     /// 隐藏的自检开关：故意 panic，用来验证"崩溃现场落盘 + panic hook"这条链路。
     self_test_panic: bool,
+    /// 隐藏的内部子命令：电源守护进程（休眠前旧进程退出，唤醒后由它拉起新实例）。
+    power_helper: bool,
     /// 无界面地打开/关闭开机自启（安装器与卸载器调用的就是它）。
     ///
     /// 为什么不直接写注册表就完事：自启是"配置 + 注册表"两处状态，必须由**同一个作用点**
@@ -203,6 +206,7 @@ fn apply_flag(
         "--disable-autostart" => cli.set_autostart = Some(false),
         // 只给开发者/CI 用：验证 panic 也会留下现场。不出现在 --help 里。
         "--self-test-panic" => cli.self_test_panic = true,
+        "--power-helper" => cli.power_helper = true,
         "-o" | "--out" => {
             cli.out = Some(
                 args.next()
@@ -693,6 +697,10 @@ fn run_gui(cli: Cli) -> ExitCode {
     let options = build_native_options(&cli, &config);
     let launch = build_launch_options(&cli, &config, instance);
 
+    // 休眠/唤醒保护：提前启动轻量守护进程；收到 PBT_APMSUSPEND 时由电源线程退出旧 GL 进程，
+    // 唤醒后守护进程启动全新的 --tray 实例，避免旧 WGL 上下文失效后 make_current panic。
+    power::start_power_guard();
+
     log::info!(
         "启动时间线[交给 eframe（含窗口与 GL 上下文）]: +{} ms",
         desktop::since_process_start_ms()
@@ -955,6 +963,10 @@ fn main() -> ExitCode {
 
 /// 按命令行参数选择无界面运维操作、无界面捕获或 GUI 启动。
 fn dispatch(cli: Cli) -> ExitCode {
+    // 隐藏的内部守护进程：在创建任何窗口/OpenGL 上下文之前处理，绝不能进 GUI 路径。
+    if cli.power_helper {
+        return power::run_power_helper();
+    }
     // 安装器/卸载器用的无界面开关：改配置 + 注册表，然后退出（不开窗口、不进 GUI 路径）。
     if let Some(enabled) = cli.set_autostart {
         let request = if enabled {

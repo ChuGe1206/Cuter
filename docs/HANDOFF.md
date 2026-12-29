@@ -6182,3 +6182,30 @@ core212 + ui173 + ocr_windows6 + doctest1）；clippy `-D warnings` 与 `cargo f
   `B3C96154B8AB8F283D49545D6E816F98AB13E91C0DDDD4F90084021496ED9E1F`（BUG-AUDIT 4.29）。
 
 ---
+
+## 121. 0.1.97：休眠唤醒保护——电源守护在休眠前退出旧GL进程，唤醒后重建（2026-12-29）
+
+- **用户补充触发环境**：电脑长时间未动自动休眠，点开机键唤醒后仍见同一个 `glow_integration.rs:1037 make_current().unwrap()` 错误框。
+  日志证据：安装目录 `logs/cuter.log`，pid31336 在2026-12-28T17:53:46Z（本地12-29 01:53）已 panic并写ERROR，直到03:15:08Z（本地11:15）
+  用户点掉错误框后才“界面线程因内部错误退出；准备自动重启…已自动重启 pid=31768”。0.1.96只做到点掉提示后恢复，没有阻止休眠中的WGL失败。
+  查 eframe最新0.38.1 的 `change_gl_context` 仍 `.make_current(...).unwrap()`，单纯升级不能解决。
+- **0.1.97实现** `crates/cuter-app/src/power.rs`：
+  - main `mod power`；Cli隐藏 `--power-helper`；dispatch 在GUI路径之前处理helper；run_gui在eframe之前 `start_power_guard()`。
+  - 启动时spawn `current_exe --power-helper`，env CUTER_POWER_PARENT_PID=当前pid；helper不建窗/不进eframe/不碰GL。
+  - `PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, &DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS{ callback, Context=Sender<u32> })`；
+    windows feature `Win32_System_Power` 已加入。
+  - 主进程watch线程收到 PBT_APMSUSPEND(4)：log warn/flush，`std::process::exit(0)` 立即退出旧GL进程；收到resume只记日志（正常旧进程已退）。
+  - helper收到suspend后记录suspended；收到 PBT_APMRESUMEAUTOMATIC/PBT_APMRESUMESUSPEND 后 break，等待父句柄<=2s，spawn current_exe --tray（env CUTER_POWER_RESTARTED=1，移除测试env）。
+    非suspended时每500ms WaitForSingleObject(parent,0)==0则退出（正常退出不留孤儿）。新实例再spawn自己的helper。
+  - 0.1.96 panic=unwind + catch_unwind自动重启保留为非休眠因素WGL失败的二级兜底；数据/日志仍在统一安装目录。
+- **实测**：
+  - helper生命周期：debug portable pid21008 + helper pid10280；强杀父进程2秒后cuter_remaining=0（helper感知父退出并退出）。
+  - 模拟suspend→resume：env `CUTER_TEST_POWER_SUSPEND_AFTER_MS=1500`（仅隐藏测试用，不写用户路径）；日志显示旧pid29072收到PBT_APMSUSPEND退出，
+    helper pid32932在模拟唤醒后spawn pid29764，新实例spawn helper29312并注册7热键，全程无panic/ERROR；随后清理测试进程。真实物理休眠未主动触发。
+  - 本机升级 D:\Program Files\Cuter 0.1.97（exe11,320,320）：pid13084 + helper30644运行；日志“电源守护进程就绪”“已注册热键7个/tray mint”；
+    hotkey probe err1409；history原图28张保留；config/logs/data/Screenshots仍在安装目录。
+- 验证：**505 passed / 0 failed / 11 ignored**（app97/core218/UI183/集成7/doctest1）；clippy -D warnings、fmt通过；便携自检PASS。
+  release exe11,320,320；zip5,070,833 SHA `608F286BCB6EE102440765BBA76B81600B9D2B18DA2D7FED05FE9F53F5D65E39`；
+  setup5,796,416 SHA `0FE006BBEBA8F956AFE9892C4C36B55C94BCD058D58E620155BBC27DBC092F07`（BUG-AUDIT 4.30）。
+
+---
