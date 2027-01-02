@@ -1,14 +1,16 @@
-# Cuter 改进与优化评审（基线 0.1.98）
+# Cuter 改进与优化评审（基线 0.1.99）
 
-> 性质：基于 0.1.98 工作树的静态评审与改进建议，**本次未修改任何代码**，只新增本文件。
+> 性质：**持续维护的改进总账**。初版基于 0.1.98 工作树做静态评审；本版（2027-01-02）扩到 0.1.99，
+> 补充 0.1.95–0.1.99 已落地事项的架构含义、用户近期反馈的功能缺陷/缺失与新增功能建议。
 > 与既有文档的关系：`docs/BUG-AUDIT.md` 的 165 项台账与 `docs/ARCHITECTURE-REVIEW.md` 的 sniplite 路线不重复展开；
-> 本次只列 **BUG-AUDIT 未登记的新发现**（第 3 节），并把 **BUG-AUDIT 已登记的 10 项待后续** 单列为推进建议（第 4 节），两者不混淆。
+> 本文第 3 节列工程发现、第 4 节列用户可感知缺陷、第 5 节列缺失与新增建议、第 7 节列架构方向；**已修复项保留在“0.1.95–0.1.99 已落地与残留”一节**，不再当作待办。
 
 ## 1. 范围与口径
 
-- 评审对象：`Cargo.toml` 版本 `0.1.98`、三个 crate（`cuter-core` / `cuter-ui` / `cuter-app`）、CI 与本地门禁脚本、仓库现用文档。
+- 评审对象：`Cargo.toml` 版本 `0.1.99`、三个 crate（`cuter-core` / `cuter-ui` / `cuter-app`）、CI 与本地门禁脚本、仓库现用文档；初版 0.1.98 的证据与编号仍保留。
 - 代码规模（本次按文件行数实测，降序前 8）：`app.rs` 9,563 行、`overlay.rs` 3,359 行、`pin.rs` 2,927 行、`toolbar.rs` 2,517 行、`scroll.rs` 2,496 行、`desktop.rs` 2,355 行、`config.rs` 2,101 行、`flatten.rs` 1,328 行。
-- 本次自测口径：`cargo test --workspace --offline` 实跑 **505 passed / 0 failed / 11 ignored**（app 97 passed + 1 ignored；core 218 + 10 ignored；ui 183；集成 `ocr_windows` 6；doctest 1），与 README / BUG-AUDIT 的 0.1.98 口径一致。未运行 clippy、fmt、release 构建与桌面探针，故不给出新的性能或探针结论。
+- 自测口径：初版 0.1.98 与当前 0.1.99 的默认无头测试均为 **505 passed / 0 failed / 11 ignored**（app 97 + 1 ignored；core 218 + 10 ignored；ui 183；集成 `ocr_windows` 6；doctest 1）。
+  初版未运行 clippy/fmt/release/桌面探针；0.1.95–0.1.99 各版发布时实跑了 clippy `-D warnings`、fmt 与 release 构建（详见各版 CHANGELOG/HANDOFF），本轮文档更新不重复跑桌面探针。
 - 优先级定义：**P1** 会造成核心能力静默失效（无实例、无法恢复）；**P2** 影响性能/能耗或门禁可信度；**P3** 文档、审计与代码卫生。
 
 ## 2. 结论摘要
@@ -25,8 +27,24 @@
 | N-08 | P3 | 规范台账内部矛盾（RE-006、MSRV、焦点重试实现） | `docs/CODE-STANDARDS-COMPLIANCE.md` 59-65、85、93 |
 | N-09 | P3 | docs 引用检查脚本先遍历整棵目录树（含 `target/`、`.git/`）再过滤 | `tools/docs/check_refs.py` 59-70 |
 | N-10 | P3 | 11 个 `#[ignore]` 用例没有固定的验收入口 | `crates/**` 中的 11 处 `#[ignore]` |
+| N-11 | P2 | 发布 exe 的 GL 上下文丢失只在休眠前主动退出缓解，eframe/WGL 底层仍会 panic；真实物理休眠路径未验证 | 7 节 A-09；`power.rs`、`main.rs` catch_unwind |
+| N-12 | P2 | 空闲 GPU 已归零，但贴图/OCR/历史/滚动面板一打开仍有 120ms 活动心跳；egui 仍是常驻框架 | 7 节 A-10；`app.rs::is_logic_busy` |
+| N-13 | P2 | 内存仍有架构下限：主进程约 4.4–4.6MB + helper0.9MB，未达 Snipaste2.6MB；独立 helper 无法完全消除 | 7 节 A-12；`power.rs`、0.1.98 实测 |
+| N-14 | P2 | 安装版数据全部放安装目录后：多用户共享、Program Files 权限、迁移/卸载删除范围需要明确产品契约与故障恢复 | 7 节 A-11；`config.rs::migrate_legacy_install_data`、`cuter.iss` |
 
-功能层面的缺陷（第 4 节，F-01～F-11）、功能缺失与新增功能建议（第 5 节，G-01～G-09）与架构方向的重构建议（第 7 节，A-01～A-08）是本次补充评审的重点；条目中引用 BUG-AUDIT / roadmap 已登记内容的地方均在文内注明，不冒充新发现。
+功能层面的缺陷（第 4 节，F-01～F-14）、功能缺失与新增功能建议（第 5 节，G-01～G-12）与架构方向的重构建议（第 7 节，A-01～A-12）是补充重点；本轮新增的 F-12～F-14、G-10～G-12、A-09～A-12 来自 0.1.95–0.1.99 的实际修复/实测与用户反馈，条目中引用既有计划的地方均在文内注明，不冒充新发现。
+
+### 2.1 0.1.95–0.1.99 已落地事项与残留（不计入待办缺陷）
+
+| 版本 | 已落地 | 证据/边界 | 未关闭的残留 |
+|---|---|---|---|
+| 0.1.95 | MSVC CRT 静态链接；打包脚本扫描动态 CRT 导入；README 区分构建/运行要求 | 旧 exe dumpbin 含 VCRUNTIME140/UCRT；0.1.95 仅系统 DLL；便携/安装包均静态CRT | 旧版 0.1.94 及以前仍动态依赖，需升级；本机未在全新无运行库VM实装（静态导入表已验） |
+| 0.1.96 | release panic=unwind+main catch_unwind 自动重启 `--tray`；安装版双标记把 config/logs/data-history/Screenshots 统一到安装目录；旧三处首启动迁移；Inno卸载清理 | 本机 D:\Program Files\Cuter 升级、15→后续30张历史恢复；scratch真实unins000卸载exit0目录消失 | N-01/N-02/N-11（恢复路径而非根除）；N-14（多用户/权限/备份/自定义目录）；本机升级中一次路径引号事故已用临时备份恢复，提示安装前备份必要 |
+| 0.1.97 | 新增 `power.rs` 与 `--power-helper`：注册Windows电源通知，PBT_APMSUSPEND退出旧GL进程，resume后拉起干净`--tray`并重建热键/托盘；父退出helper自动退出 | helper生命周期（父杀后2s内0进程）；模拟suspend→resume（旧pid退出、helper拉起新pid+新helper、7热键、无panic/ERROR）；本机部署pid13084+helper30644 | N-11（真实物理休眠未自动验证；显卡提前重置仍可能panic）；N-01/N-02（helper起不来/重启竞态）；N-13（+0.9MB helper） |
+| 0.1.98 | 对照 sniplite：纯托盘待命0定时心跳，仅首次30s一次性trim；事件UiWake唤醒；helper trim+低优先级+2s轮询 | 日志trim后无update帧；GPU计数器8s全0.00；trim后Alt+C仍可截图；本机release升级0.1.98 | N-12（贴图/OCR/历史/滚动面板仍120ms活动心跳）；N-13（主4.4–4.6MB+helper0.89MB，未达Snipaste2.6MB）；F-13 |
+| 0.1.99 | 快捷键设置改按键录制（临时注销全局热键、egui key events + PrintScreen轮询、Esc取消/Backspace清除/失焦恢复、F1–F24单键）；设置页提示Alt会先关闭hover tooltip，建议F1/F2 | 505 tests/clippy/fmt/i18n495-512通过；本机0.1.99 pid27524，历史30张保留 | F-12（Alt+C仍无法截被Alt关闭的悬浮提示，仅引导改F1/F2）；F-14（Win键/媒体键未覆盖、真实点击录制未自动化） |
+
+> 对照：0.1.88–0.1.94 修复了贴图外侧阴影/默认关闭投影与旧配置迁移、GL根 `.with_transparent(true)` 真实透明、菜单分页→原生TrackPopupMenu不会再撑窗、OCR UI/双tooltip、右键/鼠标重选清理标注/马赛克、历史内边距/去重标题、颜色圆角色块等；均已记录在 CHANGELOG/HANDOFF/BUG-AUDIT，本文不重新列为待办。**仍未达到**“截图/贴图全面原生化”的目标：0.1.99 只做了纯托盘空闲优化与热键/信息架构修正。
 
 ## 3. 新发现问题详述
 
@@ -169,6 +187,60 @@
 
 **建议**：在发版清单中增加一步可选的 `cargo test --workspace -- --ignored`（需要交互式桌面与外网，按环境 SKIP/记录），把结果写进 `docs/BUG-AUDIT.md` 的验收记录，避免"ignored 等于永远不跑"。
 
+### N-11（P2）休眠/唤醒的 WGL 崩溃只是被“绕过”：底层仍不可恢复，物理休眠未真机复验
+
+**背景（0.1.95–0.1.97 新证据）**：用户本机 0.1.95 在 2026-12-26 16:56 触发 `eframe glow_integration.rs:1037 make_current(...).unwrap()`（WGL err0），
+Windows 记录 `0xc0000409 BEX64`；0.1.96 把 release 改为 `panic=unwind`，main `catch_unwind` 捕获 winit 重新抛出的 panic 后自动 spawn `--tray`，
+但 2026-12-29 日志显示 pid31336 在 01:53 休眠期间 panic、错误框阻塞到 11:15 用户点确定后才重启——只是“点掉后恢复”，没有阻止休眠时触发。
+0.1.97 新增 `power.rs` 电源守护：GUI 启动即拉起 `cuter.exe --power-helper`（无窗口、无 eframe/GL），主进程通过
+`PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK)` 监听，收到 `PBT_APMSUSPEND` 立即 `std::process::exit(0)`；
+helper 等 `PBT_APMRESUMEAUTOMATIC`/`PBT_APMRESUMESUSPEND` 后启动全新 `--tray`，新实例重新注册 7 个热键/托盘，并启动自己的 helper。
+
+**残留问题**：
+
+1. 物理休眠只做过模拟环境变量（测试钩子 `CUTER_TEST_POWER_SUSPEND_AFTER_MS`）和 helper 生命周期实测；**真实物理休眠→唤醒尚未自动验证**，
+   Windows 若在 `PBT_APMSUSPEND` 之前就使显卡掉上下文（例如仅显示器断电/驱动重置），旧 WGL 仍可能先 panic。
+2. 主进程在 suspend 时 `std::process::exit(0)` 属于硬退出：不执行 `on_exit`，若有未落盘配置/未完成的截图会话可能丢失；当前配置随改随存、历史逐张落盘，
+   但打开中的贴图/设置/滚动会话会消失。
+3. helper 本身是新生命周期参与者，N-01/N-02 的就绪握手、helper 失败 fail-open、重启与单实例竞态仍成立（0.1.97 未解决这些评审项）。
+
+**建议**：把 N-01/N-02/A-03 的 Supervisor 状态机落地；给物理休眠验收加日志事件与探针；评估挂起前先保存/退出清理（或把无窗口原生托盘常驻作为最终方案，见 A-10），
+不要让牺牲会话状态成为常态。
+
+### N-12（P2）“纯托盘零 GPU”只覆盖无窗口待命；egui 仍承担全部交互 + 多视口声明
+
+**证据（0.1.98 实测）**：`logic_request_next_frame` 原先 busy=120ms、空闲=1s→2s→4s 永久心跳；0.1.98 改为 busy 才有 120ms、纯托盘待命完全不排帧
+（只留首次 30s 一次 trim），`\GPU Engine(*)\Utilization Percentage` 连续 8s 对主进程+helper 采样全 0.00，trim 后无 update 帧；trim 后 Alt+C 仍能唤醒截图。
+但 `is_logic_busy()` 仍把“任意贴图、OCR、历史、滚动面板存在”判为 busy，所以打开贴图/面板时 8fps 活动心跳仍在。
+
+**建议**：见 A-10：贴图改 `WS_EX_LAYERED + UpdateLayeredWindow` 静态呈现；设置/OCR/历史按需加载或独立 egui 子进程，关闭即释放；
+截图遮罩与托盘菜单去 eframe 依赖后才能把“常驻零 GPU”扩展到带贴图/面板。不要仅继续调心跳间隔来冒充解决。
+
+### N-13（P2）常驻内存仍高于 Snipaste；`--power-helper` 与静态 CRT/eframe 基线是硬成本
+
+**实测口径（0.1.97/0.1.98 本机 release）**：升级前主进程任务管理器约 11.7MB + helper0.9MB；0.1.98 30s trim 后主进程工作集约 4.4–4.6MB，
+helper 约 0.89MB（私有约1.68MB），`--power-helper` 已收紧工作集并设 BELOW_NORMAL。用户对照 Snipaste 稳定约 2.6MB。
+未 trim 前主进程工作集约 59–71MB（日志“收紧前 59 MB”）。静态 CRT 使 0.1.95 exe 从 9.1MB 增至 9.3MB，0.1.96 panic=unwind 后约 11.3MB。
+
+**判断**：这不是某个字段泄漏，而是 eframe/egui + 静态 CRT + 独立电源守护的架构下限；继续抠几十 KB 无法达到 Snipaste。若用户目标是把常驻内存真正降到个位数接近 2–3MB，
+必须做 A-10 的原生常驻层重写，而不是把 0.1.98 的 4.4MB 当作已持平。
+
+### N-14（P2）安装版“数据跟着 exe 走”的契约缺口：多用户、权限、卸载删除、迁移失败
+
+0.1.96 起安装版通过 payload 的 `cuter.portable` + `cuter.installed` 标记把 config/logs/data/history/Screenshots 放到安装目录；`migrate_legacy_install_data()`
+在 `init_logging` 之前把旧 `%APPDATA%\Cuter`、`%LOCALAPPDATA%\Cuter\history`、`%USERPROFILE%\Pictures\Cuter` 迁入；Inno `[UninstallDelete]` 清理安装目录数据。
+
+**残留风险**：
+
+- 数据属于安装目录而非用户：多 Windows 用户共用同一个 `D:\Program Files\Cuter` 会共享配置/历史/截图；一个用户卸载会删除所有人数据。应明确“单用户工具”契约或在设置/安装器提供 per-user 数据模式。
+- Program Files 权限：`[Dirs] Permissions: users-modify` 只在管理员安装生效；普通用户写系统目录可能失败。已观察 D 盘目录 ACL 继承 Authenticated Users Modify，但这是本机环境，不代表所有机器。
+- 迁移/卸载：0.1.96 之前数据显示在旧三处；新安装器若无管理员权限/旧进程占用，文件迁移可能跳过并留旧文件（设计为不阻塞），随后卸载只清安装目录，旧目录仍残留。
+  本轮本机升级曾因安装路径引号出错导致中间目录被卸载，靠 `%TEMP%\Cuter-legacy-data-backup-20261226-221349` 备份恢复；说明安装/迁移前备份是必要安全网。
+- 自定义 `save.dir` 指向外部目录时卸载不会删除（已在 README/卸载文案说明），用户若以为全清会留截图。
+
+**建议**：安装/升级前自动备份旧数据并报告迁移结果；失败项在设置→诊断可见并可重试；明确卸载数据范围（可提供“保留数据”选项）；多用户共享目录给出 per-user 选项；
+文档不要把“统一到安装目录”写成所有场景无代价。
+
 ## 4. 功能缺陷（用户可感知）
 
 > 分级沿用第 1 节口径；"来源"注明是本次评审发现、BUG-AUDIT 已登记待后续，还是 README 明示的已知限制。与第 3 节工程问题交叉时只做引用，不重复计数。
@@ -186,6 +258,9 @@
 | F-09 | P2 | 热键被其它程序占用或格式非法时，只有打开"设置 → 诊断"才会看到警告；普通用户表现为"按热键没反应" | `crates/cuter-app/src/desktop.rs` 906-921 的注释明确承认只在设置界面提示；`crates/cuter-app/src/app.rs` 8281-8307 只画在诊断警告卡片 | 首次注册失败用托盘气泡或一次性状态提示；托盘菜单与设置入口加警告标记（见 G-02） |
 | F-10 | P2 | 未做代码签名：首次运行 SmartScreen 提示未知发布者，Defender 曾误报并拦截执行 | README 第 229-230 行；`docs/roadmap.md` 代码签名一节 | 证书属外部条件；短期在下载页/README 给出文件校验值与排除指引，长期按路线图签名（G-09 的前置条件） |
 | F-11 | P3 | 托盘气泡通知、原生另存为对话框、真实鼠标指针路径尚未在自动化或当前开发机被证明可用 | README 第 199-202 行；`docs/roadmap.md` 第 55-57 行 | 按 N-10 纳入发版人工验收并写回 `docs/BUG-AUDIT.md`；不要把"有探针脚本"当作已通过 |
+| F-12 | P2 | Alt 组合键无法截到会被 Alt 关闭的悬浮提示（hover tooltip）：按 Alt 时目标程序已关闭提示，`RegisterHotKey` 之后才到 | 用户 Snipaste 截图+反馈（0.1.99）；目标程序行为决定，非 Cuter 能事后恢复 | 0.1.99 已在设置页提示用 F1/F2 单键，并把热键改为按键录制；建议进一步提供“悬浮提示/瞬时界面”推荐预设（如 F1），或可选低层键盘预捕获（侵入式，默认关） |
+| F-13 | P2 | 常驻内存仍高于 Snipaste（实测主约4.4–4.6MB + helper0.89MB vs Snipaste2.6MB；静置一次trim前59–71MB） | 0.1.98本机 release 采样；N-13、A-10 | 纯托盘 GPU 已0.00；内存要接近2–3MB需原生常驻层+A-10按需egui；短期至少保持30s trim并给设置页/任务管理器实测口径 |
+| F-14 | P3 | 按键录制仍有边界：Win 键修饰、部分媒体键/输入法组合未覆盖；录制 UI 仅编译/单测/格式化，未做真实鼠标点击自动化；Alt/PrintScreen 轮询绑定可能依赖焦点 | 0.1.99 `app.rs::poll_hotkey_recording`、`hotkey_key_token`；egui Key 枚举无 PrintScreen/Win super | 增加 Win 键与媒体键支持/提示、设置页录制状态自动化探针；对不支持键保留可读错误；把键盘录制列入发版手工验收 |
 
 ## 5. 功能缺失与新增功能建议
 
@@ -214,6 +289,9 @@
 | G-07 | P3 | 延时截图的可见反馈与定时连拍：延时期间显示倒计时浮层/提示音；可选固定间隔连拍或同区域重复截图 | `capture.delay_ms` 等待期目前只在状态栏显示"{} 毫秒后捕获…"（`crates/cuter-app/src/app.rs` 3274-3280），`play_sound` 开关已存在 | 遮罩前的轻量提示窗/托盘气泡 + 捕获队列；保持默认关闭，避免打扰 |
 | G-08 | P3 | 一键诊断包：导出脱敏配置 + 日志尾部 + 版本/显示器/捕获后端信息 | README 的反馈问题模板要求系统版本、缩放、诊断页截图与日志（README 第 236-242 行）；诊断页已有捕获后端、启动耗时与打开目录入口（README 第 135 行） | 诊断页按钮生成 zip（或纯文本打包），先做脱敏（用户名、路径、在线 OCR 地址等） |
 | G-09 | P3 | 签名后的自动更新：下载更新包、校验 SHA-256、用户确认后替换并重启 | 目前只检查更新、提示并打开下载页，不下载替换（`crates/cuter-core/src/config.rs` 526-533 注释）；代码签名后可建立信任链，也可顺带缓解 F-10 | 与代码签名、发布渠道一并设计；更新前保留旧版回滚路径 |
+| G-10 | P2 | 原生分层贴图窗口（sniplite 式）：`WS_EX_LAYERED + UpdateLayeredWindow` 静态位图、CPU变换、可选独立阴影 halo；无连续egui视口 | 0.1.93/0.1.95 贴图透明/边框/右键宽大问题已逐一修，但贴图仍依赖 egui deferred viewport；0.1.98 纯托盘零GPU，贴图显示时仍120ms心跳 | 先迁贴图（范围独立、收益直接），`cuter-ui::pin` 渲染与输入状态从 egui 解耦；`cuter_core::Frame`/变换复用；验收：贴图静置GPU 0、拖动/缩放响应不降级 |
+| G-11 | P2 | 原生截图遮罩 + 标注工具栏（可选中继方案）：Win32 DIB/DXGI冻结帧、GDI/DirectWrite 文字、CPU马赛克/模糊、脏区WM_PAINT，只有活动交互才定时 | 当前 `overlay.rs`/`toolbar.rs` 仍 egui；0.1.99 Alt tooltip问题本质也是热键/捕获架构；sniplite 同类为原生呈现 | 分阶段：先原生贴图→托盘/热键/遮罩常驻host→设置/OCR/历史按需egui子进程；保留 egui 标注作为过渡；验收需 IME/撤销重做/滚动预览完整回归 |
+| G-12 | P3 | 热键/瞬时捕获工作流增强：默认单键预设（F1/F2/PrtSc）、悬浮提示捕获提示、按前台窗口截图热键、可配置多套截图预设 | F-12；G-01 已建议窗口级热键；`HotkeyConfig` 目前只有单套9项且默认 Alt+C 会关闭 hover tooltip | 可先做“F1/F2 预设”按钮和迁移引导；低层键盘预捕获若做必须显式授权/默认关闭并测 Alt+Tab/输入法副作用 |
 
 ## 6. BUG-AUDIT 既有待后续 10 项：推进建议
 
@@ -250,6 +328,10 @@
 | A-06 | P2 | 坐标与缩放单位契约不统一：core 约定物理像素，宿主里贴图固定用主屏 `ui_scale` 换算点 | `crates/cuter-app/src/app.rs` 1299-1312（GeometryFix 注释描述两套缩放链）；BUG-AUDIT PIN-063 / APP-100 | 所有视口统一按各自 `pixels_per_point` 解析缩放；把"物理像素 / egui 点 / 缩放"做成明确的换算层，禁止直接用主屏缩放 |
 | A-07 | P2 | 配置演进没有 schema 版本与迁移链：仅靠字段默认值和个别修订标记（如 `border_style_rev`）兼容旧配置 | `crates/cuter-core/src/config.rs` 1196-1197（迁移标记）、99-107（损坏回退）；M2 将新增多组字段 | 引入 `config_version` 与顺序迁移函数，坏文件/未来版本只读或备份；每个迁移配单测 |
 | A-08 | P2 | 可测试性偏弱：关键生命周期嵌在 Win32/GL/eframe 路径中，测试以纯函数为主；`power`/重启/单实例竞态没有无头状态测试，只能靠隐藏环境变量手动模拟 | 本次 N-02/N-03；`crates/cuter-app/src/power.rs` 90-105、170-188；11 个 `#[ignore]` 测试（N-10） | 把生命周期决策、重启等待、通知状态抽成不依赖 Win32 的状态机单测；真实 Win32 部分留给探针，减少对测试环境变量的依赖 |
+| A-09 | P1（缓解已落地，根因未除） | eframe/glutin 的 WGL `make_current` 失败会 panic；release `panic=abort` 曾导致 `0xc0000409` 硬崩、托盘/热键全失；0.1.96 catch_unwind+自动重启，0.1.97 电源守护休眠前退出旧GL/唤醒重建 | 本机日志 2026-12-26 16:56（0.1.95 0xc0000409）、2026-12-29 01:53（0.1.96 panic 阻塞到11:15才重启）；`power.rs`；winit 0.30.13 runner catch/resume；eframe 0.38.1 仍 unwrap | 保留0.1.97电源守护与0.1.96兜底；补 N-01/N-02 握手与重启竞态；真实物理休眠验收；长期按 A-10 去掉驻留OpenGL，只在按需设置UI中保留egui，才从根上避免便携贴图/托盘被WGL故障波及 |
+| A-10 | P1（方向） | **egui 并非只服务设置界面**：目前截图遮罩/标注工具栏、贴图、托盘菜单、OCR结果、截图历史、滚动预览都在 egui/eframe；因此0.1.98只能做到“纯托盘无窗口”零GPU，贴图或面板在就必须120ms重绘；内存下限也由egui+静态CRT决定 | `crates/cuter-ui/src/{overlay,pin,toolbar,ocr_panel,history_panel}.rs`；`app.rs::is_logic_busy`；0.1.98实测 | 目标分层：**常驻原生Win32层**（托盘、全局热键、截图遮罩、贴图、电源守护，零GL） + **按需egui层**（设置、OCR结果、历史，独立子进程/按需启动、关闭释放）。实施顺序：①原生分层贴图（sniplite式，见G-10）②托盘菜单/热键/遮罩原生host ③设置/OCR/历史按需egui进程；复用 cuter-core Frame/捕获/OCR/历史与现有标注算法，重写 `overlay`/`pin` 状态机与文字IME交互；每阶段附GPU/内存/交互回归，不把“计划”写成已完成 |
+| A-11 | P1 | 发布/环境与数据契约风险：动态MSVC CRT曾使未装VC++运行库机器无法启动（0.1.95已改静态CRT并加打包门禁）；安装版数据统一安装目录后又引入多用户共享/权限/卸载删除/迁移残留问题（N-14） | 旧exe dumpbin含VCRUNTIME140/UCRT、本机无运行库反馈；`.cargo/config.toml`、打包脚本；0.1.96安装器/迁移；0.1.97本机升级与scratch卸载 | 保留静态CRT门禁；把迁移/卸载做成可观测、可回滚、备份先行；明确单用户安装契约或per-user模式；新增依赖/运行时/数据路径变更必须同时更新测试、README、安装器与发布说明 |
+| A-12 | P2 | 性能验证仍碎片化：默认测试只覆盖无头逻辑；GPU/内存/休眠/热键等真机结果散在 CHANGELOG/HANDOFF/BUG-AUDIT 各处；历史上多次用理论/局部实测代替整机验证造成误判（0.1.89/0.1.90/0.1.96） | 0.1.98 GPU计数器/WS实测、0.1.97模拟suspend；N-10、N-11、F-14；HANDOFF 114–122 | 建固定“待机基线”基准：空闲2s/10s/2min的GPU计数器、主+helper工作集、CPU增量；贴图/遮罩/设置打开场景分开采样；物理休眠wake、Alt+tooltip、热键录制列入真机矩阵并写回文档；未实测项明确标“待确认”，不再用单测替代 |
 
 ### 7.2 为什么先动 A-01/A-02/A-03
 
@@ -266,6 +348,19 @@
 5. **UI 模块存量债**：`overlay.rs`、`pin.rs`、`toolbar.rs`、`scroll.rs` 均在 2.5k–3.4k 行量级，`docs/CODE-STANDARDS-COMPLIANCE.md` 基线中的超长函数（如 `toolbar.rs::draw_icon` 约 323 行、`pin.rs::ui` 约 318 行）继续按模块渐进收敛，不阻塞功能版本。
 6. **构建配置**：release 已用 `lto = "fat"`、`codegen-units = 1`、`panic = "unwind"`、`strip = "symbols"`，并提供 `release-small`；0.1.98 的 release exe 11,320,832 字节是当前体积基线，继续压体积的收益需与启动延迟、热路径性能一起衡量，不建议在没有测量目标时随意改 profile。
 
+### 7.4 原生/egui 边界与 sniplite 对照（0.1.98 实测后的补充结论）
+
+| 维度 | sniplite（读源码结论） | Cuter 0.1.99 现状 | 结论 |
+|---|---|---|---|
+| 常驻渲染 | 原生 Win32：贴图 `WS_EX_LAYERED + UpdateLayeredWindow`；阴影为独立透明 halo；主托盘无周期 GL 帧 | 仍 eframe/glow 多视口；0.1.98 纯托盘无心跳，贴图/面板在则120ms活动心跳 | 纯托盘已对齐思路；贴图与面板仍需 A-10 的 native 重写才能彻底对齐 |
+| 截图遮罩 | 原生窗口+DIB/DXGI冻结帧+CPU标注+WM_PAINT/按需timer | egui root-host 遮罩/工具栏/文字编辑；活动期需轮询 | 遮罩重写是 A-10 中最大工作量；先做原生贴图收益最直接 |
+| 右键菜单 | 原生 TrackPopupMenu，不移动窗口 | 0.1.92 已采用原生 TrackPopupMenu，0.1.95/0.1.96 修正画布/菜单语义 | 已对齐；见 0.1.92–0.1.96 历史 |
+| 休眠/显卡重置 | 无 OpenGL 上下文，不依赖 WGL；原生窗口/位图 | 0.1.97 电源守护休眠前退出旧GL、唤醒重建；仍依赖电源通知与 helper | 是缓解不是消除；A-09/A-10 |
+| 空闲内存 | 2.6MB 级（用户任务管理器对照） | 0.1.98 30s后主约4.4–4.6MB + helper0.89MB；未trim前59–71MB | 有显著改善但未持平；不得宣称达到Snipaste |
+| 热键与悬浮提示 | 原生全局热键；默认 F1 单键不关闭 hover tooltip | 仍 global-hotkey；默认 Alt+C 会先关闭被 Alt 关闭的 tooltip；0.1.99 录制器可设 F1 并提示 | Alt 组合键物理上无法截到已关闭 tooltip；推荐 F1/F2/PrtSc；若要 Alt 同时捕获需低级键盘预捕获（默认关的另选项） |
+
+**边界说明**：本表把 sniplite 源码对照、Cuter 已实测（0.1.95–0.1.99）与架构建议放在同一处；G-10/G-11/A-10 不是已完成事项，不能把本文当作功能交付清单。
+
 ## 8. 改进路线
 
 ### 8.1 短期（建议纳入下一个补丁版本，优先修 P1）
@@ -275,6 +370,7 @@
 3. **门禁一致（N-04）**：`check.ps1` 增加 `cargo fmt --all --check`；修正 `docs/MAINTAINER.md` 第 106-108 行及 N-07 表内各项漂移（含 README 的 Rust 版本）；顺手处理 N-09 的剪枝。
 4. **低成本功能修复**：F-05 / CORE-106 历史关闭语义（先定语义再改文案与 `open_history` 门禁）；F-09 + G-02 热键冲突主动提示；F-08 自动滚动停滞提示；G-05 的 OCR 语言设置入口。
 5. **验收口径**：跑通 `check.ps1`（含 fmt）；用保留的电源自检开关验证"helper 启动失败 / 旧进程延迟释放互斥体 / 正常唤醒"三种场景；记录日志与实例数，更新 BUG-AUDIT 验收记录。
+6. **N-11/F-12 补充**：把电源守护 fail-open/重启竞态修掉（N-01/N-02）；在真实休眠唤醒矩阵中验证0.1.97电源守护；热键录制补 Win/媒体键处理与桌面自动化；给悬浮提示提供F1/F2预设/引导（不默认改用户绑定）。
 
 ### 8.2 中期（功能版本间隙）
 
@@ -283,6 +379,8 @@
 3. **架构第一阶段**：按 7.3 启动 `app.rs` 拆分首批纯提取（overlay 宿主 / 贴图几何工具 / 滚动桥接），把 `pin_group` 等镜像状态收敛（A-05），保持测试与探针回归。
 4. **A-03 生命周期状态机**：抽出无 Win32 依赖的 supervisor 状态机与单测，再接回真实平台层。
 5. **F-06 / CUTER-039 与 A-02**：与 sniplite 预建窗口/统一呈现层路线合并评估，先补真实断链证据，再迁移历史/OCR/滚动面板与贴图。
+6. **A-10/G-10/G-11 原生常驻层**：先迁贴图到原生分层窗口（验证贴图静置GPU 0、拖动/缩放/菜单/透明/DPI不回归），再迁托盘/热键/遮罩，最后把设置/OCR/历史做成按需egui；每阶段对照主+helper工作集与GPU采样，不把未完成阶段写成完成。
+7. **A-11/N-14 安装数据契约**：明确单用户/多用户模式、迁移前备份、迁移失败可重试/诊断、卸载数据确认与自定义目录例外；补安装升级/卸载/回滚探针。
 
 ### 8.3 长期（与 `docs/roadmap.md` 对齐）
 
@@ -290,9 +388,11 @@
 - 代码签名（F-10，路线图已说明是 Defender 误报与 SmartScreen 的根因）；随后评估 G-09 自动更新。
 - 配置 schema 版本与迁移链（A-07）需在 M2 新增多组字段前落地；M2/M3 能力与 M4 性能目标按路线图推进；屏幕翻译/以图搜图仅在确定外部 HTTP 端点后立项。
 - 新增功能需按"有真实作用点 + 有验证证据"逐项交付；不要把本文第 5 节的功能建议当作已排期承诺。
+- A-10 的最终形态（原生常驻层+按需egui）是贴近 sniplite/Snipaste 常驻内存/零GPU的必要条件，不是可选打磨；但仍须保持 egui 设置/OCR/历史能力与中文IME回归。
 
 ## 9. 本次评审的验证边界
 
-- 已实际运行：`cargo test --workspace --offline`，结果 505 passed / 0 failed / 11 ignored（与仓库 0.1.98 记录一致）；`tools/docs/check_refs.py` 运行通过（本文档纳入受检文件后再次运行）。
-- 未运行：`cargo clippy`、`cargo fmt --all --check`、`cargo build --release`、`tools/ci/check.ps1`、32 条桌面探针与任何性能/GPU 采样。第 4–5 节的功能缺陷与功能建议基于代码、BUG-AUDIT、README 与 roadmap 静态整理，除文档记录的 0.1.98 验收外未做真机功能复现；第 7–8 节的性能/架构判断同样不是本轮实测结论。
-- 本次未修改代码；N-01～N-10、F-01～F-11、G-01～G-09、A-01～A-08 均未修复或排期，仅在本文登记。后续修复后请同步更新 `docs/BUG-AUDIT.md` 与本表的引用关系，避免再次出现 N-07/N-08 类漂移。
+- 初版（0.1.98）：实际运行 `cargo test --workspace --offline`：505 passed / 0 failed / 11 ignored；`tools/docs/check_refs.py` 运行通过；未运行 clippy/fmt/release/桌面探针与性能采样。N-01～N-10、F-01～F-11、G-01～G-09、A-01～A-08 为初版评审登记，**截至本文更新时仍未全部修复/排期**；其中 N-01～N-05 仍直接适用于0.1.99（N-05 已被0.1.98部分缓解为仅贴图/面板残留）。
+- 0.1.95–0.1.99 发布验证（来自各版 CHANGELOG/HANDOFF/BUG-AUDIT 记录，不在本次文档更新中重跑）：0.1.95 静态 CRT dumpbin 仅系统 DLL、505 tests/clippy/fmt；0.1.96 版本505 tests/clippy/fmt、本机升级与新统一数据布局、scratch卸载目录完全删除；0.1.97 505 tests/clippy/fmt、helper生命周期与模拟suspend→resume重建、本机升级0.1.97；0.1.98 505 tests/clippy/fmt、纯托盘trim后GPU计数器8s全0/无update帧/热键唤醒仍正常、本机release主WS4.4–4.6MB+helper0.89MB；0.1.99 505 tests/clippy/fmt、i18n495 keys/512 entries/0 missing、本机升级pid27524、历史30张保留。**这些是历史发布记录，不等同于本次评审再次实测。**
+- 未验证/明确待确认：真实物理休眠→唤醒（0.1.97仅模拟电源通知与helper生命周期，未主动触发整机休眠）；0.1.99键盘录制的真实鼠标点击/中文输入法/Alt+Tab干扰自动化；无运行库的干净Windows VM；多用户Program Files共享数据/卸载；11个#[ignore]桌面/外网用例；0.1.99的docs引用检查未完成最终全量运行。发布前仍应补真机验收并把结果写回 BUG-AUDIT/HANDOFF。
+- 后续维护：每修完一项，把结果写入 CHANGELOG/HANDOFF/BUG-AUDIT，并在本文对应 N/F/G/A 条目注明“已修复版本/残留”；不要删掉旧编号造成引用断裂，也不要把计划/建议当作已交付。
