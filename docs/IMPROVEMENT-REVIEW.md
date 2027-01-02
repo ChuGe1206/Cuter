@@ -1,4 +1,4 @@
-# Cuter 改进与优化评审（基线 0.1.99）
+# Cuter 改进与优化评审（基线 0.1.100）
 
 > 性质：**持续维护的改进总账**。初版基于 0.1.98 工作树做静态评审；本版（2027-01-02）扩到 0.1.99，
 > 补充 0.1.95–0.1.99 已落地事项的架构含义、用户近期反馈的功能缺陷/缺失与新增功能建议。
@@ -45,6 +45,21 @@
 | 0.1.99 | 快捷键设置改按键录制（临时注销全局热键、egui key events + PrintScreen轮询、Esc取消/Backspace清除/失焦恢复、F1–F24单键）；设置页提示Alt会先关闭hover tooltip，建议F1/F2 | 505 tests/clippy/fmt/i18n495-512通过；本机0.1.99 pid27524，历史30张保留 | F-12（Alt+C仍无法截被Alt关闭的悬浮提示，仅引导改F1/F2）；F-14（Win键/媒体键未覆盖、真实点击录制未自动化） |
 
 > 对照：0.1.88–0.1.94 修复了贴图外侧阴影/默认关闭投影与旧配置迁移、GL根 `.with_transparent(true)` 真实透明、菜单分页→原生TrackPopupMenu不会再撑窗、OCR UI/双tooltip、右键/鼠标重选清理标注/马赛克、历史内边距/去重标题、颜色圆角色块等；均已记录在 CHANGELOG/HANDOFF/BUG-AUDIT，本文不重新列为待办。**仍未达到**“截图/贴图全面原生化”的目标：0.1.99 只做了纯托盘空闲优化与热键/信息架构修正。
+
+### 2.2 0.1.100 已处理的第一批（2027-01-02）
+
+| 条目 | 状态 | 0.1.100 处理与证据 |
+|---|---|---|
+| N-01 电源守护 fail-open | ✅ 已修复 | helper 注册成功后写 `CUTER_POWER_READY_FILE`（`ready <pid>`），主进程最多等3s并校验；PBT_APMSUSPEND 前检查 ready+`helper_alive(pid)`，失败则 WARN/ERROR 并 **不退出旧进程**（fail-open 到 panic 兜底）。实测握手成功（pid11704→主2548）；模拟 suspend/resume 后新pid6180+helper31672+7热键、旧pid退出。 |
+| N-02 重启单实例竞态 | ✅ 已修复并实测 | `acquire_instance`：`--tray` 且 `CUTER_POWER_RESTARTED`/`CUTER_PANIC_RESTARTED` 时最多10秒每100ms重试 `Guard::acquire()`。实测 A(32384) 持有互斥体、B(29780) 等待存活；杀 A 后 B 记录“自动重启：旧实例互斥体已释放，新实例接管”，注册7热键并启动自己的helper28620。 |
+| N-03 测试钩子/死变量 | ✅ 已修复 | `test_suspend_ms()` 仅 `cfg!(debug_assertions)` 读取测试环境变量，release忽略；`CUTER_POWER_RESTARTED` 已在 main 中读取驱动重试。 |
+| N-04 fmt 门禁/维护手册 | ✅ 已修复 | `tools/ci/check.ps1` 第1步加 `cargo fmt --all --check`；MAINTAINER 改为“格式化已由CI强制”，更新505/0.1.99口径；README Rust1.95；CODE-STANDARDS-COMPLIANCE RE-006/RE-009/MSRV/焦点矛盾纠正。 |
+| N-06 环境变量审计 | ✅ 已登记（文档项） | RE-009 已补 `CUTER_POWER_PARENT_PID`/`CUTER_POWER_READY_FILE`/`CUTER_TEST_POWER_SUSPEND_AFTER_MS`(debug-only)/`CUTER_POWER_RESTARTED`/`CUTER_PANIC_RESTARTED` 的读取点与用途。 |
+| N-07 文档漂移 | ✅ 主要项已修复 | README Rust版本、MAINTAINER 测试数/版本/fmt口径、CODE-STANDARDS-COMPLIANCE 条目已更新；HANDOFF 未新增0.1.99/0.1.100独立大节（CHANGELOG/RELEASES/BUG-AUDIT记录本轮），不再全量引用旧数字。 |
+| N-08 规范台账矛盾 | ✅ 已纠正 | RE-006 改为 panic=unwind+catch_unwind 例外并说明恢复边界；RE-009 扩充；MSRV 写1.95；焦点重试明确保留短命线程（撤回已不存在的“egui定时”描述）。 |
+| N-09 docs引用检查遍历整树 | ✅ 已修复并实测 | `repo_paths` 用 os.walk 进入目录前剪枝；耗时由>120秒降至 **1.52秒**；通过25个Markdown/HANDOFF 122节。 |
+
+**仍未处理（后续批次）**：N-05/N-12/A-10（原生贴图/遮罩、按需egui）、N-10（ignored验收入口）、N-11（真实物理休眠/根除WGL）、N-13内存基线、N-14安装数据多用户/备份契约；F-01..F-14中仅 F-01 的 fail-open/竞态子项由本批处理，F-12已引导但未支持Alt预捕获，F-13/F-14未变；G-01..G-12、A-01..A-08、A-11、A-12、CUTER-006/007/008、PIN-063/APP-100 等仍为待办。0.1.100 已完成 505 tests/clippy/fmt/release 与生命周期实测，**不代表剩余全部关闭**。
 
 ## 3. 新发现问题详述
 

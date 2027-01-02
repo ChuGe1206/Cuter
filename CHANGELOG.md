@@ -7,6 +7,27 @@
 
 ---
 
+## 0.1.100 · 2026-01-02
+
+### 按 IMPROVEMENT-REVIEW 第一批：电源守护握手/fail-open、重启互斥体竞态、测试钩子、门禁与文档修复
+
+- **N-01 电源守护 fail-open**：主进程启动 helper 时传 `CUTER_POWER_READY_FILE`；helper 成功注册电源通知后写入 `ready <pid>`，
+  主进程最多等3秒校验内容，才置 helper_ready=true/记录“电源守护握手成功”。超时/失败记录 WARN。收到 `PBT_APMSUSPEND` 时检查
+  ready 与 `helper_alive(pid)`（OpenProcess+WaitForSingleObject）；任一不满足则 **fail-open：不退出旧进程**，记 ERROR，交回 panic 兜底，
+  避免 helper 起不来时休眠退出后无人重建。已实测握手成功 + 模拟 suspend/resume 新pid/新helper/7热键。
+- **N-02 重启单实例竞态**：`acquire_instance` 在 `--tray` + `CUTER_POWER_RESTARTED` 或 `CUTER_PANIC_RESTARTED` 存在时不再立即按
+  “AlreadyRunning=成功退出”，而是在最多10秒内每100ms重试 `Guard::acquire()`；旧进程释放后新实例接管并记录“自动重启：旧实例互斥体已释放，
+  新实例接管”。真实双进程竞态实测：A持有互斥体时B等待存活，杀A后B接管、注册7热键并启动自己的helper。
+- **N-03 测试钩子**：`test_suspend_ms()` 仅在 `cfg!(debug_assertions)` 读取 `CUTER_TEST_POWER_SUSPEND_AFTER_MS`，release忽略；
+  `CUTER_POWER_RESTARTED` 已在 main 中实际读取，不再死变量。
+- **N-04**：`tools/ci/check.ps1` 第1步增加 `cargo fmt --all --check`；重写 `docs/MAINTAINER.md` 中与 CI 相反的“不要跑 fmt”段，
+  更新测试数505、证据口径0.1.99；README Rust版本1.88→1.95；CODE-STANDARDS-COMPLIANCE 的 RE-006/RE-009/MSRV/焦点重试矛盾同步纠正。
+- **N-09**：`tools/docs/check_refs.py` 的 `repo_paths` 改用 `os.walk` 在进入 target/.git/dist 前剪枝；本机耗时由 >120秒降至 **1.52秒**，
+  通过（25 个 Markdown 文件，HANDOFF 122 节）。
+- **仍未完成/不在本批**：N-05/N-12/A-10 原生贴图与遮罩重写、按需egui进程、N-13内存基线、N-14多用户数据契约、G-01..G-12新增功能、
+  F-01..F-11旧待办等；`docs/IMPROVEMENT-REVIEW.md` 会逐项标注已完成版本与残留，不要把本批当成全部处理完。
+- 验证：**505 passed / 0 failed / 11 ignored**；clippy -D warnings、fmt通过；release/资产见 BUG-AUDIT 4.32。
+
 ## 0.1.99 · 2026-01-02
 
 ### 快捷键设置改为键盘监听录制；说明 Alt 组合键无法捕获被 Alt 关闭的悬浮提示

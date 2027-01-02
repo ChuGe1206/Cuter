@@ -732,6 +732,29 @@ fn acquire_instance(cli: &Cli) -> Result<Option<Guard>, ExitCode> {
             // `--tray` 的语义就是“只驻留，不显示窗口”。已有一个实例在托盘里时已经满足，
             // 既不能转发 `Show` 把设置窗口弹出来，也没有必要再发别的激活请求。
             if cli.tray {
+                // 自动重启（电源守护/panic 恢复）时旧进程可能还没来得及释放单实例互斥体。
+                // 不能像普通重复启动那样立刻成功退出，否则重启者和旧进程都没了→零实例。
+                let restarting = std::env::var_os("CUTER_POWER_RESTARTED").is_some()
+                    || std::env::var_os("CUTER_PANIC_RESTARTED").is_some();
+                if restarting {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        match Guard::acquire() {
+                            Acquire::First(guard) => {
+                                log::info!("自动重启：旧实例互斥体已释放，新实例接管");
+                                return Ok(Some(guard));
+                            }
+                            Acquire::AlreadyRunning => {}
+                            Acquire::Unavailable(err) => {
+                                log::warn!("自动重启等待期间单实例守卫不可用（{err}）");
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    eprintln!("Cuter 自动重启超时：旧实例仍未释放单实例守卫，请稍后重试。");
+                    return Err(ExitCode::FAILURE);
+                }
                 println!("Cuter 已经在运行（托盘里），无需重复启动。");
                 return Err(ExitCode::SUCCESS);
             }

@@ -8,17 +8,17 @@
 
 ```
 cargo build --release                        # 产物 target/release/cuter.exe
-cargo test --workspace                       # 484 个默认测试通过；另有 11 个 ignored
+cargo test --workspace                       # 505 个默认测试通过；另有 11 个 ignored
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\ci\check.ps1 -WithProbes
 ```
 
-最后一条是提交门禁：clippy（`-D warnings`）、默认单测、i18n 表完整性（先生成
+最后一条是提交门禁：fmt 检查（`cargo fmt --all --check`）、clippy（`-D warnings`）、默认单测、i18n 表完整性（先生成
 `target\i18n-keys.json`，再运行 `en_table.py` 并保留真实退出码）、文档引用、release 构建；
 加 `-WithProbes` 后再跑 `run_all.ps1 -Quick` 的 26 条快速探针（全量共 32 条，慢的 6 条不在
 Quick 中）。任何步骤抛错、启动失败或返回非零都会使最终退出码非零；探针 SKIP 会单列，
 不算通过。`-SkipBuild` 可临时跳过 release 构建，`-WithProbes` 不等同于跑全量。
 
-**当前证据口径（0.1.97，2026-12-29）**：默认无头测试实跑 **505 passed / 0 failed / 11 ignored**，
+**当前证据口径（0.1.99，2027-01-02）**：默认无头测试实跑 **505 passed / 0 failed / 11 ignored**，
 clippy exit 0，release 与便携包构建成功；`-WithProbes` 的 32 条全量/26 条 Quick **未批量运行**，
 所以不能把本手册的命令清单当作“桌面探针已全绿”。逐项结果与未做边界见
 `docs/BUG-AUDIT.md` 的修复验收记录。
@@ -103,9 +103,9 @@ PowerShell 5.1 会把无 BOM 的脚本按 GBK 读，中文注释会让解析失�
   “150 ms”删掉其中任何一段。
 - 先抢焦点再操作：对遮罩或浮动窗口发按键、拖拽之前先 `Activate(那个窗口)`，否则输入落到下面的记事本里，现象是应用什么都没做
 
-### 不要跑 `cargo fmt --all`
+### 格式化已由 CI 强制
 
-这个代码库有大量刻意的手工排版（对齐的注释块、表格化的常量），rustfmt 会重排它们，产生一个和本次改动无关的巨大 diff。clippy 是门禁，rustfmt 不是。
+CI 强制 `cargo fmt --all --check`，本地提交门禁也已加入同一只读检查。不要对历史未格式化文件做无范围的全仓重排；需要格式化时只对本次改动的文件执行 `cargo fmt` 并确认 diff 只含相关改动。手工对齐若确实必要，应在 PR 中说明并保持 `--check` 通过。
 
 ### 改完要复核
 

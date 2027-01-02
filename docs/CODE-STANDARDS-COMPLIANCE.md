@@ -56,8 +56,8 @@
   warnings 仅有重复 windows-sys 版本与未遇到的 allow 条目（非失败）。advisories 全量需联网由 CI 跑；本地仅以 `cargo audit` CI 成功为证据。
 - **风险**：新增依赖/升级时仍需真实 CI 的 audit+deny 全量结果；本地离线不覆盖 advisory DB 更新。
 
-### RE-006 · `panic = "abort"` 与 `catch_unwind`
-- `Cargo.toml` release profile 设置 `panic = "abort"`；项目没有依赖 `catch_unwind` 的行为（后续改动需确认）。符合 RUST-PERF-05 的“显式声明并确认不用 catch_unwind”，本条目仅跟踪。
+### RE-006 · `panic = "unwind"` 与 `catch_unwind`（0.1.96 起）
+- 旧状态为 `panic = "abort"`、不依赖 `catch_unwind`。0.1.96 起因 eframe/glow 的 WGL `make_current` failure 会 panic，release 改为 `panic = "unwind"`，用 `main` 的 `catch_unwind` 捕获 winit 重新抛出的 panic 并自动拉起干净 `--tray` 实例（env 防循环）；0.1.97 增加电源守护在休眠前退出旧 GL 进程。**这是对生命周期的有意例外，不再是旧条目所说的 abort-only**；任何新增 `catch_unwind` 需注明恢复边界和测试。
 
 ### RE-007 · 焦点确认的短命重试线程（`RUST-CONC-08`）
 - **原因**：sniplite 要求首次 SetForegroundWindow 后约 32ms 再确认一次，不能阻塞 UI 线程；该线程只 sleep 32ms + 一次只读焦点确认，然后立即退出，没有外部 IO、没有共享锁、没有无限循环。为这一处改成 `egui::Context` 定时器需要把共享状态穿过 `apply_geometry_fix` 闭包，增加改动面且收益仅为消掉一个 32ms 短命线程。
@@ -70,19 +70,20 @@
 
 ### RE-009 · 已审计的进程环境变量读取（`RUST-CONST-06` / AGENTS #9）
 
-- **清点（9 处，均在启动/平台适配边界）**：
+- **清点（9 处原有 + 0.1.96–0.1.99 新增，均在启动/平台适配边界）**：
   - `app.rs` `CUTER_OVERLAY_DEFERRED`：构造时一次性读入字段的回退开关；
   - `logging.rs` `CUTER_LOG` / `RUST_LOG` / `CUTER_LOG_SEQ`：日志子系统启动配置（probe 依赖，RE-001 配套）；
   - `single_instance.rs` `USERNAME`：单实例内核对象命名隔离（启动即读，不写日志）；
   - `crates/cuter-core/src/config.rs`：保存路径的 `%VAR%` 用户显式模板展开（按设计只读用户填写的变量名，不信任外部服务）；
   - `crates/cuter-ui/src/fonts.rs` `WINDIR`/`LOCALAPPDATA`/`HOME`：平台字体目录探测，失败回退内置候选。
+  - `power.rs` `CUTER_POWER_PARENT_PID`/`CUTER_POWER_READY_FILE`：电源守护父进程与就绪握手临时文件；`CUTER_TEST_POWER_SUSPEND_AFTER_MS`：仅 `debug_assertions` 生效的模拟休眠测试钩子（release 忽略）；`CUTER_POWER_RESTARTED`、main.rs `CUTER_PANIC_RESTARTED`：重启新实例等待单实例互斥体释放（0.1.99后）。
 - **裁决**：这些都是进程启动/平台环境查询，不含密钥、不在热路径重复读取；按现状保留并审计在案，不改成配置文件字段。新增环境变量读取需在此登记理由。
 
 ## 3. 0.1.83 先做的修复（新代码不欠账）
 
 1. `desktop.rs` root-host 辅助的 `bool` 位置参数 → `WindowLayer` / `WindowVisibility` / `CloakState` 枚举。
 2. `RootOverlayState.painted` + 两个 `root_settings_*` bool → `RootOverlayPhase::Painted` 与 `RootSettingsReveal` 枚举。
-3. 焦点 32ms 重试从游离 `std::thread::spawn` → `egui::Context` 定时 + logic 处理；`OVERLAY_FOCUS_RETRY` 具名 Duration。
+3. 焦点 32ms 重试当前仍为 `thread::Builder::spawn` + `sleep`（RE-007 保留的短命线程例外）；历史“改为 egui 定时”描述已撤回，以代码和 RE-007 为准。
 4. root-host 的 `_ = UiWake::...` → `if !ok { log::warn!(...) }` 或明确理由注释；窗口标题具名。
 5. `CUTER_OVERLAY_DEFERRED` 环境变量集中到启动配置/单一 helper 并校验（不再散落在 `open_overlay`）。
 6. 新增/修改代码通过 fmt/clippy/tests。
@@ -90,7 +91,7 @@
 ## 4. 自动化门禁清单（RUST-FRAME 系列）
 
 - `rustfmt.toml` + CI `cargo fmt --all --check`
-- CI MSRV job：`rust-toolchain` 指定 `1.88.0` 并 `cargo check --workspace --all-targets`（按 `workspace.package.rust-version`）
+- CI MSRV job：`1.95.0` 并 `cargo check --workspace --all-targets`（按 `workspace.package.rust-version` / CI 实际值）
 - `#![warn(missing_docs)]`（库 `#![deny(missing_docs)]`）逐 crate 打开：先量化告警，再补公共文档；不用 `allow` 绕过
 - `cargo-audit` / `cargo-deny` CI job + `deny.toml`
 - unsafe：新增块必须 `// SAFETY:`；存量 29 个启发式缺口逐块复核（是否已有安全封装/注释在更远处）

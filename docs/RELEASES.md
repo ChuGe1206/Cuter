@@ -22,6 +22,12 @@
 
 ## 最近几个版本
 
+### 0.1.100 生命周期加固：电源守护握手/fail-open、重启互斥体等待、fmt门禁、docs剪枝
+
+- N-01/N-02/N-03/N-04/N-09 第一批：helper就绪握手+失败不退出；重启--tray最多10s重试acquire；测试钩子debug-only；check.ps1加fmt；
+  check_refs os.walk剪枝>120s→1.52s。实测握手/重启双进程竞态通过；505 tests/clippy/fmt通过。
+- 原生贴图/遮罩/按需egui等架构重写仍未完成，详见 IMPROVEMENT-REVIEW。
+
 ### 0.1.99 快捷键改为按键录制；Alt无法截取被Alt关闭的悬浮提示（建议F1/F2单键）
 
 - 点击绑定后直接监听键盘（录制时注销全局热键；Esc取消、Backspace清除、失焦自动恢复），支持字母数字F1-F24方向键符号及PrintScreen轮询。

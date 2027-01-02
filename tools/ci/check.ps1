@@ -85,7 +85,12 @@ function Step([string]$name, [scriptblock]$body) {
     }
 }
 
-# 1. Lints. The project ships with zero warnings, so -D warnings is the gate.
+# 1. Formatting is enforced by CI; check without rewriting.
+Step 'cargo fmt (workspace, --check)' {
+    cmd /c "cargo fmt --all --check 2>&1" | Select-Object -Last 3
+}
+
+# 2. Lints. The project ships with zero warnings, so -D warnings is the gate.
 Step 'clippy (workspace, -D warnings)' {
     cmd /c "cargo clippy --workspace --all-targets -- -D warnings 2>&1" | Select-Object -Last 3
 }

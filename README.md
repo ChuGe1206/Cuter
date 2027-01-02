@@ -136,7 +136,7 @@ cuter --tray                     # 启动并驻留托盘
 
 ## 从源码构建
 
-需要 Rust 1.88 或更高版本、MSVC 工具链，Windows 10/11 x64。
+需要 Rust 1.95 或更高版本、MSVC 工具链，Windows 10/11 x64（与 `Cargo.toml` 的 `rust-version` 和 CI MSRV job 一致）。
 
 以上工具只是**构建机**要求。仓库 `.cargo/config.toml` 为 `x86_64-pc-windows-msvc` 启用
 `-C target-feature=+crt-static`，发布 exe 将 MSVC C 运行库静态链接；便携包与安装包用户
@@ -185,14 +185,14 @@ powershell -File .\tools\ci\check.ps1              # 提交门禁：clippy + 单
 
 探针退出码：`0` 通过，`1` 失败，`2` 环境不允许运行（例如键盘被其他程序占用）。跳过不等于通过，`run_all.ps1` 会单独列出。
 
-### 0.1.99 验收快照（2026-01-02）
+### 0.1.100 验收快照（2026-01-02）
 
 - `cargo test --workspace`：**505 passed / 0 failed / 11 ignored**（Windows x64 MSVC 目标；
   ignored 是需要交互桌面、模态另存为对话框、外网或真实 Paddle 服务的既有测试，**不算通过**）。
 - `cargo clippy --workspace --all-targets -- -D warnings`：exit 0；`cargo build --release` 成功，
-  `target/release/cuter.exe` 为 **11,342,336 字节**，FileVersion **0.1.99**（静态 CRT、事件驱动待命、键盘录制热键）。
-  同版便携包 `dist/cuter-0.1.99-portable-x64.zip` 为 **5,081,510 字节**，
-  其解压自运行/日志隔离自检 PASS；安装包 `dist/cuter-0.1.99-x64-setup.exe` 为 **5,802,415 字节**，**没有**把安装包探针算作已跑。
+  `target/release/cuter.exe` 为 **11,347,456 字节**，FileVersion **0.1.100**（静态 CRT、事件驱动待命、键盘录制热键、电源守护握手/重启竞态修复）。
+  同版便携包 `dist/cuter-0.1.100-portable-x64.zip` 为 **5,083,104 字节**，
+  其解压自运行/日志隔离自检 PASS；安装包 `dist/cuter-0.1.100-x64-setup.exe` 为 **5,802,603 字节**，**没有**把安装包探针算作已跑。
 - `dumpbin /dependents` 确认 0.1.96/0.1.97 只导入 Windows 系统 DLL，无 VCRUNTIME140/MSVCP140/UCRT API-set 动态运行库；本轮按0.1.97说明口径沿用。
 - i18n 为 keys 495 / entries 512 / MISSING 0；HANDOFF 122 个（本轮文档引用检查未完成最终全量运行）
   唯一小节；配置审计 exit 0；34 个探针脚本纯 ASCII 无 BOM。

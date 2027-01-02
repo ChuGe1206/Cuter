@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -60,13 +61,13 @@ def repo_paths() -> list[str]:
     """仓库里所有文件的相对路径（跳过 target/.git 与构建产物）。"""
     skip = {"target", ".git", "dist"}
     out = []
-    for path in ROOT.rglob("*"):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(ROOT)
-        if rel.parts and rel.parts[0] in skip:
-            continue
-        out.append(rel.as_posix())
+    # 在进入目录前剪枝：旧实现对整棵 target/.git 先 rglob 再过滤，构建产物多时
+    # 单次检查可卡两分钟；文档引用检查不应该由构建缓存大小决定耗时。
+    for current, dirs, files in os.walk(ROOT):
+        dirs[:] = [name for name in dirs if name not in skip]
+        for name in files:
+            rel = Path(current).relative_to(ROOT) / name
+            out.append(rel.as_posix())
     return out
 
 

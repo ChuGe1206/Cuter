@@ -3,8 +3,42 @@
 //! 主动退出旧渲染进程，由预先启动的轻量守护进程在唤醒后拉起全新的托盘实例。
 
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
+
+fn test_suspend_ms() -> Option<u64> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("CUTER_TEST_POWER_SUSPEND_AFTER_MS")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+}
+
+#[cfg(windows)]
+fn helper_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    if pid == 0 {
+        return false;
+    }
+    let Ok(handle) = (unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    }) else {
+        return false;
+    };
+    let alive = unsafe { WaitForSingleObject(handle, 0) }.0 != 0;
+    let _ = unsafe { CloseHandle(handle) };
+    alive
+}
 
 #[cfg(windows)]
 fn register_notifications(tx: mpsc::Sender<u32>) -> bool {
@@ -61,25 +95,62 @@ fn current_exe() -> Option<std::path::PathBuf> {
 
 /// 启动电源守护进程并开始监听休眠通知；只在 GUI 单实例路径调用。
 pub fn start_power_guard() {
+    let helper_ready = Arc::new(AtomicBool::new(false));
+    let helper_pid = Arc::new(AtomicU32::new(0));
     #[cfg(windows)]
     {
         if let Some(exe) = current_exe() {
+            let ready_file = std::env::temp_dir().join(format!(
+                "cuter-power-ready-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            let _ = std::fs::remove_file(&ready_file);
             match Command::new(exe)
                 .arg("--power-helper")
                 .env("CUTER_POWER_PARENT_PID", std::process::id().to_string())
+                .env("CUTER_POWER_READY_FILE", &ready_file)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
             {
-                Ok(child) => log::info!("电源守护进程已启动 pid={}", child.id()),
-                Err(err) => log::warn!("电源守护进程启动失败：{err}"),
+                Ok(child) => {
+                    let pid = child.id();
+                    helper_pid.store(pid, Ordering::Relaxed);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    let expected = format!("ready {pid}");
+                    let mut ready = false;
+                    while std::time::Instant::now() < deadline {
+                        if std::fs::read_to_string(&ready_file)
+                            .is_ok_and(|text| text.trim() == expected)
+                        {
+                            ready = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    let _ = std::fs::remove_file(&ready_file);
+                    helper_ready.store(ready, Ordering::Relaxed);
+                    if ready {
+                        log::info!("电源守护握手成功：pid={pid} 已注册电源通知");
+                    } else {
+                        log::warn!(
+                            "电源守护握手失败（pid={pid}）；fail-open：休眠前不会退出当前进程，仅保留 panic 兜底"
+                        );
+                    }
+                }
+                Err(err) => log::warn!("电源守护进程启动失败：{err}（fail-open）"),
             }
         }
     }
+    let ready_for_guard = Arc::clone(&helper_ready);
+    let pid_for_guard = Arc::clone(&helper_pid);
     let _ = std::thread::Builder::new()
         .name("cuter-power-guard".to_owned())
-        .spawn(|| {
+        .spawn(move || {
             #[cfg(windows)]
             {
                 use windows::Win32::UI::WindowsAndMessaging::{PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC};
@@ -87,9 +158,7 @@ pub fn start_power_guard() {
                 if !register_notifications(tx) {
                     return;
                 }
-                let test_deadline = std::env::var("CUTER_TEST_POWER_SUSPEND_AFTER_MS")
-                    .ok()
-                    .and_then(|ms| ms.parse::<u64>().ok())
+                let test_deadline = test_suspend_ms()
                     .map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
                 loop {
                     let kind = if let Some(deadline) = test_deadline {
@@ -112,6 +181,15 @@ pub fn start_power_guard() {
                         );
                         log::logger().flush();
                         if kind == PBT_APMSUSPEND {
+                            let pid = pid_for_guard.load(Ordering::Relaxed);
+                            let ready = ready_for_guard.load(Ordering::Relaxed);
+                            if !ready || !helper_alive(pid) {
+                                log::error!(
+                                    "电源守护不可用（ready={ready}, pid={pid}）；fail-open：不退出旧进程，避免唤醒后无人拉起"
+                                );
+                                log::logger().flush();
+                                continue;
+                            }
                             // 不能在旧上下文上继续重绘：直接结束旧渲染进程，守护进程在唤醒后拉起新实例。
                             std::process::exit(0);
                         }
@@ -166,10 +244,11 @@ pub fn run_power_helper() -> ExitCode {
             let _ = unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
         }
         log::info!("电源守护进程就绪，监视父进程 pid={parent_pid:?}");
+        if let Ok(path) = std::env::var("CUTER_POWER_READY_FILE") {
+            let _ = std::fs::write(path, format!("ready {}", std::process::id()));
+        }
         let mut suspended = false;
-        let test_ms = std::env::var("CUTER_TEST_POWER_SUSPEND_AFTER_MS")
-            .ok()
-            .and_then(|ms| ms.parse::<u64>().ok());
+        let test_ms = test_suspend_ms();
         let started = std::time::Instant::now();
         loop {
             if let Some(ms) = test_ms {
