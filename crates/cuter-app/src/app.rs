@@ -1360,6 +1360,149 @@ enum ControlVisibility {
     Visible,
 }
 
+/// 快捷键录入按钮本帧的点击动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HotkeyRowAction {
+    Start,
+    Cancel,
+    Clear,
+}
+
+/// 把 egui 的 Key 转成 [`crate::desktop::parse_hotkey`] 接受的按键名。
+fn hotkey_key_token(key: egui::Key) -> Option<String> {
+    let name = match key {
+        egui::Key::A
+        | egui::Key::B
+        | egui::Key::C
+        | egui::Key::D
+        | egui::Key::E
+        | egui::Key::F
+        | egui::Key::G
+        | egui::Key::H
+        | egui::Key::I
+        | egui::Key::J
+        | egui::Key::K
+        | egui::Key::L
+        | egui::Key::M
+        | egui::Key::N
+        | egui::Key::O
+        | egui::Key::P
+        | egui::Key::Q
+        | egui::Key::R
+        | egui::Key::S
+        | egui::Key::T
+        | egui::Key::U
+        | egui::Key::V
+        | egui::Key::W
+        | egui::Key::X
+        | egui::Key::Y
+        | egui::Key::Z => format!("{key:?}"),
+        egui::Key::Num0 => "0".to_owned(),
+        egui::Key::Num1 => "1".to_owned(),
+        egui::Key::Num2 => "2".to_owned(),
+        egui::Key::Num3 => "3".to_owned(),
+        egui::Key::Num4 => "4".to_owned(),
+        egui::Key::Num5 => "5".to_owned(),
+        egui::Key::Num6 => "6".to_owned(),
+        egui::Key::Num7 => "7".to_owned(),
+        egui::Key::Num8 => "8".to_owned(),
+        egui::Key::Num9 => "9".to_owned(),
+        egui::Key::F1
+        | egui::Key::F2
+        | egui::Key::F3
+        | egui::Key::F4
+        | egui::Key::F5
+        | egui::Key::F6
+        | egui::Key::F7
+        | egui::Key::F8
+        | egui::Key::F9
+        | egui::Key::F10
+        | egui::Key::F11
+        | egui::Key::F12
+        | egui::Key::F13
+        | egui::Key::F14
+        | egui::Key::F15
+        | egui::Key::F16
+        | egui::Key::F17
+        | egui::Key::F18
+        | egui::Key::F19
+        | egui::Key::F20
+        | egui::Key::F21
+        | egui::Key::F22
+        | egui::Key::F23
+        | egui::Key::F24 => format!("{key:?}"),
+        egui::Key::Space => "Space".to_owned(),
+        egui::Key::Tab => "Tab".to_owned(),
+        egui::Key::Enter => "Enter".to_owned(),
+        egui::Key::Backspace => "Backspace".to_owned(),
+        egui::Key::Delete => "Delete".to_owned(),
+        egui::Key::Insert => "Insert".to_owned(),
+        egui::Key::Home => "Home".to_owned(),
+        egui::Key::End => "End".to_owned(),
+        egui::Key::PageUp => "PageUp".to_owned(),
+        egui::Key::PageDown => "PageDown".to_owned(),
+        egui::Key::ArrowUp => "Up".to_owned(),
+        egui::Key::ArrowDown => "Down".to_owned(),
+        egui::Key::ArrowLeft => "Left".to_owned(),
+        egui::Key::ArrowRight => "Right".to_owned(),
+        egui::Key::Backtick => "`".to_owned(),
+        egui::Key::Minus => "-".to_owned(),
+        egui::Key::Plus | egui::Key::Equals => "=".to_owned(),
+        egui::Key::Comma => ",".to_owned(),
+        egui::Key::Period => ".".to_owned(),
+        egui::Key::Slash => "/".to_owned(),
+        egui::Key::Semicolon => ";".to_owned(),
+        egui::Key::Quote => "'".to_owned(),
+        egui::Key::Backslash => "\\".to_owned(),
+        egui::Key::OpenBracket => "[".to_owned(),
+        egui::Key::CloseBracket => "]".to_owned(),
+        _ => return None,
+    };
+    Some(name)
+}
+
+fn format_recorded_hotkey(main: &str, modifiers: &egui::Modifiers) -> String {
+    let mut parts = Vec::new();
+    if modifiers.ctrl {
+        parts.push("Ctrl");
+    }
+    if modifiers.alt {
+        parts.push("Alt");
+    }
+    if modifiers.shift {
+        parts.push("Shift");
+    }
+    parts.push(main);
+    parts.join("+")
+}
+
+fn recorded_hotkey_allowed(main: &str, modifiers: &egui::Modifiers) -> Result<(), String> {
+    let function_key = main
+        .strip_prefix('F')
+        .and_then(|rest| rest.parse::<u8>().ok())
+        .is_some_and(|number| (1..=24).contains(&number));
+    if modifiers.ctrl || modifiers.alt || modifiers.shift || function_key || main == "PrintScreen" {
+        Ok(())
+    } else {
+        Err(
+            tr!("裸按键会影响其它程序输入：请加 Ctrl/Alt/Shift，或使用 F1–F24 / PrintScreen")
+                .to_owned(),
+        )
+    }
+}
+
+#[cfg(windows)]
+fn print_screen_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // VK_SNAPSHOT = 0x2C；高位为按下状态。
+    (unsafe { GetAsyncKeyState(0x2C) } as u16 & 0x8000) != 0
+}
+
+#[cfg(not(windows))]
+fn print_screen_down() -> bool {
+    false
+}
+
 /// 更新检查由用户手动触发还是启动自动触发。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UpdateCheckTrigger {
@@ -2354,6 +2497,10 @@ pub struct CuterApp {
     capture_restore_visible: bool,
     /// 设置界面上的热键编辑缓冲。
     hotkey_buffer: Vec<(String, String)>,
+    /// 正在等待用户按键的命令 key（设置页快捷键录入）。
+    hotkey_recording: Option<String>,
+    /// 录入失败提示（例如要求修饰键）。
+    hotkey_record_error: Option<String>,
     status: String,
     status_frames: u32,
     /// 待命心跳的空转计数，用来把重绘间隔从 1 s 逐步退到 4 s。
@@ -2528,7 +2675,7 @@ impl CuterApp {
         #[rustfmt::skip]
         let app = Self {
             // 先读 config 的字段，随后 config 被移进结构体
-            pin_group: config.pin.active_group, hotkey_buffer: startup_hotkey_buffer(&config), dxgi_started: startup_wants_dxgi(&config),
+            pin_group: config.pin.active_group, hotkey_buffer: startup_hotkey_buffer(&config), hotkey_recording: None, hotkey_record_error: None, dxgi_started: startup_wants_dxgi(&config),
             config, theme, font, tray, hotkeys, instance: options.instance, icon_skin: ICON_SKIN_SENTINEL,
             settings_page: SettingsPage::General, request: options.start_request, request_at: options.start_request.map(|_| Instant::now()),
             pending: None, ocr_tx: tx, ocr_rx: rx, wake, history: Arc::new(Mutex::new(history_store)), history_limit_backup,
@@ -5819,6 +5966,9 @@ impl CuterApp {
 
     /// 按当前页分发到对应的设置卡片组。
     fn paint_settings_page(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        if self.settings_page != SettingsPage::Hotkeys {
+            self.cancel_hotkey_recording();
+        }
         match self.settings_page {
             SettingsPage::General => self.section_general(ui),
             SettingsPage::Hotkeys => self.section_hotkeys(ui),
@@ -6449,17 +6599,106 @@ impl CuterApp {
         let theme = self.theme;
         settings_card(ui, &theme, tr!("全局快捷键"), |ui| {
             ui.label(
-                egui::RichText::new(tr!("格式：修饰键 + 主键，例如 Alt+C、Ctrl+Shift+A、Ctrl+PrintScreen。留空表示不绑定。"))
+                egui::RichText::new(tr!("点击某项后直接按下组合键即可录入（单键可用 F1–F24；Esc 取消，Backspace 清除）。"))
                     .size(11.0)
                     .color(self.theme.on_surface_dim),
             );
+            ui.label(
+                egui::RichText::new(tr!("要截会因按下 Alt 而消失的悬浮提示，请把截图热键改为 F1/F2 等单键；Alt 组合键会先让目标窗口关闭提示。"))
+                    .size(11.0)
+                    .color(self.theme.on_surface_dim),
+            );
+            if let Some(err) = &self.hotkey_record_error {
+                ui.label(egui::RichText::new(err).size(11.0).color(self.theme.danger));
+            }
             ui.add_space(6.0);
+            self.poll_hotkey_recording(ui);
             let mut changed = self.hotkey_edit_rows(ui, &theme);
             changed |= self.hotkey_reset_row(ui, &theme);
             if changed {
                 self.apply_hotkey_buffer();
             }
         });
+    }
+
+    /// 录入热键：监听 egui 键盘事件（另轮询 PrintScreen），不要求用户手打组合键字符串。
+    fn poll_hotkey_recording(&mut self, ui: &egui::Ui) {
+        let Some(target) = self.hotkey_recording.clone() else {
+            return;
+        };
+        // 设置窗失焦/隐藏时立即取消并恢复全局热键，不能把热键一直留在注销状态。
+        if !ui.input(|i| i.focused) {
+            self.cancel_hotkey_recording();
+            return;
+        }
+        let events = ui.input(|i| i.events.clone());
+        for event in events {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.shift;
+            if key == egui::Key::Escape && plain {
+                self.cancel_hotkey_recording();
+                return;
+            }
+            if key == egui::Key::Backspace && plain {
+                self.set_hotkey_value(&target, String::new());
+                self.finish_hotkey_recording(&target);
+                return;
+            }
+            let Some(main) = hotkey_key_token(key) else {
+                continue;
+            };
+            let combo = format_recorded_hotkey(&main, &modifiers);
+            if let Err(err) = recorded_hotkey_allowed(&main, &modifiers) {
+                self.hotkey_record_error = Some(err);
+                return;
+            }
+            self.set_hotkey_value(&target, combo);
+            self.finish_hotkey_recording(&target);
+            return;
+        }
+        // egui 没有 PrintScreen 的 Key 枚举；用 Win32 轮询兜底，录制期间每 50ms 检查一次。
+        if print_screen_down() {
+            let modifiers = ui.input(|i| i.modifiers);
+            self.set_hotkey_value(&target, format_recorded_hotkey("PrintScreen", &modifiers));
+            self.finish_hotkey_recording(&target);
+            return;
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+
+    fn set_hotkey_value(&mut self, target: &str, value: String) {
+        if let Some(entry) = self.hotkey_buffer.iter_mut().find(|(k, _)| k == target) {
+            entry.1 = value;
+        }
+    }
+
+    fn finish_hotkey_recording(&mut self, target: &str) {
+        self.hotkey_recording = None;
+        self.hotkey_record_error = None;
+        self.apply_hotkey_buffer();
+        log::info!("热键录制：{target} 已改为新绑定");
+    }
+
+    /// 取消录入并恢复配置中原本的热键。
+    fn cancel_hotkey_recording(&mut self) {
+        if self.hotkey_recording.is_none() {
+            return;
+        }
+        self.hotkey_recording = None;
+        self.hotkey_record_error = None;
+        if let Some(manager) = self.hotkeys.as_mut() {
+            let warnings = manager.apply(&self.config.hotkeys);
+            self.warnings.retain(|w| !w.starts_with("热键"));
+            self.warnings.extend(warnings);
+        }
     }
 
     /// 全局快捷键编辑行：遍历 `HotkeyCommand::ALL`。
@@ -6482,18 +6721,52 @@ impl CuterApp {
                 HotkeyCommand::TogglePins => tr!("隐藏/显示所有贴图"),
                 HotkeyCommand::NextPinGroup => tr!("切换到下一个贴图组"),
             };
-            let Some(entry) = self
-                .hotkey_buffer
-                .iter_mut()
-                .find(|(k, _)| k.as_str() == key)
+            let Some((_, current)) = self.hotkey_buffer.iter().find(|(k, _)| k.as_str() == key)
             else {
                 continue;
             };
+            let current = current.clone();
+            let recording = self.hotkey_recording.as_deref() == Some(key);
+            let mut action: Option<HotkeyRowAction> = None;
             settings_row(ui, theme, label, hint, |ui| {
-                changed |= ui
-                    .add(egui::TextEdit::singleline(&mut entry.1).desired_width(CONTROL_W))
-                    .changed();
+                let text = if recording {
+                    tr!("请按下组合键…")
+                } else if current.trim().is_empty() {
+                    tr!("未绑定")
+                } else {
+                    current.as_str()
+                };
+                if ui
+                    .add(egui::Button::new(text).min_size(Vec2::new(150.0, 28.0)))
+                    .clicked()
+                {
+                    action = Some(if recording {
+                        HotkeyRowAction::Cancel
+                    } else {
+                        HotkeyRowAction::Start
+                    });
+                }
+                if !current.trim().is_empty() && ui.small_button(tr!("清除")).clicked() {
+                    action = Some(HotkeyRowAction::Clear);
+                }
             });
+            match action {
+                Some(HotkeyRowAction::Start) => {
+                    self.hotkey_record_error = None;
+                    if let Some(manager) = self.hotkeys.as_mut() {
+                        manager.suspend();
+                    }
+                    self.hotkey_recording = Some(key.to_owned());
+                }
+                Some(HotkeyRowAction::Cancel) => self.cancel_hotkey_recording(),
+                Some(HotkeyRowAction::Clear) => {
+                    self.set_hotkey_value(key, String::new());
+                    self.hotkey_recording = None;
+                    self.hotkey_record_error = None;
+                    changed = true;
+                }
+                None => {}
+            }
         }
         changed
     }
@@ -6510,6 +6783,8 @@ impl CuterApp {
                 let clicked = ui.button(tr!("重置为默认")).clicked();
                 if clicked {
                     changed = true;
+                    self.hotkey_recording = None;
+                    self.hotkey_record_error = None;
                     self.config.hotkeys = cuter_core::config::HotkeyConfig::default();
                     self.hotkey_buffer = self
                         .config
@@ -8171,6 +8446,7 @@ impl CuterApp {
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        self.cancel_hotkey_recording();
         self.set_control_visible(ctx, ControlVisibility::Hidden);
         self.set_status(tr!(
             "已退到托盘，仍在后台运行（Alt+C 截图、点托盘图标打开设置）"

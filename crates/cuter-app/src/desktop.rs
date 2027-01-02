@@ -848,6 +848,12 @@ impl Hotkeys {
         warnings
     }
 
+    /// 录制热键时暂时注销全部全局热键，避免按下当前绑定（例如 Alt+C）直接触发截图。
+    pub fn suspend(&mut self) {
+        self.unregister_all();
+        self.rebuild_table();
+    }
+
     /// 注销当前已注册的全部热键。
     fn unregister_all(&mut self) {
         // `global-hotkey` 只有 `unregister(HotKey)`，所以必须把 HotKey 本身留一份

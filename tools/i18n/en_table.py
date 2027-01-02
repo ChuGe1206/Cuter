@@ -340,7 +340,6 @@ EN: dict[str, str] = {
 	"\u6807\u6ce8": "Annotate",
 	"\u6807\u6ce8\u5de5\u5177\u7684\u9ed8\u8ba4\u7ebf\u5bbd\u3001\u5b57\u53f7\u4e0e\u6548\u679c\u53c2\u6570\u3002": "Default stroke width, font size and effect parameters.",
 	"\u683c\u5f0f": "Format",
-	"\u683c\u5f0f\uff1a\u4fee\u9970\u952e + \u4e3b\u952e\uff0c\u4f8b\u5982 Alt+C\u3001Ctrl+Shift+A\u3001Ctrl+PrintScreen\u3002\u7559\u7a7a\u8868\u793a\u4e0d\u7ed1\u5b9a\u3002": "Format: modifiers + main key, e.g. Alt+C, Ctrl+Shift+A, Ctrl+PrintScreen. Leave empty to unbind.",
 	"\u6846\u9009\u4e00\u5757\u533a\u57df\uff0c\u53d6\u51fa\u91cc\u9762\u7684\u6587\u5b57": "Drag a region and extract the text inside",
 	"\u6846\u9009\u540e\u56de\u8f66\u5f00\u59cb\u6eda\uff1b\u957f\u5185\u5bb9\u624d\u7528\u5f97\u4e0a": "Drag a region and press Enter to start scrolling; only needed for long content",
 	"\u6846\u9009\u540e\u6309 Ctrl+O \u8bc6\u522b\u3002": "Select a region, then press Ctrl+O",
@@ -528,6 +527,11 @@ EN: dict[str, str] = {
 	"\u70b9\u51fb\u9009\u62e9\u989c\u8272": "Click to choose a color",
 	"\u56fe\u50cf\u5904\u7406\u2026": "Image processing\u2026",
 	"\u8fd4\u56de": "Back",
+	"\u6e05\u9664": "Clear",
+	"\u70b9\u51fb\u67d0\u9879\u540e\u76f4\u63a5\u6309\u4e0b\u7ec4\u5408\u952e\u5373\u53ef\u5f55\u5165\uff08\u5355\u952e\u53ef\u7528 F1\u2013F24\uff1bEsc \u53d6\u6d88\uff0cBackspace \u6e05\u9664\uff09\u3002": "Click a binding and press the key combination directly (F1\u2013F24 allowed as single keys; Esc cancels, Backspace clears).",
+	"\u88f8\u6309\u952e\u4f1a\u5f71\u54cd\u5176\u5b83\u7a0b\u5e8f\u8f93\u5165\uff1a\u8bf7\u52a0 Ctrl/Alt/Shift\uff0c\u6216\u4f7f\u7528 F1\u2013F24 / PrintScreen": "A bare key would interfere with typing in other apps: add Ctrl/Alt/Shift, or use F1\u2013F24 / PrintScreen",
+	"\u8981\u622a\u4f1a\u56e0\u6309\u4e0b Alt \u800c\u6d88\u5931\u7684\u60ac\u6d6e\u63d0\u793a\uff0c\u8bf7\u628a\u622a\u56fe\u70ed\u952e\u6539\u4e3a F1/F2 \u7b49\u5355\u952e\uff1bAlt \u7ec4\u5408\u952e\u4f1a\u5148\u8ba9\u76ee\u6807\u7a97\u53e3\u5173\u95ed\u63d0\u793a\u3002": "To capture hover tooltips dismissed by Alt, bind capture to a single key such as F1/F2; Alt combinations dismiss the tooltip before the hotkey fires.",
+	"\u8bf7\u6309\u4e0b\u7ec4\u5408\u952e\u2026": "Press a key combination\u2026",
 }
 
 def _rust_sort_key(key: str) -> bytes:

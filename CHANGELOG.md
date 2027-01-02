@@ -7,6 +7,23 @@
 
 ---
 
+## 0.1.99 · 2026-01-02
+
+### 快捷键设置改为键盘监听录制；说明 Alt 组合键无法捕获被 Alt 关闭的悬浮提示
+
+- **快捷键录入**：旧版设置→快捷键每行是 `TextEdit` 手打“Alt+C”等字符串；0.1.99 改为点击绑定按钮后直接监听键盘事件：
+  - 录制开始先 `Hotkeys::suspend()` 暂时注销全局热键，避免按当前绑定（例如 Alt+C）时直接触发截图；
+  - 支持字母/数字/F1–F24/方向键/常用符号/`PrintScreen`（egui 无 PrintScreen Key，用 Win32 `GetAsyncKeyState(VK_SNAPSHOT)` 50ms轮询兜底）；
+  - 裸字母/数字/符号要求加修饰键；单键只接受 F1–F24/PrintScreen（避免全局吞普通输入）；
+  - Esc 取消并恢复原热键；Backspace 清除绑定；窗口失焦或切到其它设置页自动取消并恢复热键；
+  - 录制成功立即写回配置、重新注册并持久化；按钮显示当前绑定/未绑定/请按下组合键…；删除旧的手动输入框。
+- **Alt 与悬浮提示**：用户截图中的 Snipaste 悬浮 tooltip 会在 Alt 按下的瞬间被目标程序关闭；Windows 全局热键
+  （`RegisterHotKey`/global-hotkey）只能在按键后投递 WM_HOTKEY，此时画面已经变了，所以 Alt+C 不可能再截到原提示；
+  Snipaste 默认是 F1 单键，不会让悬浮提示失焦。0.1.99 在快捷键页明确提示：“要截会因按下 Alt 而消失的悬浮提示，请把截图热键改为 F1/F2 等单键”；
+  现在可直接录制 F1。**没有**声称能恢复已被 Alt 关闭的窗口，也未修改用户当前Alt+C绑定。
+- 验证：505 passed / 0 failed / 11 ignored；clippy -D warnings、fmt通过；i18n keys495/entries512/MISSING0；便携自检PASS；
+  本机升级 D:\Program Files\Cuter 0.1.99（pid27524，历史30张保留）。键盘录制 UI 未做真实桌面点击自动化验证。
+
 ## 0.1.98 · 2026-12-29
 
 ### 参考 sniplite 的事件驱动待命：纯托盘空闲不再定时重绘/占 GPU；电源守护收紧内存
